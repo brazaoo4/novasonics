@@ -5,7 +5,6 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="clr-namespace:NovaSonics.ViewModels"
         xmlns:views="clr-namespace:NovaSonics.Views"
-        xmlns:conv="clr-namespace:NovaSonics.Converters"
         mc:Ignorable="d"
         Title="NovaSonics" 
         Icon="Resources/app.ico"
@@ -19,8 +18,21 @@
     </WindowChrome.WindowChrome>
 
     <Window.Resources>
-        <conv:BooleanToOnlineTextConverter x:Key="BooleanToOnlineTextConverter" />
-        <conv:BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
+        <Style x:Key="NavTabRadioButtonStyle" TargetType="RadioButton" BasedOn="{StaticResource {x:Type ToggleButton}}">
+            <Setter Property="Background" Value="#1E222B"/>
+            <Setter Property="Foreground" Value="#94A3B8"/>
+            <Setter Property="BorderBrush" Value="#2D3340"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Height" Value="36"/>
+            <Setter Property="Margin" Value="4,0"/>
+            <Style.Triggers>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter Property="Background" Value="#00E5FF"/>
+                    <Setter Property="Foreground" Value="#0F172A"/>
+                    <Setter Property="BorderBrush" Value="#00E5FF"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
 
         <Style x:Key="CaptionButtonStyle" TargetType="Button">
             <Setter Property="Background" Value="Transparent"/>
@@ -125,81 +137,18 @@
 
                     <!-- Tab Buttons -->
                     <StackPanel Orientation="Horizontal">
-                        <RadioButton Content="🎚️ Mixer" IsChecked="True" Width="100" Height="36" Margin="4,0"
-                                     Command="{Binding SelectTabCommand}" CommandParameter="0">
-                            <RadioButton.Style>
-                                <Style TargetType="RadioButton" BasedOn="{StaticResource {x:Type ToggleButton}}">
-                                    <Setter Property="Background" Value="#1E222B"/>
-                                    <Setter Property="Foreground" Value="#94A3B8"/>
-                                    <Setter Property="BorderBrush" Value="#2D3340"/>
-                                    <Setter Property="FontWeight" Value="SemiBold"/>
-                                    <Style.Triggers>
-                                        <Trigger Property="IsChecked" Value="True">
-                                            <Setter Property="Background" Value="#00E5FF"/>
-                                            <Setter Property="Foreground" Value="#0F172A"/>
-                                            <Setter Property="BorderBrush" Value="#00E5FF"/>
-                                        </Trigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </RadioButton.Style>
-                        </RadioButton>
-
-                        <RadioButton Content="🔄 Devices" Width="100" Height="36" Margin="4,0"
-                                     Command="{Binding SelectTabCommand}" CommandParameter="1">
-                            <RadioButton.Style>
-                                <Style TargetType="RadioButton" BasedOn="{StaticResource {x:Type ToggleButton}}">
-                                    <Setter Property="Background" Value="#1E222B"/>
-                                    <Setter Property="Foreground" Value="#94A3B8"/>
-                                    <Setter Property="BorderBrush" Value="#2D3340"/>
-                                    <Setter Property="FontWeight" Value="SemiBold"/>
-                                    <Style.Triggers>
-                                        <Trigger Property="IsChecked" Value="True">
-                                            <Setter Property="Background" Value="#00E5FF"/>
-                                            <Setter Property="Foreground" Value="#0F172A"/>
-                                            <Setter Property="BorderBrush" Value="#00E5FF"/>
-                                        </Trigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </RadioButton.Style>
-                        </RadioButton>
-
-                        <RadioButton Content="🎛️ Equalizer" Width="105" Height="36" Margin="4,0"
-                                     Command="{Binding SelectTabCommand}" CommandParameter="2">
-                            <RadioButton.Style>
-                                <Style TargetType="RadioButton" BasedOn="{StaticResource {x:Type ToggleButton}}">
-                                    <Setter Property="Background" Value="#1E222B"/>
-                                    <Setter Property="Foreground" Value="#94A3B8"/>
-                                    <Setter Property="BorderBrush" Value="#2D3340"/>
-                                    <Setter Property="FontWeight" Value="SemiBold"/>
-                                    <Style.Triggers>
-                                        <Trigger Property="IsChecked" Value="True">
-                                            <Setter Property="Background" Value="#00E5FF"/>
-                                            <Setter Property="Foreground" Value="#0F172A"/>
-                                            <Setter Property="BorderBrush" Value="#00E5FF"/>
-                                        </Trigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </RadioButton.Style>
-                        </RadioButton>
-
-                        <RadioButton Content="⚙️ Settings" Width="100" Height="36" Margin="4,0"
-                                     Command="{Binding SelectTabCommand}" CommandParameter="3">
-                            <RadioButton.Style>
-                                <Style TargetType="RadioButton" BasedOn="{StaticResource {x:Type ToggleButton}}">
-                                    <Setter Property="Background" Value="#1E222B"/>
-                                    <Setter Property="Foreground" Value="#94A3B8"/>
-                                    <Setter Property="BorderBrush" Value="#2D3340"/>
-                                    <Setter Property="FontWeight" Value="SemiBold"/>
-                                    <Style.Triggers>
-                                        <Trigger Property="IsChecked" Value="True">
-                                            <Setter Property="Background" Value="#00E5FF"/>
-                                            <Setter Property="Foreground" Value="#0F172A"/>
-                                            <Setter Property="BorderBrush" Value="#00E5FF"/>
-                                        </Trigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </RadioButton.Style>
-                        </RadioButton>
+                        <RadioButton Content="🎚️ Mixer" IsChecked="True" Width="100"
+                                     Style="{StaticResource NavTabRadioButtonStyle}"
+                                     Command="{Binding SelectTabCommand}" CommandParameter="0" />
+                        <RadioButton Content="🔄 Devices" Width="100"
+                                     Style="{StaticResource NavTabRadioButtonStyle}"
+                                     Command="{Binding SelectTabCommand}" CommandParameter="1" />
+                        <RadioButton Content="🎛️ Equalizer" Width="105"
+                                     Style="{StaticResource NavTabRadioButtonStyle}"
+                                     Command="{Binding SelectTabCommand}" CommandParameter="2" />
+                        <RadioButton Content="⚙️ Settings" Width="100"
+                                     Style="{StaticResource NavTabRadioButtonStyle}"
+                                     Command="{Binding SelectTabCommand}" CommandParameter="3" />
                     </StackPanel>
                 </StackPanel>
 

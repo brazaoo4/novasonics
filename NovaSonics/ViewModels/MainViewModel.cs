@@ -19,7 +19,7 @@ namespace NovaSonics.ViewModels
         private bool _lowBatteryAlertFired;
 
         [ObservableProperty]
-        private int _selectedTabIndex; // 0 = Mixer, 1 = Device Manager, 2 = Hardware & Backup
+        private int _selectedTabIndex; // 0 = Mixer, 1 = Devices, 2 = Equalizer, 3 = Settings
 
         [ObservableProperty]
         private HeadsetStatusModel _headsetStatus;
@@ -53,17 +53,20 @@ namespace NovaSonics.ViewModels
             EqualizerVM = new EqualizerViewModel(_headsetService, _configService, _notificationService);
             HardwareVM = new HardwareViewModel(_headsetService, _configService, _notificationService, updateService);
 
+            EqualizerVM.MicGainReset += () => HardwareVM.SyncHardwareMicVolumeFromReset(7);
+
+            HardwareVM.PropertyChanged += (s, e) =>
+            {
+                if (e.PropertyName == nameof(HardwareViewModel.BatteryAlertThreshold))
+                {
+                    // Refresh tray icon ring color immediately when threshold changes
+                    OnPropertyChanged(nameof(HeadsetStatus));
+                }
+            };
+
             _headsetService.StatusUpdated += OnHeadsetStatusUpdated;
             _headsetService.ChatMixChanged += OnChatMixChanged;
             _headsetService.PowerStateChanged += OnPowerStateChanged;
-
-            _deviceService.DefaultDeviceChanged += (s, d) =>
-            {
-                System.Threading.Tasks.Task.Run(() =>
-                {
-                    try { _mixerService.RebindEndpoint(d?.Id); } catch { }
-                });
-            };
 
             _configService.ConfigImported += (s, e) =>
             {
@@ -149,7 +152,7 @@ namespace NovaSonics.ViewModels
                 HeadsetStatus = status;
                 OnPropertyChanged(nameof(HeadsetStatus));
 
-                // Check battery alert threshold (30%) - only when online, not charging, and valid battery > 0
+                // Check battery alert threshold - only when online, not charging, and valid battery > 0
                 if (status.IsHeadsetOnline && !status.IsCharging && status.BatteryPercent > 0)
                 {
                     if (status.BatteryPercent <= _configService.Config.BatteryAlertThreshold)
@@ -185,7 +188,6 @@ namespace NovaSonics.ViewModels
             App.Current?.Dispatcher?.BeginInvoke(() =>
             {
                 DeviceManagerVM.RefreshLists();
-                MixerVM.RebindSelectedDevices();
             });
         }
 

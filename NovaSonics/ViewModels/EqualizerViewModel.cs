@@ -17,6 +17,8 @@ namespace NovaSonics.ViewModels
         private readonly INotificationService _notificationService;
         private bool _isApplyingPreset;
 
+        public event Action? MicGainReset;
+
         private static readonly string[] FrequencyLabels = new[]
         {
             "31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz",
@@ -70,7 +72,9 @@ namespace NovaSonics.ViewModels
                     {
                         if (SelectedPreset != "Custom")
                         {
+                            _isApplyingPreset = true;
                             SelectedPreset = "Custom";
+                            _isApplyingPreset = false;
                         }
                         AutoApplyToHeadset();
                     }
@@ -99,8 +103,11 @@ namespace NovaSonics.ViewModels
         private void SaveCurrentProfileBands()
         {
             float[] gains = Bands.Select(b => b.GainDb).ToArray();
-            _configService.Config.ChannelEqualizerBands[SelectedProfile] = gains;
-            _configService.Config.ChannelEqualizerPresets[SelectedProfile] = SelectedPreset;
+            lock (_configService.SyncRoot)
+            {
+                _configService.Config.ChannelEqualizerBands[SelectedProfile] = gains;
+                _configService.Config.ChannelEqualizerPresets[SelectedProfile] = SelectedPreset;
+            }
             _configService.Save();
         }
 
@@ -123,15 +130,6 @@ namespace NovaSonics.ViewModels
             }
 
             float[]? saved = null;
-            if (_configService.Config.ChannelEqualizerBands.TryGetValue(profile, out var b))
-            {
-                saved = b;
-            }
-            else if (profile == "Game" && _configService.Config.EqualizerBands != null && _configService.Config.EqualizerBands.Length == 10)
-            {
-                saved = _configService.Config.EqualizerBands;
-            }
-
             string preset = profile switch
             {
                 "Media" => "Music Bass",
@@ -140,27 +138,43 @@ namespace NovaSonics.ViewModels
                 _ => "Smiley (FPS)"
             };
 
-            if (_configService.Config.ChannelEqualizerPresets.TryGetValue(profile, out var pr) && AvailablePresets.Contains(pr))
+            lock (_configService.SyncRoot)
             {
-                preset = pr;
+                if (_configService.Config.ChannelEqualizerBands.TryGetValue(profile, out var b))
+                {
+                    saved = b.ToArray();
+                }
+                else if (profile == "Game" && _configService.Config.EqualizerBands != null && _configService.Config.EqualizerBands.Length == 10)
+                {
+                    saved = _configService.Config.EqualizerBands.ToArray();
+                }
+
+                if (_configService.Config.ChannelEqualizerPresets.TryGetValue(profile, out var pr) && AvailablePresets.Contains(pr))
+                {
+                    preset = pr;
+                }
             }
 
             _isApplyingPreset = true;
-            SelectedPreset = preset;
-            _isApplyingPreset = false;
+            try
+            {
+                SelectedPreset = preset;
 
-            if (saved != null && saved.Length == 10 && SelectedPreset == "Custom")
-            {
-                _isApplyingPreset = true;
-                for (int i = 0; i < 10; i++)
+                if (saved != null && saved.Length == 10 && SelectedPreset == "Custom")
                 {
-                    Bands[i].GainDb = Math.Clamp(saved[i], -10f, 10f);
+                    for (int i = 0; i < 10; i++)
+                    {
+                        Bands[i].GainDb = Math.Clamp(saved[i], -10f, 10f);
+                    }
                 }
-                _isApplyingPreset = false;
+                else
+                {
+                    ApplyPresetValues(SelectedPreset);
+                }
             }
-            else
+            finally
             {
-                ApplyPresetValues(SelectedPreset);
+                _isApplyingPreset = false;
             }
         }
 
@@ -188,22 +202,32 @@ namespace NovaSonics.ViewModels
 
             if (gains != null)
             {
+                bool prevApplying = _isApplyingPreset;
                 _isApplyingPreset = true;
-                for (int i = 0; i < 10; i++)
+                try
                 {
-                    Bands[i].GainDb = gains[i];
+                    for (int i = 0; i < 10; i++)
+                    {
+                        Bands[i].GainDb = gains[i];
+                    }
                 }
-                _isApplyingPreset = false;
+                finally
+                {
+                    _isApplyingPreset = prevApplying;
+                }
             }
         }
 
         private void AutoApplyToHeadset()
         {
             float[] gains = Bands.Select(b => b.GainDb).ToArray();
-            _configService.Config.EqualizerBands = gains;
-            _configService.Config.EqualizerPreset = SelectedPreset;
-            _configService.Config.ChannelEqualizerBands[SelectedProfile] = gains;
-            _configService.Config.ChannelEqualizerPresets[SelectedProfile] = SelectedPreset;
+            lock (_configService.SyncRoot)
+            {
+                _configService.Config.EqualizerBands = gains;
+                _configService.Config.EqualizerPreset = SelectedPreset;
+                _configService.Config.ChannelEqualizerBands[SelectedProfile] = gains.ToArray();
+                _configService.Config.ChannelEqualizerPresets[SelectedProfile] = SelectedPreset;
+            }
             _configService.Save();
 
             _ = _headsetService.SetEqualizerBandsAsync(gains);
@@ -214,24 +238,58 @@ namespace NovaSonics.ViewModels
         {
             if (IsSaving) return;
             IsSaving = true;
-            StatusMessage = $"Committing {SelectedProfile} Hardware EQ to Nova 7 Non-Volatile Flash...";
+            try
+            {
+                float[] gains = Bands.Select(b => b.GainDb).ToArray();
+                SaveCurrentProfileBands();
 
-            float[] gains = Bands.Select(b => b.GainDb).ToArray();
-            SaveCurrentProfileBands();
+                if (!_headsetService.Status.IsHeadsetOnline)
+                {
+                    StatusMessage = $"Headset is offline — {SelectedProfile} EQ profile saved locally.";
+                    return;
+                }
 
-            await _headsetService.SetEqualizerBandsAsync(gains);
-            await _headsetService.CommitToFlashAsync();
+                StatusMessage = $"Committing {SelectedProfile} Hardware EQ to Nova 7 Non-Volatile Flash...";
+                await _headsetService.SetEqualizerBandsAsync(gains);
+                bool committed = await _headsetService.CommitToFlashAsync();
 
-            StatusMessage = $"✓ {SelectedProfile} EQ Profile Committed to Headset EEPROM Flash";
-            IsSaving = false;
+                StatusMessage = committed
+                    ? $"✓ {SelectedProfile} EQ Profile Committed to Headset EEPROM Flash"
+                    : $"Headset went offline before commit — {SelectedProfile} EQ saved locally.";
+            }
+            catch (Exception ex)
+            {
+                App.LogCrash("EqualizerViewModel.ApplyToHeadset", ex);
+                StatusMessage = "Failed to commit EQ profile to headset.";
+            }
+            finally
+            {
+                IsSaving = false;
+            }
         }
 
         [RelayCommand]
         public void ResetFlat()
         {
-            SelectedPreset = "Flat";
-            ApplyPresetValues("Flat");
+            _isApplyingPreset = true;
+            try
+            {
+                SelectedPreset = "Flat";
+                ApplyPresetValues("Flat");
+            }
+            finally
+            {
+                _isApplyingPreset = false;
+            }
+
             AutoApplyToHeadset();
+            lock (_configService.SyncRoot)
+            {
+                _configService.Config.HardwareMicVolume = 7;
+            }
+            _configService.Save();
+            MicGainReset?.Invoke();
+
             _ = _headsetService.ResetMicrophoneDspAndGainAsync();
             StatusMessage = "Equalizer and Headset Mic DSP reset to Flat (0.0 dB)";
         }

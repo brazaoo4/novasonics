@@ -9,14 +9,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>NovaSonics</RootNamespace>
     <AssemblyName>NovaSonics</AssemblyName>
-    <Version>1.1.4</Version>
-    <AssemblyVersion>1.1.4.0</AssemblyVersion>
-    <FileVersion>1.1.4.0</FileVersion>
+    <Version>1.1.5</Version>
+    <AssemblyVersion>1.1.5.0</AssemblyVersion>
+    <FileVersion>1.1.5.0</FileVersion>
     <Product>NovaSonics</Product>
     <Description>Lightweight native Windows audio mixer and hardware controller for SteelSeries Arctis Nova 7</Description>
     <Copyright>Copyright © 2026</Copyright>
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PublishSingleFile>false</PublishSingleFile>
     <SelfContained>false</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>

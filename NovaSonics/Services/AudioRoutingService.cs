@@ -1,39 +1,73 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using NAudio.CoreAudioApi;
 using NovaSonics.Services.Interop;
 
 namespace NovaSonics.Services
 {
-    public class AudioRoutingService : IAudioRoutingService, IDisposable
+    public class AudioRoutingService : IAudioRoutingService
     {
-        private bool _disposed;
+        private readonly ConcurrentQueue<Action> _workQueue = new();
+        private int _isDraining;
+        private volatile bool _disposed;
 
-        public AudioRoutingService()
+        private void EnqueueWork(Action work)
         {
+            if (_disposed) return;
+            _workQueue.Enqueue(work);
+            if (Interlocked.CompareExchange(ref _isDraining, 1, 0) == 0)
+            {
+                Task.Run(DrainQueueLoop);
+            }
         }
 
-        private string? ResolveTargetDeviceId(string? deviceIdOrName)
+        private void DrainQueueLoop()
+        {
+            try
+            {
+                while (!_disposed && _workQueue.TryDequeue(out var work))
+                {
+                    try { work(); } catch { }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _isDraining, 0);
+                if (!_disposed && !_workQueue.IsEmpty &&
+                    Interlocked.CompareExchange(ref _isDraining, 1, 0) == 0)
+                {
+                    Task.Run(DrainQueueLoop);
+                }
+            }
+        }
+
+        private bool TryResolveTargetDeviceId(string? deviceIdOrName, out string? resolvedId)
         {
             if (string.IsNullOrWhiteSpace(deviceIdOrName) ||
                 string.Equals(deviceIdOrName, "Default", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(deviceIdOrName, "DefaultRenderDevice", StringComparison.OrdinalIgnoreCase))
             {
-                return null;
+                resolvedId = null;
+                return true; // Valid reset to system default
             }
 
-            // MMDevice.ID matches "{0.0.0.00000000}.{guid}"
             if (deviceIdOrName.StartsWith("{0.0.", StringComparison.OrdinalIgnoreCase))
             {
-                return deviceIdOrName;
+                resolvedId = deviceIdOrName;
+                return true;
             }
 
-            // If a friendly name was passed instead of an MMDevice.ID, resolve its exact MMDevice.ID
-            // using a short-lived apartment-local enumerator on the calling MTA worker thread.
-            if (_disposed) return deviceIdOrName;
+            if (_disposed)
+            {
+                resolvedId = null;
+                return false;
+            }
+
             try
             {
                 using var enumerator = new MMDeviceEnumerator();
@@ -58,17 +92,19 @@ namespace NovaSonics.Services
                 }
                 if (!string.IsNullOrEmpty(matchedId))
                 {
-                    return matchedId;
+                    resolvedId = matchedId;
+                    return true;
                 }
             }
             catch { }
 
-            return deviceIdOrName;
+            resolvedId = null;
+            return false;
         }
 
         public void RouteAppToDevice(string processName, string? targetDeviceIdOrName)
         {
-            if (string.IsNullOrWhiteSpace(processName)) return;
+            if (_disposed || string.IsNullOrWhiteSpace(processName)) return;
 
             string cleanProc = Path.GetFileNameWithoutExtension(processName);
             if (string.Equals(cleanProc, "SystemSounds", StringComparison.OrdinalIgnoreCase) ||
@@ -77,16 +113,18 @@ namespace NovaSonics.Services
                 return;
             }
 
-            Task.Run(() =>
+            EnqueueWork(() =>
             {
-                string? targetDeviceId = ResolveTargetDeviceId(targetDeviceIdOrName);
-                AudioPolicyConfigInterop.SetApplicationEndpoint(cleanProc, targetDeviceId, DataFlow.Render);
+                if (TryResolveTargetDeviceId(targetDeviceIdOrName, out string? targetDeviceId))
+                {
+                    AudioPolicyConfigInterop.SetApplicationEndpoint(cleanProc, targetDeviceId, DataFlow.Render);
+                }
             });
         }
 
         public void RouteAppsToDevice(IEnumerable<string> processNames, string? targetDeviceIdOrName)
         {
-            if (processNames == null) return;
+            if (_disposed || processNames == null) return;
             var distinctProcs = processNames
                 .Where(p => !string.IsNullOrWhiteSpace(p))
                 .Select(p => Path.GetFileNameWithoutExtension(p))
@@ -97,12 +135,14 @@ namespace NovaSonics.Services
 
             if (distinctProcs.Count == 0) return;
 
-            Task.Run(() =>
+            EnqueueWork(() =>
             {
-                string? targetDeviceId = ResolveTargetDeviceId(targetDeviceIdOrName);
-                foreach (var p in distinctProcs)
+                if (TryResolveTargetDeviceId(targetDeviceIdOrName, out string? targetDeviceId))
                 {
-                    AudioPolicyConfigInterop.SetApplicationEndpoint(p, targetDeviceId, DataFlow.Render);
+                    foreach (var p in distinctProcs)
+                    {
+                        AudioPolicyConfigInterop.SetApplicationEndpoint(p, targetDeviceId, DataFlow.Render);
+                    }
                 }
             });
         }
@@ -114,15 +154,24 @@ namespace NovaSonics.Services
 
         public void ClearAllPersistedEndpoints()
         {
-            Task.Run(() =>
+            EnqueueWork(() =>
             {
                 AudioPolicyConfigInterop.ClearAllPersistedEndpoints();
             });
         }
 
+        public Task FlushAsync()
+        {
+            if (_disposed) return Task.CompletedTask;
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            EnqueueWork(() => tcs.TrySetResult());
+            return tcs.Task;
+        }
+
         public void Dispose()
         {
             _disposed = true;
+            while (_workQueue.TryDequeue(out _)) { }
         }
     }
 }

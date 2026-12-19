@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -34,9 +36,6 @@ namespace NovaSonics.ViewModels
 
         [ObservableProperty]
         private AudioDeviceModel? _selectedMicDevice;
-
-        [ObservableProperty]
-        private string _activeEndpointName = "Default Endpoint";
 
         [ObservableProperty]
         private float _masterVolume;
@@ -96,8 +95,13 @@ namespace NovaSonics.ViewModels
         private readonly DispatcherTimer _saveDebounceTimer;
         private bool _isExternalUpdate;
         private bool _isInternalDeviceSwitch;
+        private bool _hasPerformedInitialRebind;
 
-        public MixerViewModel(IAudioMixerService mixerService, IDeviceSwitchService deviceService, IConfigService configService, IAudioRoutingService routingService)
+        public MixerViewModel(
+            IAudioMixerService mixerService,
+            IDeviceSwitchService deviceService,
+            IConfigService configService,
+            IAudioRoutingService routingService)
         {
             _mixerService = mixerService;
             _deviceService = deviceService;
@@ -114,20 +118,23 @@ namespace NovaSonics.ViewModels
                 _configService.Save();
             };
 
-            var cfg = _configService.Config;
-            _masterVolume = cfg.MasterVolume;
-            _gameVolume = cfg.GameVolume;
-            _mediaVolume = cfg.MediaVolume;
-            _chatVolume = cfg.ChatVolume;
-            _micVolume = cfg.MicVolume;
+            lock (_configService.SyncRoot)
+            {
+                var cfg = _configService.Config;
+                _masterVolume = cfg.MasterVolume;
+                _gameVolume = cfg.GameVolume;
+                _mediaVolume = cfg.MediaVolume;
+                _chatVolume = cfg.ChatVolume;
+                _micVolume = cfg.MicVolume;
 
-            _masterMuted = cfg.MasterMuted;
-            _gameMuted = cfg.GameMuted;
-            _mediaMuted = cfg.MediaMuted;
-            _chatMuted = cfg.ChatMuted;
-            _micMuted = cfg.MicMuted;
+                _masterMuted = cfg.MasterMuted;
+                _gameMuted = cfg.GameMuted;
+                _mediaMuted = cfg.MediaMuted;
+                _chatMuted = cfg.ChatMuted;
+                _micMuted = cfg.MicMuted;
 
-            _chatMixBalance = cfg.ChatMixBalance;
+                _chatMixBalance = cfg.ChatMixBalance;
+            }
 
             SyncMixerService();
             RebindSelectedDevices();
@@ -137,112 +144,120 @@ namespace NovaSonics.ViewModels
                 App.Current?.Dispatcher?.BeginInvoke(RebindSelectedDevices);
             };
 
-            _deviceService.DefaultDeviceChanged += (s, dev) =>
-            {
-                var disp = App.Current?.Dispatcher;
-                if (disp == null) return;
-                Action act = () =>
-                {
-                    _isInternalDeviceSwitch = true;
-                    try
-                    {
-                        var activeDev = ActivePlaybackDevices.FirstOrDefault(d => d.Id == dev.Id) ?? dev;
-                        ActiveEndpointName = activeDev.Name;
-#pragma warning disable MVVMTK0034
-                        _selectedMasterDevice = activeDev;
-                        OnPropertyChanged(nameof(SelectedMasterDevice));
-                        bool syncAll = _configService.Config.UseSameDeviceOnAllChannels ||
-                            (string.Equals(_configService.Config.GameDeviceId, activeDev.Id, StringComparison.OrdinalIgnoreCase) &&
-                             string.Equals(_configService.Config.MediaDeviceId, activeDev.Id, StringComparison.OrdinalIgnoreCase) &&
-                             string.Equals(_configService.Config.ChatDeviceId, activeDev.Id, StringComparison.OrdinalIgnoreCase));
+            _deviceService.DefaultDeviceChanged += OnDefaultDeviceChanged;
+            _mixerService.MasterVolumeExternalChanged += OnMasterVolumeExternalChanged;
+            _mixerService.SessionsRefreshed += (s, e) => RefreshCategorizedLists();
+            RefreshCategorizedLists();
+        }
 
+        private void OnDefaultDeviceChanged(object? sender, AudioDeviceModel dev)
+        {
+            var disp = App.Current?.Dispatcher;
+            if (disp == null) return;
+
+            Action act = () =>
+            {
+                _isInternalDeviceSwitch = true;
+                try
+                {
+                    var activeDev = ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, dev.Id, StringComparison.OrdinalIgnoreCase)) ?? dev;
+
+                    bool syncAll;
+                    string? gameDevId, mediaDevId, chatDevId;
+                    lock (_configService.SyncRoot)
+                    {
+                        var cfg = _configService.Config;
+                        syncAll = cfg.UseSameDeviceOnAllChannels;
                         if (syncAll)
                         {
-                            _selectedGameDevice = activeDev;
-                            _selectedMediaDevice = activeDev;
-                            _selectedChatDevice = activeDev;
-                            OnPropertyChanged(nameof(SelectedGameDevice));
-                            OnPropertyChanged(nameof(SelectedMediaDevice));
-                            OnPropertyChanged(nameof(SelectedChatDevice));
-                            _configService.Config.GameDeviceId = activeDev.Id;
-                            _configService.Config.MediaDeviceId = activeDev.Id;
-                            _configService.Config.ChatDeviceId = activeDev.Id;
-                            _configService.Config.UseSameDeviceOnAllChannels = true;
-                            OnPropertyChanged(nameof(SelectedGameDeviceId));
-                            OnPropertyChanged(nameof(SelectedMediaDeviceId));
-                            OnPropertyChanged(nameof(SelectedChatDeviceId));
-                            _configService.Save();
-
-                            _routingService.ClearAllPersistedEndpoints();
+                            cfg.GameDeviceId = activeDev.Id;
+                            cfg.MediaDeviceId = activeDev.Id;
+                            cfg.ChatDeviceId = activeDev.Id;
                         }
-                        else
-                        {
-                            var targetGame = (!string.IsNullOrEmpty(_configService.Config.GameDeviceId)
-                                ? ActivePlaybackDevices.FirstOrDefault(d => d.Id == _configService.Config.GameDeviceId)
-                                : null) ?? activeDev;
-                            var targetMedia = (!string.IsNullOrEmpty(_configService.Config.MediaDeviceId)
-                                ? ActivePlaybackDevices.FirstOrDefault(d => d.Id == _configService.Config.MediaDeviceId)
-                                : null) ?? activeDev;
-                            var targetChat = (!string.IsNullOrEmpty(_configService.Config.ChatDeviceId)
-                                ? ActivePlaybackDevices.FirstOrDefault(d => d.Id == _configService.Config.ChatDeviceId)
-                                : null) ?? activeDev;
+                        gameDevId = cfg.GameDeviceId;
+                        mediaDevId = cfg.MediaDeviceId;
+                        chatDevId = cfg.ChatDeviceId;
+                    }
 
-                            _selectedGameDevice = targetGame;
-                            _selectedMediaDevice = targetMedia;
-                            _selectedChatDevice = targetChat;
-                            OnPropertyChanged(nameof(SelectedGameDevice));
-                            OnPropertyChanged(nameof(SelectedMediaDevice));
-                            OnPropertyChanged(nameof(SelectedChatDevice));
-                            OnPropertyChanged(nameof(SelectedGameDeviceId));
-                            OnPropertyChanged(nameof(SelectedMediaDeviceId));
-                            OnPropertyChanged(nameof(SelectedChatDeviceId));
+#pragma warning disable MVVMTK0034
+                    _selectedMasterDevice = activeDev;
+                    OnPropertyChanged(nameof(SelectedMasterDevice));
 
-                            EnforceAllChannelRoutes();
-                        }
+                    if (syncAll)
+                    {
+                        _selectedGameDevice = activeDev;
+                        _selectedMediaDevice = activeDev;
+                        _selectedChatDevice = activeDev;
+                        OnPropertyChanged(nameof(SelectedGameDevice));
+                        OnPropertyChanged(nameof(SelectedMediaDevice));
+                        OnPropertyChanged(nameof(SelectedChatDevice));
+                        _configService.Save();
+
+                        _routingService.ClearAllPersistedEndpoints();
+                    }
+                    else
+                    {
+                        _selectedGameDevice = (!string.IsNullOrEmpty(gameDevId)
+                            ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, gameDevId, StringComparison.OrdinalIgnoreCase))
+                            : null) ?? activeDev;
+                        _selectedMediaDevice = (!string.IsNullOrEmpty(mediaDevId)
+                            ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, mediaDevId, StringComparison.OrdinalIgnoreCase))
+                            : null) ?? activeDev;
+                        _selectedChatDevice = (!string.IsNullOrEmpty(chatDevId)
+                            ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, chatDevId, StringComparison.OrdinalIgnoreCase))
+                            : null) ?? activeDev;
+
+                        OnPropertyChanged(nameof(SelectedGameDevice));
+                        OnPropertyChanged(nameof(SelectedMediaDevice));
+                        OnPropertyChanged(nameof(SelectedChatDevice));
+
+                        EnforceAllChannelRoutes();
+                    }
 #pragma warning restore MVVMTK0034
 
-                        Task.Run(() =>
-                        {
-                            try
-                            {
-                                _mixerService.RebindEndpoint(activeDev.Id);
-                            }
-                            catch { }
-                        });
-                    }
-                    finally
+                    string masterId = activeDev.Id;
+                    Task.Run(async () =>
                     {
-                        _isInternalDeviceSwitch = false;
-                    }
-                };
-                if (disp.CheckAccess()) act();
-                else disp.BeginInvoke(act);
+                        try
+                        {
+                            await _routingService.FlushAsync();
+                            _mixerService.RebindEndpoint(masterId);
+                        }
+                        catch { }
+                    });
+                }
+                finally
+                {
+                    _isInternalDeviceSwitch = false;
+                }
             };
 
-            _mixerService.MasterVolumeExternalChanged += OnMasterVolumeExternalChanged;
-            _mixerService.ActiveSessions.CollectionChanged += (s, e) => RefreshCategorizedLists();
-            RefreshCategorizedLists();
+            if (disp.CheckAccess()) act();
+            else disp.BeginInvoke(act);
         }
 
         public void ReloadFromConfig()
         {
-            var cfg = _configService.Config;
             _isExternalUpdate = true;
             try
             {
-                MasterVolume = cfg.MasterVolume;
-                GameVolume = cfg.GameVolume;
-                MediaVolume = cfg.MediaVolume;
-                ChatVolume = cfg.ChatVolume;
-                MicVolume = cfg.MicVolume;
+                lock (_configService.SyncRoot)
+                {
+                    var cfg = _configService.Config;
+                    MasterVolume = cfg.MasterVolume;
+                    GameVolume = cfg.GameVolume;
+                    MediaVolume = cfg.MediaVolume;
+                    ChatVolume = cfg.ChatVolume;
+                    MicVolume = cfg.MicVolume;
 
-                MasterMuted = cfg.MasterMuted;
-                GameMuted = cfg.GameMuted;
-                MediaMuted = cfg.MediaMuted;
-                ChatMuted = cfg.ChatMuted;
-                MicMuted = cfg.MicMuted;
+                    MasterMuted = cfg.MasterMuted;
+                    GameMuted = cfg.GameMuted;
+                    MediaMuted = cfg.MediaMuted;
+                    ChatMuted = cfg.ChatMuted;
+                    MicMuted = cfg.MicMuted;
 
-                ChatMixBalance = cfg.ChatMixBalance;
+                    ChatMixBalance = cfg.ChatMixBalance;
+                }
             }
             finally
             {
@@ -254,142 +269,64 @@ namespace NovaSonics.ViewModels
             RefreshCategorizedLists();
         }
 
-        public string? SelectedGameDeviceId
-        {
-            get => SelectedGameDevice?.Id ?? _configService.Config.GameDeviceId;
-            set
-            {
-                if (value == null) return;
-                var match = ActivePlaybackDevices.FirstOrDefault(d => d.Id == value);
-                if (match != null)
-                {
-                    SelectedGameDevice = match;
-                }
-                else
-                {
-                    _configService.Config.GameDeviceId = value;
-                    QueueSave();
-                }
-                OnPropertyChanged(nameof(SelectedGameDeviceId));
-            }
-        }
-
-        public string? SelectedMediaDeviceId
-        {
-            get => SelectedMediaDevice?.Id ?? _configService.Config.MediaDeviceId;
-            set
-            {
-                if (value == null) return;
-                var match = ActivePlaybackDevices.FirstOrDefault(d => d.Id == value);
-                if (match != null)
-                {
-                    SelectedMediaDevice = match;
-                }
-                else
-                {
-                    _configService.Config.MediaDeviceId = value;
-                    QueueSave();
-                }
-                OnPropertyChanged(nameof(SelectedMediaDeviceId));
-            }
-        }
-
-        public string? SelectedChatDeviceId
-        {
-            get => SelectedChatDevice?.Id ?? _configService.Config.ChatDeviceId;
-            set
-            {
-                if (value == null) return;
-                var match = ActivePlaybackDevices.FirstOrDefault(d => d.Id == value);
-                if (match != null)
-                {
-                    SelectedChatDevice = match;
-                }
-                else
-                {
-                    _configService.Config.ChatDeviceId = value;
-                    QueueSave();
-                }
-                OnPropertyChanged(nameof(SelectedChatDeviceId));
-            }
-        }
-
-        public string? SelectedMicDeviceId
-        {
-            get => SelectedMicDevice?.Id ?? _configService.Config.MicDeviceId;
-            set
-            {
-                if (value == null) return;
-                var match = CaptureDevices.FirstOrDefault(d => d.Id == value);
-                if (match != null)
-                {
-                    SelectedMicDevice = match;
-                }
-                else
-                {
-                    _configService.Config.MicDeviceId = value;
-                    _deviceService.SwitchCaptureDevice(value);
-                    QueueSave();
-                }
-                OnPropertyChanged(nameof(SelectedMicDeviceId));
-            }
-        }
-
-        private bool _hasPerformedInitialRebind;
-
         public void RebindSelectedDevices()
         {
-            var cfg = _configService.Config;
             string? prevMasterId = SelectedMasterDevice?.Id;
             string? prevGameId = SelectedGameDevice?.Id;
             string? prevMediaId = SelectedMediaDevice?.Id;
             string? prevChatId = SelectedChatDevice?.Id;
 
-            var defOut = ActivePlaybackDevices.FirstOrDefault(d => d.IsDefault) 
-                         ?? ActivePlaybackDevices.FirstOrDefault(d => d.Id == _deviceService.CurrentDefaultDevice?.Id) 
+            var defOut = ActivePlaybackDevices.FirstOrDefault(d => d.IsDefault)
+                         ?? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, _deviceService.CurrentDefaultDevice?.Id, StringComparison.OrdinalIgnoreCase))
                          ?? ActivePlaybackDevices.FirstOrDefault()
                          ?? _deviceService.CurrentDefaultDevice
                          ?? PlaybackDevices.FirstOrDefault(d => d.IsOnline)
                          ?? PlaybackDevices.FirstOrDefault();
 
-            var defIn = CaptureDevices.FirstOrDefault(d => d.IsDefault) 
-                        ?? CaptureDevices.FirstOrDefault(d => d.Id == _deviceService.CurrentDefaultCaptureDevice?.Id) 
+            var defIn = CaptureDevices.FirstOrDefault(d => d.IsDefault)
+                        ?? CaptureDevices.FirstOrDefault(d => string.Equals(d.Id, _deviceService.CurrentDefaultCaptureDevice?.Id, StringComparison.OrdinalIgnoreCase))
                         ?? CaptureDevices.FirstOrDefault();
+
+            string? cfgMasterId, cfgGameId, cfgMediaId, cfgChatId, cfgMicId;
+            bool syncAll;
+            lock (_configService.SyncRoot)
+            {
+                var cfg = _configService.Config;
+                cfgMasterId = cfg.MasterDeviceId;
+                cfgGameId = cfg.GameDeviceId;
+                cfgMediaId = cfg.MediaDeviceId;
+                cfgChatId = cfg.ChatDeviceId;
+                cfgMicId = cfg.MicDeviceId;
+                syncAll = cfg.UseSameDeviceOnAllChannels;
+            }
 
             _isInternalDeviceSwitch = true;
             try
             {
-                var targetMaster = (!string.IsNullOrEmpty(cfg.MasterDeviceId) 
-                    ? ActivePlaybackDevices.FirstOrDefault(d => d.Id == cfg.MasterDeviceId) 
+                var targetMaster = (!string.IsNullOrEmpty(cfgMasterId)
+                    ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, cfgMasterId, StringComparison.OrdinalIgnoreCase))
                     : null) ?? defOut;
 
-                var targetGame = (!string.IsNullOrEmpty(cfg.GameDeviceId) 
-                    ? ActivePlaybackDevices.FirstOrDefault(d => d.Id == cfg.GameDeviceId) 
-                    : null) ?? targetMaster ?? defOut;
+                var targetGame = syncAll
+                    ? (targetMaster ?? defOut)
+                    : ((!string.IsNullOrEmpty(cfgGameId)
+                        ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, cfgGameId, StringComparison.OrdinalIgnoreCase))
+                        : null) ?? targetMaster ?? defOut);
 
-                var targetMedia = (!string.IsNullOrEmpty(cfg.MediaDeviceId) 
-                    ? ActivePlaybackDevices.FirstOrDefault(d => d.Id == cfg.MediaDeviceId) 
-                    : null) ?? targetMaster ?? defOut;
+                var targetMedia = syncAll
+                    ? (targetMaster ?? defOut)
+                    : ((!string.IsNullOrEmpty(cfgMediaId)
+                        ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, cfgMediaId, StringComparison.OrdinalIgnoreCase))
+                        : null) ?? targetMaster ?? defOut);
 
-                var targetChat = (!string.IsNullOrEmpty(cfg.ChatDeviceId) 
-                    ? ActivePlaybackDevices.FirstOrDefault(d => d.Id == cfg.ChatDeviceId) 
-                    : null) ?? targetMaster ?? defOut;
+                var targetChat = syncAll
+                    ? (targetMaster ?? defOut)
+                    : ((!string.IsNullOrEmpty(cfgChatId)
+                        ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, cfgChatId, StringComparison.OrdinalIgnoreCase))
+                        : null) ?? targetMaster ?? defOut);
 
-                bool syncAll = cfg.UseSameDeviceOnAllChannels ||
-                    (string.Equals(cfg.GameDeviceId, cfg.MediaDeviceId, StringComparison.OrdinalIgnoreCase) &&
-                     string.Equals(cfg.MediaDeviceId, cfg.ChatDeviceId, StringComparison.OrdinalIgnoreCase) &&
-                     !string.IsNullOrEmpty(cfg.GameDeviceId));
-
-                if (syncAll)
-                {
-                    cfg.UseSameDeviceOnAllChannels = true;
-                    targetGame = targetMaster ?? defOut;
-                    targetMedia = targetMaster ?? defOut;
-                    targetChat = targetMaster ?? defOut;
-                }
-
-                var targetMic = (!string.IsNullOrEmpty(cfg.MicDeviceId) 
-                    ? CaptureDevices.FirstOrDefault(d => d.Id == cfg.MicDeviceId) 
+                var targetMic = (!string.IsNullOrEmpty(cfgMicId)
+                    ? CaptureDevices.FirstOrDefault(d => string.Equals(d.Id, cfgMicId, StringComparison.OrdinalIgnoreCase))
                     : null) ?? defIn;
 
                 bool devicesChanged = !_hasPerformedInitialRebind ||
@@ -415,24 +352,20 @@ namespace NovaSonics.ViewModels
                 OnPropertyChanged(nameof(SelectedMicDevice));
 #pragma warning restore MVVMTK0034
 
-                if (SelectedMasterDevice != null)
+                lock (_configService.SyncRoot)
                 {
-                    ActiveEndpointName = SelectedMasterDevice.Name;
-                    if (string.IsNullOrEmpty(cfg.MasterDeviceId)) cfg.MasterDeviceId = SelectedMasterDevice.Id;
+                    var cfg = _configService.Config;
+                    if (SelectedMasterDevice != null && string.IsNullOrEmpty(cfg.MasterDeviceId))
+                        cfg.MasterDeviceId = SelectedMasterDevice.Id;
+                    if (SelectedGameDevice != null && string.IsNullOrEmpty(cfg.GameDeviceId))
+                        cfg.GameDeviceId = SelectedGameDevice.Id;
+                    if (SelectedMediaDevice != null && string.IsNullOrEmpty(cfg.MediaDeviceId))
+                        cfg.MediaDeviceId = SelectedMediaDevice.Id;
+                    if (SelectedChatDevice != null && string.IsNullOrEmpty(cfg.ChatDeviceId))
+                        cfg.ChatDeviceId = SelectedChatDevice.Id;
+                    if (SelectedMicDevice != null && string.IsNullOrEmpty(cfg.MicDeviceId))
+                        cfg.MicDeviceId = SelectedMicDevice.Id;
                 }
-                if (SelectedGameDevice != null && string.IsNullOrEmpty(cfg.GameDeviceId))
-                    cfg.GameDeviceId = SelectedGameDevice.Id;
-                if (SelectedMediaDevice != null && string.IsNullOrEmpty(cfg.MediaDeviceId))
-                    cfg.MediaDeviceId = SelectedMediaDevice.Id;
-                if (SelectedChatDevice != null && string.IsNullOrEmpty(cfg.ChatDeviceId))
-                    cfg.ChatDeviceId = SelectedChatDevice.Id;
-                if (SelectedMicDevice != null && string.IsNullOrEmpty(cfg.MicDeviceId))
-                    cfg.MicDeviceId = SelectedMicDevice.Id;
-
-                OnPropertyChanged(nameof(SelectedGameDeviceId));
-                OnPropertyChanged(nameof(SelectedMediaDeviceId));
-                OnPropertyChanged(nameof(SelectedChatDeviceId));
-                OnPropertyChanged(nameof(SelectedMicDeviceId));
 
                 if (devicesChanged && targetMaster != null)
                 {
@@ -446,11 +379,12 @@ namespace NovaSonics.ViewModels
                         EnforceAllChannelRoutes();
                     }
 
-                    string? masterId = targetMaster.Id;
-                    Task.Run(() =>
+                    string masterId = targetMaster.Id;
+                    Task.Run(async () =>
                     {
                         try
                         {
+                            await _routingService.FlushAsync();
                             _mixerService.RebindEndpoint(masterId);
                         }
                         catch { }
@@ -463,257 +397,152 @@ namespace NovaSonics.ViewModels
             }
         }
 
-        private HashSet<string> GetMediaProcessNames()
+        private HashSet<string> GetChannelProcessNames(AppChannel channel, ObservableCollection<AppSessionModel> channelSessions)
         {
-            var apps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var s in MediaSessions)
+            string channelKey = channel switch
             {
-                if (!string.IsNullOrEmpty(s.ProcessName)) apps.Add(s.ProcessName);
-            }
-            foreach (var s in AllSessions.Where(a => a.Channel == AppChannel.Media))
-            {
-                if (!string.IsNullOrEmpty(s.ProcessName)) apps.Add(s.ProcessName);
-            }
-            foreach (var kv in _configService.Config.AppChannelAssignments)
-            {
-                if (string.Equals(kv.Value, "media", StringComparison.OrdinalIgnoreCase)) apps.Add(kv.Key);
-            }
-            return apps;
-        }
+                AppChannel.Media => "media",
+                AppChannel.Chat => "chat",
+                AppChannel.Game => "game",
+                _ => "master"
+            };
 
-        private HashSet<string> GetGameProcessNames()
-        {
             var apps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var s in GameSessions)
+            foreach (var s in channelSessions)
             {
                 if (!string.IsNullOrEmpty(s.ProcessName)) apps.Add(s.ProcessName);
             }
-            foreach (var s in AllSessions.Where(a => a.Channel == AppChannel.Game))
+            foreach (var s in AllSessions.Where(a => a.Channel == channel))
             {
                 if (!string.IsNullOrEmpty(s.ProcessName)) apps.Add(s.ProcessName);
             }
-            foreach (var kv in _configService.Config.AppChannelAssignments)
+            lock (_configService.SyncRoot)
             {
-                if (string.Equals(kv.Value, "game", StringComparison.OrdinalIgnoreCase)) apps.Add(kv.Key);
-            }
-            return apps;
-        }
-
-        private HashSet<string> GetChatProcessNames()
-        {
-            var apps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var s in ChatSessions)
-            {
-                if (!string.IsNullOrEmpty(s.ProcessName)) apps.Add(s.ProcessName);
-            }
-            foreach (var s in AllSessions.Where(a => a.Channel == AppChannel.Chat))
-            {
-                if (!string.IsNullOrEmpty(s.ProcessName)) apps.Add(s.ProcessName);
-            }
-            foreach (var kv in _configService.Config.AppChannelAssignments)
-            {
-                if (string.Equals(kv.Value, "chat", StringComparison.OrdinalIgnoreCase)) apps.Add(kv.Key);
+                foreach (var kv in _configService.Config.AppChannelAssignments)
+                {
+                    if (string.Equals(kv.Value, channelKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        apps.Add(kv.Key);
+                    }
+                }
             }
             return apps;
         }
 
         public void EnforceAllChannelRoutes()
         {
-            if (_configService.Config.UseSameDeviceOnAllChannels) return;
-
-            string? gameDevId = SelectedGameDevice?.Id ?? _configService.Config.GameDeviceId;
-            string? mediaDevId = SelectedMediaDevice?.Id ?? _configService.Config.MediaDeviceId;
-            string? chatDevId = SelectedChatDevice?.Id ?? _configService.Config.ChatDeviceId;
-
-            var gameApps = GetGameProcessNames();
-            var mediaApps = GetMediaProcessNames();
-            var chatApps = GetChatProcessNames();
-
-            if (!string.IsNullOrEmpty(gameDevId))
+            bool useSame;
+            string? gameDevId, mediaDevId, chatDevId;
+            lock (_configService.SyncRoot)
             {
-                _routingService.RouteAppsToDevice(gameApps, gameDevId);
+                var cfg = _configService.Config;
+                useSame = cfg.UseSameDeviceOnAllChannels;
+                gameDevId = SelectedGameDevice?.Id ?? cfg.GameDeviceId;
+                mediaDevId = SelectedMediaDevice?.Id ?? cfg.MediaDeviceId;
+                chatDevId = SelectedChatDevice?.Id ?? cfg.ChatDeviceId;
             }
-            if (!string.IsNullOrEmpty(mediaDevId))
-            {
-                _routingService.RouteAppsToDevice(mediaApps, mediaDevId);
-            }
-            if (!string.IsNullOrEmpty(chatDevId))
-            {
-                _routingService.RouteAppsToDevice(chatApps, chatDevId);
-            }
+            if (useSame) return;
+
+            var gameApps = GetChannelProcessNames(AppChannel.Game, GameSessions);
+            var mediaApps = GetChannelProcessNames(AppChannel.Media, MediaSessions);
+            var chatApps = GetChannelProcessNames(AppChannel.Chat, ChatSessions);
+
+            if (!string.IsNullOrEmpty(gameDevId)) _routingService.RouteAppsToDevice(gameApps, gameDevId);
+            if (!string.IsNullOrEmpty(mediaDevId)) _routingService.RouteAppsToDevice(mediaApps, mediaDevId);
+            if (!string.IsNullOrEmpty(chatDevId)) _routingService.RouteAppsToDevice(chatApps, chatDevId);
         }
 
-        partial void OnSelectedMasterDeviceChanged(AudioDeviceModel? value)
+        private void HandleChannelDeviceChanged(AppChannel channel, AudioDeviceModel? value)
         {
             if (_isInternalDeviceSwitch || value == null) return;
-            if (string.Equals(_configService.Config.MasterDeviceId, value.Id, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(ActiveEndpointName, value.Name, StringComparison.Ordinal)) return;
 
-            _configService.Config.MasterDeviceId = value.Id;
-            ActiveEndpointName = value.Name;
-            QueueSave();
-
-            string devId = value.Id;
-            bool syncAll = _configService.Config.UseSameDeviceOnAllChannels;
-
-            if (syncAll)
+            bool? syncModeChangedTo = null;
+            lock (_configService.SyncRoot)
             {
-                _isInternalDeviceSwitch = true;
-                try
+                var cfg = _configService.Config;
+                string? currentSaved = channel switch
                 {
-                    SelectedGameDevice = value;
-                    SelectedMediaDevice = value;
-                    SelectedChatDevice = value;
-                    _configService.Config.GameDeviceId = value.Id;
-                    _configService.Config.MediaDeviceId = value.Id;
-                    _configService.Config.ChatDeviceId = value.Id;
-                    OnPropertyChanged(nameof(SelectedGameDeviceId));
-                    OnPropertyChanged(nameof(SelectedMediaDeviceId));
-                    OnPropertyChanged(nameof(SelectedChatDeviceId));
-                }
-                finally
-                {
-                    _isInternalDeviceSwitch = false;
-                }
-            }
+                    AppChannel.Game => cfg.GameDeviceId,
+                    AppChannel.Media => cfg.MediaDeviceId,
+                    AppChannel.Chat => cfg.ChatDeviceId,
+                    _ => null
+                };
+                if (string.Equals(currentSaved, value.Id, StringComparison.OrdinalIgnoreCase)) return;
 
-            Task.Run(() =>
-            {
-                try
+                switch (channel)
                 {
-                    if (!syncAll)
+                    case AppChannel.Game: cfg.GameDeviceId = value.Id; break;
+                    case AppChannel.Media: cfg.MediaDeviceId = value.Id; break;
+                    case AppChannel.Chat: cfg.ChatDeviceId = value.Id; break;
+                }
+
+                string? masterId = SelectedMasterDevice?.Id ?? cfg.MasterDeviceId;
+                if (!string.IsNullOrEmpty(masterId))
+                {
+                    bool allMatchMaster =
+                        string.Equals(cfg.GameDeviceId, masterId, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(cfg.MediaDeviceId, masterId, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(cfg.ChatDeviceId, masterId, StringComparison.OrdinalIgnoreCase);
+
+                    if (!allMatchMaster && cfg.UseSameDeviceOnAllChannels)
                     {
-                        EnforceAllChannelRoutes();
+                        cfg.UseSameDeviceOnAllChannels = false;
+                        syncModeChangedTo = false;
                     }
-
-                    if (_deviceService.CurrentDefaultDevice?.Id != devId)
+                    else if (allMatchMaster && !cfg.UseSameDeviceOnAllChannels)
                     {
-                        _deviceService.SwitchToDevice(devId);
+                        cfg.UseSameDeviceOnAllChannels = true;
+                        syncModeChangedTo = true;
                     }
-
-                    if (syncAll)
-                    {
-                        _routingService.ClearAllPersistedEndpoints();
-                    }
-
-                    _mixerService.RebindEndpoint();
                 }
-                catch { }
-            });
-        }
-
-        partial void OnSelectedGameDeviceChanged(AudioDeviceModel? value)
-        {
-            OnPropertyChanged(nameof(SelectedGameDeviceId));
-            if (_isInternalDeviceSwitch || value == null) return;
-            if (string.Equals(_configService.Config.GameDeviceId, value.Id, StringComparison.OrdinalIgnoreCase)) return;
-
-            _configService.Config.GameDeviceId = value.Id;
-
-            if (SelectedMasterDevice != null && !string.Equals(value.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                _configService.Config.UseSameDeviceOnAllChannels = false;
             }
-            else if (SelectedMasterDevice != null &&
-                     string.Equals(value.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase) &&
-                     string.Equals(SelectedMediaDevice?.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase) &&
-                     string.Equals(SelectedChatDevice?.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase))
+
+            if (syncModeChangedTo.HasValue)
             {
-                _configService.Config.UseSameDeviceOnAllChannels = true;
+                _configService.NotifyUseSameDeviceChanged(syncModeChangedTo.Value);
             }
 
             QueueSave();
 
-            // Never change the system-wide default endpoint from the GAME dropdown!
-            // Explicitly pin all channels (Game, Media, Chat) to their assigned device IDs so no app on another channel is hijacked.
-            EnforceAllChannelRoutes();
-            Task.Run(() =>
+            if (syncModeChangedTo == true)
+            {
+                _routingService.ClearAllPersistedEndpoints();
+            }
+            else
+            {
+                EnforceAllChannelRoutes();
+            }
+
+            Task.Run(async () =>
             {
                 try
                 {
-                    _mixerService.RebindEndpoint();
+                    await _routingService.FlushAsync();
+                    _mixerService.RebindEndpoint(force: true);
                 }
                 catch { }
             });
         }
 
-        partial void OnSelectedMediaDeviceChanged(AudioDeviceModel? value)
-        {
-            OnPropertyChanged(nameof(SelectedMediaDeviceId));
-            if (_isInternalDeviceSwitch || value == null) return;
-            if (string.Equals(_configService.Config.MediaDeviceId, value.Id, StringComparison.OrdinalIgnoreCase)) return;
+        partial void OnSelectedGameDeviceChanged(AudioDeviceModel? value) =>
+            HandleChannelDeviceChanged(AppChannel.Game, value);
 
-            _configService.Config.MediaDeviceId = value.Id;
+        partial void OnSelectedMediaDeviceChanged(AudioDeviceModel? value) =>
+            HandleChannelDeviceChanged(AppChannel.Media, value);
 
-            if (SelectedMasterDevice != null && !string.Equals(value.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                _configService.Config.UseSameDeviceOnAllChannels = false;
-            }
-            else if (SelectedMasterDevice != null &&
-                     string.Equals(value.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase) &&
-                     string.Equals(SelectedGameDevice?.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase) &&
-                     string.Equals(SelectedChatDevice?.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                _configService.Config.UseSameDeviceOnAllChannels = true;
-            }
-
-            QueueSave();
-
-            // Never change the system-wide default endpoint from the MEDIA dropdown!
-            // Explicitly pin all channels (Game, Media, Chat) to their assigned device IDs.
-            EnforceAllChannelRoutes();
-            Task.Run(() =>
-            {
-                try
-                {
-                    _mixerService.RebindEndpoint();
-                }
-                catch { }
-            });
-        }
-
-        partial void OnSelectedChatDeviceChanged(AudioDeviceModel? value)
-        {
-            OnPropertyChanged(nameof(SelectedChatDeviceId));
-            if (_isInternalDeviceSwitch || value == null) return;
-            if (string.Equals(_configService.Config.ChatDeviceId, value.Id, StringComparison.OrdinalIgnoreCase)) return;
-
-            _configService.Config.ChatDeviceId = value.Id;
-
-            if (SelectedMasterDevice != null && !string.Equals(value.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                _configService.Config.UseSameDeviceOnAllChannels = false;
-            }
-            else if (SelectedMasterDevice != null &&
-                     string.Equals(value.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase) &&
-                     string.Equals(SelectedGameDevice?.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase) &&
-                     string.Equals(SelectedMediaDevice?.Id, SelectedMasterDevice.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                _configService.Config.UseSameDeviceOnAllChannels = true;
-            }
-
-            QueueSave();
-
-            // Never change the system-wide default endpoint from the CHAT dropdown!
-            // Explicitly pin all channels (Game, Media, Chat) to their assigned device IDs.
-            EnforceAllChannelRoutes();
-            Task.Run(() =>
-            {
-                try
-                {
-                    _mixerService.RebindEndpoint();
-                }
-                catch { }
-            });
-        }
+        partial void OnSelectedChatDeviceChanged(AudioDeviceModel? value) =>
+            HandleChannelDeviceChanged(AppChannel.Chat, value);
 
         partial void OnSelectedMicDeviceChanged(AudioDeviceModel? value)
         {
-            OnPropertyChanged(nameof(SelectedMicDeviceId));
             if (_isInternalDeviceSwitch || value == null) return;
-            if (string.Equals(_configService.Config.MicDeviceId, value.Id, StringComparison.OrdinalIgnoreCase)) return;
 
-            _configService.Config.MicDeviceId = value.Id;
+            lock (_configService.SyncRoot)
+            {
+                if (string.Equals(_configService.Config.MicDeviceId, value.Id, StringComparison.OrdinalIgnoreCase)) return;
+                _configService.Config.MicDeviceId = value.Id;
+            }
+
             string micId = value.Id;
             QueueSave();
 
@@ -760,10 +589,6 @@ namespace NovaSonics.ViewModels
             MediaPeak = 0f;
             ChatPeak = 0f;
             MicPeak = 0f;
-            foreach (var s in AllSessions)
-            {
-                s.PeakValue = 0f;
-            }
         }
 
         private void QueueSave()
@@ -786,8 +611,11 @@ namespace NovaSonics.ViewModels
                 {
                     MasterVolume = e.volume;
                     MasterMuted = e.isMuted;
-                    _configService.Config.MasterVolume = e.volume;
-                    _configService.Config.MasterMuted = e.isMuted;
+                    lock (_configService.SyncRoot)
+                    {
+                        _configService.Config.MasterVolume = e.volume;
+                        _configService.Config.MasterMuted = e.isMuted;
+                    }
                     QueueSave();
                 }
                 finally
@@ -801,35 +629,39 @@ namespace NovaSonics.ViewModels
         {
             if (_isExternalUpdate) return;
             _mixerService.MasterVolume = value;
-            _configService.Config.MasterVolume = value;
+            lock (_configService.SyncRoot) { _configService.Config.MasterVolume = value; }
             QueueSave();
         }
 
         partial void OnGameVolumeChanged(float value)
         {
+            if (_isExternalUpdate) return;
             _mixerService.GameVolume = value;
-            _configService.Config.GameVolume = value;
+            lock (_configService.SyncRoot) { _configService.Config.GameVolume = value; }
             QueueSave();
         }
 
         partial void OnMediaVolumeChanged(float value)
         {
+            if (_isExternalUpdate) return;
             _mixerService.MediaVolume = value;
-            _configService.Config.MediaVolume = value;
+            lock (_configService.SyncRoot) { _configService.Config.MediaVolume = value; }
             QueueSave();
         }
 
         partial void OnChatVolumeChanged(float value)
         {
+            if (_isExternalUpdate) return;
             _mixerService.ChatVolume = value;
-            _configService.Config.ChatVolume = value;
+            lock (_configService.SyncRoot) { _configService.Config.ChatVolume = value; }
             QueueSave();
         }
 
         partial void OnMicVolumeChanged(float value)
         {
+            if (_isExternalUpdate) return;
             _mixerService.MicVolume = value;
-            _configService.Config.MicVolume = value;
+            lock (_configService.SyncRoot) { _configService.Config.MicVolume = value; }
             QueueSave();
         }
 
@@ -837,35 +669,39 @@ namespace NovaSonics.ViewModels
         {
             if (_isExternalUpdate) return;
             _mixerService.MasterMuted = value;
-            _configService.Config.MasterMuted = value;
+            lock (_configService.SyncRoot) { _configService.Config.MasterMuted = value; }
             QueueSave();
         }
 
         partial void OnGameMutedChanged(bool value)
         {
+            if (_isExternalUpdate) return;
             _mixerService.GameMuted = value;
-            _configService.Config.GameMuted = value;
+            lock (_configService.SyncRoot) { _configService.Config.GameMuted = value; }
             QueueSave();
         }
 
         partial void OnMediaMutedChanged(bool value)
         {
+            if (_isExternalUpdate) return;
             _mixerService.MediaMuted = value;
-            _configService.Config.MediaMuted = value;
+            lock (_configService.SyncRoot) { _configService.Config.MediaMuted = value; }
             QueueSave();
         }
 
         partial void OnChatMutedChanged(bool value)
         {
+            if (_isExternalUpdate) return;
             _mixerService.ChatMuted = value;
-            _configService.Config.ChatMuted = value;
+            lock (_configService.SyncRoot) { _configService.Config.ChatMuted = value; }
             QueueSave();
         }
 
         partial void OnMicMutedChanged(bool value)
         {
+            if (_isExternalUpdate) return;
             _mixerService.MicMuted = value;
-            _configService.Config.MicMuted = value;
+            lock (_configService.SyncRoot) { _configService.Config.MicMuted = value; }
             QueueSave();
         }
 
@@ -878,7 +714,7 @@ namespace NovaSonics.ViewModels
             {
                 ChatMixBalance = clamped;
                 _mixerService.ChatMixBalance = clamped;
-                _configService.Config.ChatMixBalance = clamped;
+                lock (_configService.SyncRoot) { _configService.Config.ChatMixBalance = clamped; }
                 QueueSave();
             }
             finally
@@ -891,7 +727,7 @@ namespace NovaSonics.ViewModels
         {
             if (_isExternalUpdate) return;
             _mixerService.ChatMixBalance = value;
-            _configService.Config.ChatMixBalance = value;
+            lock (_configService.SyncRoot) { _configService.Config.ChatMixBalance = value; }
             QueueSave();
         }
 
@@ -917,6 +753,25 @@ namespace NovaSonics.ViewModels
             RefreshCategorizedLists();
         }
 
+        private static void DiffSessionCollection(ObservableCollection<AppSessionModel> target, List<AppSessionModel> desired)
+        {
+            for (int i = target.Count - 1; i >= 0; i--)
+            {
+                if (!desired.Contains(target[i]))
+                {
+                    target.RemoveAt(i);
+                }
+            }
+
+            foreach (var item in desired)
+            {
+                if (!target.Contains(item))
+                {
+                    target.Add(item);
+                }
+            }
+        }
+
         public void RefreshCategorizedLists()
         {
             var disp = App.Current?.Dispatcher;
@@ -924,29 +779,27 @@ namespace NovaSonics.ViewModels
 
             Action act = () =>
             {
-                MasterSessions.Clear();
-                GameSessions.Clear();
-                MediaSessions.Clear();
-                ChatSessions.Clear();
+                var master = new List<AppSessionModel>();
+                var game = new List<AppSessionModel>();
+                var media = new List<AppSessionModel>();
+                var chat = new List<AppSessionModel>();
 
                 foreach (var s in _mixerService.ActiveSessions)
                 {
                     switch (s.Channel)
                     {
-                        case AppChannel.Chat:
-                            ChatSessions.Add(s);
-                            break;
-                        case AppChannel.Media:
-                            MediaSessions.Add(s);
-                            break;
-                        case AppChannel.Game:
-                            GameSessions.Add(s);
-                            break;
-                        default:
-                            MasterSessions.Add(s);
-                            break;
+                        case AppChannel.Chat: chat.Add(s); break;
+                        case AppChannel.Media: media.Add(s); break;
+                        case AppChannel.Game: game.Add(s); break;
+                        default: master.Add(s); break;
                     }
                 }
+
+                // Diff in-place so existing WPF app pills keep their containers, hover, and drag state
+                DiffSessionCollection(MasterSessions, master);
+                DiffSessionCollection(GameSessions, game);
+                DiffSessionCollection(MediaSessions, media);
+                DiffSessionCollection(ChatSessions, chat);
             };
 
             if (disp.CheckAccess())

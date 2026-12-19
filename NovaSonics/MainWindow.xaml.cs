@@ -1,10 +1,8 @@
 using System;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
-using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
@@ -21,9 +19,12 @@ namespace NovaSonics
         private System.Windows.Forms.NotifyIcon? _notifyIcon;
         private bool _isExplicitExit;
         private int _lastTrayBattery = -2;
-        private bool _lastTrayOnline = false;
-        private bool _lastTrayCharging = false;
+        private bool _lastTrayOnline;
+        private bool _lastTrayCharging;
+        private int _lastTrayAlertThreshold = -1;
+        private WindowState _restoreWindowState = WindowState.Normal;
         private IntPtr _hwnd;
+        private HwndSource? _hwndSource;
 
         private const int WM_HOTKEY = 0x0312;
         private const int WM_DEVICECHANGE = 0x0219;
@@ -85,14 +86,21 @@ namespace NovaSonics
             SourceInitialized += MainWindow_SourceInitialized;
 
             IsVisibleChanged += (s, e) => UpdateUiActiveState();
-            StateChanged += (s, e) => UpdateUiActiveState();
+            StateChanged += (s, e) =>
+            {
+                if (WindowState != WindowState.Minimized)
+                {
+                    _restoreWindowState = WindowState;
+                }
+                UpdateUiActiveState();
+            };
         }
 
         private void MainWindow_SourceInitialized(object? sender, EventArgs e)
         {
             _hwnd = new WindowInteropHelper(this).Handle;
-            var source = HwndSource.FromHwnd(_hwnd);
-            source?.AddHook(HwndHook);
+            _hwndSource = HwndSource.FromHwnd(_hwnd);
+            _hwndSource?.AddHook(HwndHook);
 
             try
             {
@@ -171,7 +179,6 @@ namespace NovaSonics
 
                 RenderTrayIcon(false, 0, false);
 
-                _notifyIcon.DoubleClick += (s, e) => ToggleWindow();
                 _notifyIcon.Click += (s, e) =>
                 {
                     if (e is System.Windows.Forms.MouseEventArgs me && me.Button == System.Windows.Forms.MouseButtons.Left)
@@ -197,9 +204,11 @@ namespace NovaSonics
         private void RenderTrayIcon(bool isOnline, int batteryPercent, bool isCharging)
         {
             if (_notifyIcon == null) return;
+            int threshold = _configService.Config.BatteryAlertThreshold;
             if (_lastTrayOnline == isOnline &&
                 _lastTrayBattery == batteryPercent &&
                 _lastTrayCharging == isCharging &&
+                _lastTrayAlertThreshold == threshold &&
                 _notifyIcon.Icon != null)
             {
                 return;
@@ -208,6 +217,7 @@ namespace NovaSonics
             _lastTrayOnline = isOnline;
             _lastTrayBattery = batteryPercent;
             _lastTrayCharging = isCharging;
+            _lastTrayAlertThreshold = threshold;
 
             try
             {
@@ -330,7 +340,7 @@ namespace NovaSonics
         private void ShowWindow()
         {
             Show();
-            WindowState = WindowState.Normal;
+            WindowState = _restoreWindowState;
             Activate();
             Focus();
             if (_hwnd != IntPtr.Zero)
@@ -353,6 +363,12 @@ namespace NovaSonics
 
         private void UnregisterHotkeys()
         {
+            if (_hwndSource != null)
+            {
+                try { _hwndSource.RemoveHook(HwndHook); } catch { }
+                _hwndSource = null;
+            }
+
             if (_hwnd != IntPtr.Zero)
             {
                 UnregisterHotKey(_hwnd, HOTKEY_PREV_DEVICE);
@@ -360,6 +376,7 @@ namespace NovaSonics
                 UnregisterHotKey(_hwnd, HOTKEY_VOL_UP);
                 UnregisterHotKey(_hwnd, HOTKEY_VOL_DOWN);
                 UnregisterHotKey(_hwnd, HOTKEY_MUTE);
+                _hwnd = IntPtr.Zero;
             }
         }
 
@@ -383,6 +400,13 @@ namespace NovaSonics
                 _notifyIcon?.Dispose();
                 _notifyIcon = null;
                 base.OnClosing(e);
+
+                // App uses ShutdownMode=OnExplicitShutdown; ensure closing the window without tray-minimize exits cleanly
+                if (!_isExplicitExit && !isSessionEnding)
+                {
+                    _isExplicitExit = true;
+                    Application.Current?.Shutdown();
+                }
             }
         }
     }

@@ -19,6 +19,19 @@ namespace NovaSonics.Services
         private const string UserAgent = "NovaSonics-Updater";
         private const int BufferSize = 81920;
 
+        private static readonly HttpClient ApiHttpClient = CreateClient(TimeSpan.FromSeconds(10));
+        private static readonly HttpClient DownloadHttpClient = CreateClient(TimeSpan.FromMinutes(10));
+
+        private static HttpClient CreateClient(TimeSpan timeout)
+        {
+            var client = new HttpClient { Timeout = timeout };
+            client.DefaultRequestHeaders.Add("User-Agent", UserAgent);
+            return client;
+        }
+
+        private static Version NormalizeVersion(Version v) =>
+            new(v.Major, v.Minor, Math.Max(0, v.Build), Math.Max(0, v.Revision));
+
         public Version CurrentVersion { get; } = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 0, 0);
 
         public bool IsInstalledVersion => File.Exists(Path.Combine(AppContext.BaseDirectory, "unins000.exe"));
@@ -32,10 +45,7 @@ namespace NovaSonics.Services
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 cts.CancelAfter(TimeSpan.FromSeconds(10));
 
-                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-                client.DefaultRequestHeaders.Add("User-Agent", UserAgent);
-
-                using var response = await client.GetAsync(GitHubApiLatestReleaseUrl, cts.Token);
+                using var response = await ApiHttpClient.GetAsync(GitHubApiLatestReleaseUrl, cts.Token);
                 if (!response.IsSuccessStatusCode)
                 {
                     return null;
@@ -55,7 +65,7 @@ namespace NovaSonics.Services
                     return null;
                 }
 
-                bool isNewer = remoteVersion > CurrentVersion;
+                bool isNewer = NormalizeVersion(remoteVersion) > NormalizeVersion(CurrentVersion);
 
                 string? selectedDownloadUrl = null;
                 string? selectedAssetName = null;
@@ -119,8 +129,12 @@ namespace NovaSonics.Services
                 throw new InvalidOperationException("Download URL is not specified.");
             }
 
-            string assetName = !string.IsNullOrWhiteSpace(updateInfo.AssetName)
-                ? updateInfo.AssetName
+            string rawAssetName = !string.IsNullOrWhiteSpace(updateInfo.AssetName)
+                ? Path.GetFileName(updateInfo.AssetName)
+                : string.Empty;
+
+            string assetName = !string.IsNullOrWhiteSpace(rawAssetName)
+                ? rawAssetName
                 : (IsInstalledVersion ? "NovaSonics-Setup.exe" : "NovaSonics-Portable.zip");
 
             string tempDir = Path.GetTempPath();
@@ -132,10 +146,8 @@ namespace NovaSonics.Services
             }
 
             // 1. Stream asset with progress reporting
-            using (var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) })
+            using (var response = await DownloadHttpClient.GetAsync(updateInfo.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
             {
-                client.DefaultRequestHeaders.Add("User-Agent", UserAgent);
-                using var response = await client.GetAsync(updateInfo.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 response.EnsureSuccessStatusCode();
 
                 long? totalBytes = response.Content.Headers.ContentLength;
@@ -195,9 +207,9 @@ $installerPath = '{escapedInstallerPath}'
 $appDir = '{escapedAppDir}'
 $exePath = Join-Path $appDir 'NovaSonics.exe'
 
-# Wait up to 10 seconds for current process to exit
+# Wait up to 15 seconds for current process to exit cleanly
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-while ((Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) -and ($sw.Elapsed.TotalSeconds -lt 10)) {{
+while ((Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) -and ($sw.Elapsed.TotalSeconds -lt 15)) {{
     Start-Sleep -Milliseconds 200
 }}
 
@@ -213,16 +225,21 @@ if (![string]::IsNullOrEmpty($pfX86) -and $appDir.StartsWith($pfX86, [StringComp
 }}
 
 $setupArgs = '/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS'
+$installSucceeded = $false
 try {{
     if ($isProgramFiles) {{
-        Start-Process -FilePath $installerPath -ArgumentList $setupArgs -Verb RunAs -Wait
+        $proc = Start-Process -FilePath $installerPath -ArgumentList $setupArgs -Verb RunAs -Wait -PassThru
     }} else {{
-        Start-Process -FilePath $installerPath -ArgumentList $setupArgs -Wait
+        $proc = Start-Process -FilePath $installerPath -ArgumentList $setupArgs -Wait -PassThru
+    }}
+    if ($proc -and $proc.ExitCode -eq 0) {{
+        $installSucceeded = $true
     }}
 }} catch {{}}
 
-# Clean up installer artifact
-try {{ Remove-Item -Path $installerPath -Force -ErrorAction SilentlyContinue }} catch {{}}
+if ($installSucceeded) {{
+    try {{ Remove-Item -Path $installerPath -Force -ErrorAction SilentlyContinue }} catch {{}}
+}}
 
 # Relaunch NovaSonics.exe
 if (Test-Path $exePath) {{
@@ -250,29 +267,31 @@ try {{ Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue }} 
         private static void ApplyPortableUpdate(string zipPath, string appDir, int currentPid, string tempDir)
         {
             string stagingDir = Path.Combine(tempDir, "NovaSonics_Portable_Staging");
-            if (Directory.Exists(stagingDir))
+            try
             {
-                try { Directory.Delete(stagingDir, true); } catch { }
-            }
-            Directory.CreateDirectory(stagingDir);
+                if (Directory.Exists(stagingDir))
+                {
+                    try { Directory.Delete(stagingDir, true); } catch { }
+                }
+                Directory.CreateDirectory(stagingDir);
 
-            ZipFile.ExtractToDirectory(zipPath, stagingDir);
+                ZipFile.ExtractToDirectory(zipPath, stagingDir);
 
-            // Dynamically locate the directory inside staging that contains NovaSonics.exe
-            var matches = Directory.GetFiles(stagingDir, "NovaSonics.exe", SearchOption.AllDirectories);
-            if (matches.Length == 0)
-            {
-                throw new FileNotFoundException("NovaSonics.exe was not found inside the downloaded portable package.");
-            }
-            string sourcePayloadDir = Path.GetDirectoryName(matches[0])!;
+                var matches = Directory.GetFiles(stagingDir, "NovaSonics.exe", SearchOption.AllDirectories);
+                if (matches.Length == 0)
+                {
+                    throw new FileNotFoundException("NovaSonics.exe was not found inside the downloaded portable package.");
+                }
+                string sourcePayloadDir = Path.GetDirectoryName(matches[0])!;
 
-            string scriptPath = Path.Combine(tempDir, "novasonics_update_portable.ps1");
-            string escapedSourcePayloadDir = sourcePayloadDir.Replace("'", "''");
-            string escapedAppDir = appDir.Replace("'", "''");
-            string escapedStagingDir = stagingDir.Replace("'", "''");
-            string escapedZipPath = zipPath.Replace("'", "''");
+                string scriptPath = Path.Combine(tempDir, "novasonics_update_portable.ps1");
+                string escapedSourcePayloadDir = sourcePayloadDir.Replace("'", "''");
+                string escapedAppDir = appDir.Replace("'", "''");
+                string escapedStagingDir = stagingDir.Replace("'", "''");
+                string escapedZipPath = zipPath.Replace("'", "''");
 
-            string script = $@"
+                string script = $@"
+$ErrorActionPreference = 'Stop'
 $pidToWait = {currentPid}
 $sourcePayloadDir = '{escapedSourcePayloadDir}'
 $targetAppDir = '{escapedAppDir}'
@@ -280,14 +299,28 @@ $stagingDir = '{escapedStagingDir}'
 $zipPath = '{escapedZipPath}'
 $exePath = Join-Path $targetAppDir 'NovaSonics.exe'
 
-# Wait up to 10 seconds for current process to exit
+# Wait up to 15 seconds for current process to exit cleanly
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-while ((Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) -and ($sw.Elapsed.TotalSeconds -lt 10)) {{
+while ((Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) -and ($sw.Elapsed.TotalSeconds -lt 15)) {{
     Start-Sleep -Milliseconds 200
 }}
 
-# Copy all files and subdirectories into targetAppDir
-Copy-Item -Path ""$sourcePayloadDir\*"" -Destination ""$targetAppDir"" -Recurse -Force
+# Force-stop lingering process if it failed to exit in time so we never half-copy binaries
+if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{
+    try {{ Stop-Process -Id $pidToWait -Force -ErrorAction SilentlyContinue }} catch {{}}
+    Start-Sleep -Milliseconds 500
+}}
+
+# Retry copy up to 3 times in case AV scanner momentarily locks files
+for ($attempt = 1; $attempt -le 3; $attempt++) {{
+    try {{
+        Copy-Item -Path ""$sourcePayloadDir\*"" -Destination ""$targetAppDir"" -Recurse -Force
+        break
+    }} catch {{
+        if ($attempt -eq 3) {{ break }}
+        Start-Sleep -Milliseconds 500
+    }}
+}}
 
 # Clean up staging and downloaded zip
 try {{ Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue }} catch {{}}
@@ -302,18 +335,25 @@ if (Test-Path $exePath) {{
 try {{ Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}
 ";
 
-            File.WriteAllText(scriptPath, script);
+                File.WriteAllText(scriptPath, script);
 
-            var psi = new ProcessStartInfo
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                Process.Start(psi);
+
+                App.ExitApplication();
+            }
+            catch
             {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            Process.Start(psi);
-
-            App.ExitApplication();
+                try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true); } catch { }
+                try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+                throw;
+            }
         }
     }
 }

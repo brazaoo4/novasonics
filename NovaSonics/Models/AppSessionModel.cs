@@ -10,9 +10,11 @@ namespace NovaSonics.Models
         private int _processId;
 
         [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayLabel))]
         private string _processName = string.Empty;
 
         [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayLabel))]
         private string _displayName = string.Empty;
 
         [ObservableProperty]
@@ -20,18 +22,6 @@ namespace NovaSonics.Models
 
         [ObservableProperty]
         private AppChannel _channel = AppChannel.Game;
-
-        [ObservableProperty]
-        private float _volume = 1.0f;
-
-        [ObservableProperty]
-        private float _peakValue = 0.0f;
-
-        [ObservableProperty]
-        private bool _isMuted;
-
-        [ObservableProperty]
-        private bool _isPinned;
 
         public string DisplayLabel => string.IsNullOrWhiteSpace(DisplayName) ? ProcessName : DisplayName;
     }

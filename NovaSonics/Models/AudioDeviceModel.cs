@@ -17,9 +17,6 @@ namespace NovaSonics.Models
         private bool _isDefault;
 
         [ObservableProperty]
-        private bool _isActive;
-
-        [ObservableProperty]
         private bool _isExcluded;
 
         [ObservableProperty]
@@ -31,22 +28,49 @@ namespace NovaSonics.Models
         [ObservableProperty]
         private bool _isNextDevice;
 
-        [ObservableProperty]
-        private bool _isPreviousDevice;
+        public bool IsNovaHeadset => IsNovaHeadsetName(Name, Description);
 
-        public bool IsNovaHeadset => (Name.Contains("Nova", System.StringComparison.OrdinalIgnoreCase) ||
-                                      Name.Contains("Arctis", System.StringComparison.OrdinalIgnoreCase) ||
-                                      Description.Contains("Nova", System.StringComparison.OrdinalIgnoreCase) ||
-                                      Description.Contains("Arctis", System.StringComparison.OrdinalIgnoreCase)) &&
-                                     !Name.Contains("SteelSeries Sonar", System.StringComparison.OrdinalIgnoreCase);
+        public static bool IsNovaHeadsetName(string? friendlyName, string? deviceFriendlyName = null)
+        {
+            string name = friendlyName ?? string.Empty;
+            if (name.Contains("SteelSeries Sonar", System.StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            string devName = deviceFriendlyName ?? string.Empty;
+            return name.Contains("Nova", System.StringComparison.OrdinalIgnoreCase) ||
+                   name.Contains("Arctis", System.StringComparison.OrdinalIgnoreCase) ||
+                   devName.Contains("Nova", System.StringComparison.OrdinalIgnoreCase) ||
+                   devName.Contains("Arctis", System.StringComparison.OrdinalIgnoreCase);
+        }
 
         public override bool Equals(object? obj) => obj is AudioDeviceModel other && Equals(other);
 
-        public bool Equals(AudioDeviceModel? other) =>
-            other is not null && string.Equals(Id, other.Id, System.StringComparison.OrdinalIgnoreCase);
+        public bool Equals(AudioDeviceModel? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
 
-        public override int GetHashCode() =>
-            !string.IsNullOrEmpty(Id) ? System.StringComparer.OrdinalIgnoreCase.GetHashCode(Id) : 0;
+            if (!string.IsNullOrEmpty(Id) && !string.IsNullOrEmpty(other.Id))
+            {
+                return string.Equals(Id, other.Id, System.StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (string.IsNullOrEmpty(Id) && string.IsNullOrEmpty(other.Id) && !string.IsNullOrEmpty(Name))
+            {
+                return string.Equals(Name, other.Name, System.StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
+        }
+
+        public override int GetHashCode()
+        {
+            if (!string.IsNullOrEmpty(Id))
+                return System.StringComparer.OrdinalIgnoreCase.GetHashCode(Id);
+            if (!string.IsNullOrEmpty(Name))
+                return System.StringComparer.OrdinalIgnoreCase.GetHashCode(Name);
+            return 0;
+        }
 
         public override string ToString() => Name;
     }

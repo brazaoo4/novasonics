@@ -1,8 +1,10 @@
+using System;
+using System.Collections.ObjectModel;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Microsoft.Win32;
 using NovaSonics.Models;
 using NovaSonics.Services;
 
@@ -50,8 +52,6 @@ namespace NovaSonics.ViewModels
         [ObservableProperty]
         private double _downloadProgress;
 
-        public string AppVersion { get; } = $"v{System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0"}";
-
         public string CurrentVersionDisplay => _updateService.CurrentVersionDisplay;
 
         public class SleepTimerOption
@@ -60,7 +60,7 @@ namespace NovaSonics.ViewModels
             public int Minutes { get; set; }
         }
 
-        public System.Collections.Generic.List<SleepTimerOption> SleepTimerOptions { get; } = new()
+        public ObservableCollection<SleepTimerOption> SleepTimerOptions { get; } = new()
         {
             new() { Display = "Never", Minutes = 0 },
             new() { Display = "5 Minutes", Minutes = 5 },
@@ -80,33 +80,39 @@ namespace NovaSonics.ViewModels
             _notificationService = notificationService;
             _updateService = updateService;
 
-            // Delayed silent update check after 8 seconds
-            Task.Delay(8000).ContinueWith(_ => CheckForUpdatesSilently());
+            _ = DelayedSilentUpdateCheckAsync();
 
-            var cfg = _configService.Config;
-            _batteryAlertThreshold = cfg.BatteryAlertThreshold;
-            _sidetoneLevel = cfg.SidetoneLevel;
-            _inactiveTimerMinutes = cfg.InactiveTimerMinutes;
-            _micMuteBrightness = cfg.MicMuteBrightness;
-            _hardwareMicVolume = cfg.HardwareMicVolume;
-            _volumeLimiterEnabled = cfg.VolumeLimiterEnabled;
-            _startMinimizedToTray = cfg.StartMinimizedToTray;
+            lock (_configService.SyncRoot)
+            {
+                var cfg = _configService.Config;
+                _batteryAlertThreshold = cfg.BatteryAlertThreshold;
+                _sidetoneLevel = cfg.SidetoneLevel;
+                EnsureSleepTimerOptionExists(cfg.InactiveTimerMinutes);
+                _inactiveTimerMinutes = cfg.InactiveTimerMinutes;
+                _micMuteBrightness = cfg.MicMuteBrightness;
+                _hardwareMicVolume = cfg.HardwareMicVolume;
+                _volumeLimiterEnabled = cfg.VolumeLimiterEnabled;
+                _startMinimizedToTray = cfg.StartMinimizedToTray;
+            }
 
             _headsetService.SettingsSyncedFromDevice += (s, e) =>
             {
                 Application.Current?.Dispatcher?.BeginInvoke(() =>
                 {
                     var st = _headsetService.Status;
-                    bool needsMicHeal = st.IsHeadsetOnline && st.MicVolumeLevel == 0 && _configService.Config.HardwareMicVolume > 0;
-                    int healTarget = _configService.Config.HardwareMicVolume;
+                    int cfgMicVol;
+                    lock (_configService.SyncRoot) { cfgMicVol = _configService.Config.HardwareMicVolume; }
+
+                    bool needsMicHeal = st.IsHeadsetOnline && st.MicVolumeLevel == 0 && cfgMicVol > 0;
 
                     _isSyncingFromDevice = true;
                     try
                     {
+                        EnsureSleepTimerOptionExists(st.InactiveTimerMinutes);
                         SidetoneLevel = st.SidetoneLevel;
                         InactiveTimerMinutes = st.InactiveTimerMinutes;
                         MicMuteBrightness = st.MicMuteBrightness;
-                        HardwareMicVolume = needsMicHeal ? healTarget : st.MicVolumeLevel;
+                        HardwareMicVolume = needsMicHeal ? cfgMicVol : st.MicVolumeLevel;
                         VolumeLimiterEnabled = st.VolumeLimiterEnabled;
                     }
                     finally
@@ -116,56 +122,88 @@ namespace NovaSonics.ViewModels
 
                     if (needsMicHeal)
                     {
-                        _ = _headsetService.SetMicVolumeLevelAsync(healTarget);
+                        _ = _headsetService.SetMicVolumeLevelAsync(cfgMicVol);
                     }
                 });
             };
         }
 
+        public void SyncHardwareMicVolumeFromReset(int level)
+        {
+            _isSyncingFromDevice = true;
+            try
+            {
+                HardwareMicVolume = Math.Clamp(level, 0, 7);
+            }
+            finally
+            {
+                _isSyncingFromDevice = false;
+            }
+        }
+
+        private void EnsureSleepTimerOptionExists(int minutes)
+        {
+            int clamped = Math.Clamp(minutes, 0, 255);
+            if (SleepTimerOptions.Any(o => o.Minutes == clamped)) return;
+
+            var newOpt = new SleepTimerOption
+            {
+                Minutes = clamped,
+                Display = clamped == 0 ? "Never" : $"{clamped} Minutes"
+            };
+
+            int insertIdx = 0;
+            while (insertIdx < SleepTimerOptions.Count && SleepTimerOptions[insertIdx].Minutes < clamped)
+            {
+                insertIdx++;
+            }
+            SleepTimerOptions.Insert(insertIdx, newOpt);
+        }
+
         partial void OnBatteryAlertThresholdChanged(int value)
         {
-            _configService.Config.BatteryAlertThreshold = value;
+            lock (_configService.SyncRoot) { _configService.Config.BatteryAlertThreshold = value; }
             _configService.Save();
         }
 
         partial void OnSidetoneLevelChanged(int value)
         {
-            _configService.Config.SidetoneLevel = value;
+            lock (_configService.SyncRoot) { _configService.Config.SidetoneLevel = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetSidetoneAsync(value);
         }
 
         partial void OnInactiveTimerMinutesChanged(int value)
         {
-            _configService.Config.InactiveTimerMinutes = value;
+            lock (_configService.SyncRoot) { _configService.Config.InactiveTimerMinutes = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetInactiveTimerAsync(value);
         }
 
         partial void OnMicMuteBrightnessChanged(int value)
         {
-            _configService.Config.MicMuteBrightness = value;
+            lock (_configService.SyncRoot) { _configService.Config.MicMuteBrightness = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetMicMuteBrightnessAsync(value);
         }
 
         partial void OnHardwareMicVolumeChanged(int value)
         {
-            _configService.Config.HardwareMicVolume = value;
+            lock (_configService.SyncRoot) { _configService.Config.HardwareMicVolume = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetMicVolumeLevelAsync(value);
         }
 
         partial void OnVolumeLimiterEnabledChanged(bool value)
         {
-            _configService.Config.VolumeLimiterEnabled = value;
+            lock (_configService.SyncRoot) { _configService.Config.VolumeLimiterEnabled = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetVolumeLimiterAsync(value);
         }
 
         partial void OnStartMinimizedToTrayChanged(bool value)
         {
-            _configService.Config.StartMinimizedToTray = value;
+            lock (_configService.SyncRoot) { _configService.Config.StartMinimizedToTray = value; }
             _configService.Save();
             StartupHelper.SetEnabled(value);
         }
@@ -187,8 +225,14 @@ namespace NovaSonics.ViewModels
 
             if (sfd.ShowDialog() == true)
             {
-                _configService.ExportConfig(sfd.FileName);
-                _notificationService.ShowCustomToast("NovaSonics", "Settings successfully exported!");
+                if (_configService.ExportConfig(sfd.FileName))
+                {
+                    _notificationService.ShowCustomToast("NovaSonics", "Settings successfully exported!");
+                }
+                else
+                {
+                    _notificationService.ShowCustomToast("Export Failed", "Could not save settings to the selected file location.");
+                }
             }
         }
 
@@ -204,24 +248,43 @@ namespace NovaSonics.ViewModels
             {
                 if (_configService.ImportConfig(ofd.FileName))
                 {
-                    var cfg = _configService.Config;
-                    BatteryAlertThreshold = cfg.BatteryAlertThreshold;
-                    SidetoneLevel = cfg.SidetoneLevel;
-                    InactiveTimerMinutes = cfg.InactiveTimerMinutes;
-                    MicMuteBrightness = cfg.MicMuteBrightness;
-                    HardwareMicVolume = cfg.HardwareMicVolume;
-                    VolumeLimiterEnabled = cfg.VolumeLimiterEnabled;
-                    StartMinimizedToTray = cfg.StartMinimizedToTray;
+                    int batt, sidetone, inactive, led, micVol;
+                    bool limiter, tray;
+                    lock (_configService.SyncRoot)
+                    {
+                        var cfg = _configService.Config;
+                        batt = cfg.BatteryAlertThreshold;
+                        sidetone = cfg.SidetoneLevel;
+                        inactive = cfg.InactiveTimerMinutes;
+                        led = cfg.MicMuteBrightness;
+                        micVol = cfg.HardwareMicVolume;
+                        limiter = cfg.VolumeLimiterEnabled;
+                        tray = cfg.StartMinimizedToTray;
+                    }
+
+                    EnsureSleepTimerOptionExists(inactive);
+                    BatteryAlertThreshold = batt;
+                    SidetoneLevel = sidetone;
+                    InactiveTimerMinutes = inactive;
+                    MicMuteBrightness = led;
+                    HardwareMicVolume = micVol;
+                    VolumeLimiterEnabled = limiter;
+                    StartMinimizedToTray = tray;
 
                     _notificationService.ShowCustomToast("NovaSonics", "Settings successfully imported!");
+                }
+                else
+                {
+                    _notificationService.ShowCustomToast("Import Failed", "The selected file is not a valid NovaSonics configuration backup.");
                 }
             }
         }
 
-        private async Task CheckForUpdatesSilently()
+        private async Task DelayedSilentUpdateCheckAsync()
         {
             try
             {
+                await Task.Delay(8000);
                 var info = await _updateService.CheckForUpdateAsync();
                 if (info != null && info.IsUpdateAvailable)
                 {
@@ -253,14 +316,9 @@ namespace NovaSonics.ViewModels
 
                 _latestUpdateInfo = info;
                 IsUpdateAvailable = info.IsUpdateAvailable;
-                if (info.IsUpdateAvailable)
-                {
-                    UpdateStatusText = $"Update available: v{info.LatestVersion}";
-                }
-                else
-                {
-                    UpdateStatusText = "NovaSonics is up to date.";
-                }
+                UpdateStatusText = info.IsUpdateAvailable
+                    ? $"Update available: v{info.LatestVersion}"
+                    : "NovaSonics is up to date.";
             }
             catch (Exception ex)
             {

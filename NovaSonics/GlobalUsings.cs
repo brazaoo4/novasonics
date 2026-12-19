@@ -1,6 +1,8 @@
 global using Application = System.Windows.Application;
 global using UserControl = System.Windows.Controls.UserControl;
 global using Button = System.Windows.Controls.Button;
+global using ButtonBase = System.Windows.Controls.Primitives.ButtonBase;
+global using ComboBox = System.Windows.Controls.ComboBox;
 global using MouseEventArgs = System.Windows.Input.MouseEventArgs;
 global using DragEventArgs = System.Windows.DragEventArgs;
 global using DataObject = System.Windows.DataObject;

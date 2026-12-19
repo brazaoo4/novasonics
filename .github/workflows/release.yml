@@ -32,7 +32,7 @@ jobs:
       - name: Build Release & Package Installer
         shell: powershell
         run: |
-          ./build-release.ps1
+          ./build-release.ps1 -SkipLocalUpdate
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

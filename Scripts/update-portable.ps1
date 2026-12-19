@@ -68,7 +68,10 @@ if (![Version]::TryParse($remoteVerStr, [ref]$remoteVersion)) {
 
 Write-Host "Latest Release: v$($remoteVersion.ToString(3)) ($($release.html_url))" -ForegroundColor Green
 
-if (!$Force -and ($remoteVersion -le $currentVersion)) {
+$normRemote = [Version]::new($remoteVersion.Major, $remoteVersion.Minor, [Math]::Max(0, $remoteVersion.Build), [Math]::Max(0, $remoteVersion.Revision))
+$normCurrent = [Version]::new($currentVersion.Major, $currentVersion.Minor, [Math]::Max(0, $currentVersion.Build), [Math]::Max(0, $currentVersion.Revision))
+
+if (!$Force -and ($normRemote -le $normCurrent)) {
     Write-Host "`nNovaSonics is already up to date!" -ForegroundColor Green
     exit 0
 }

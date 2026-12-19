@@ -42,8 +42,5 @@ namespace NovaSonics.Models
 
         [ObservableProperty]
         private bool _volumeLimiterEnabled = true; // 0=105dB max, 1=99dB max
-
-        [ObservableProperty]
-        private bool _lowBatteryAlertFired;
     }
 }

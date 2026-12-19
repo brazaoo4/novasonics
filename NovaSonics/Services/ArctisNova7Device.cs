@@ -19,11 +19,14 @@ namespace NovaSonics.Services
         // Upgrade / Gen2 (0x22A1, 0x227E, 0x2298, 0x229E, 0x22A5, 0x22A7) uses 1-100% battery scale.
         public static readonly int[] SupportedPids =
         {
-            0x22A1, // Arctis Nova 7 (Upgrade TX - active hardware on this system)
+            0x22A1, // Arctis Nova 7 (Upgrade TX)
             0x227E, // Arctis Nova 7 Gen 2 TX
             0x2202, // Arctis Nova 7 Gen 1 TX
             0x2206, // Arctis Nova 7X Gen 1 TX
             0x220A, // Arctis Nova 7P Gen 1 TX
+            0x223A, // Arctis Nova 7 Diablo IV Edition TX
+            0x2258, // Arctis Nova 7 White TX
+            0x227A, // Arctis Nova 7 Dota 2 Edition TX
             0x2298, // Arctis Nova 7P Gen 2 TX
             0x229E, // Arctis Nova 7X Gen 2 TX
             0x22A5, // Arctis Nova 7X Upgrade TX
@@ -39,10 +42,15 @@ namespace NovaSonics.Services
         // (define (time-between-commands) 30) and 1500ms lockout after 0x09 save_to_flash.
         private const int CommandSpacingMs = 35;
         private const int FlashSaveBlockMs = 1500;
+        private const int FlashCommitDebounceMs = 2500;
+        private const int WriteCoalesceMs = 60;
         private const int PostConnectSettleMs = 1500;
 
-        private HidStream? _commandStream; // MI_03 Col01 (UsagePage 0xFFC0, Usage 0x0001)
-        private HidStream? _syncStream;    // MI_03 Col02 (UsagePage 0xFF00, Usage 0x0001)
+        private readonly bool _ownsPowerMonitor;
+        private SystemPowerMonitor? _powerMonitor;
+
+        private volatile HidStream? _commandStream; // MI_03 Col01 (UsagePage 0xFFC0, Usage 0x0001)
+        private volatile HidStream? _syncStream;    // MI_03 Col02 (UsagePage 0xFF00, Usage 0x0001)
         private string? _commandDevicePath;
         private int _activePid;
         private byte _lastConnectionByte = 0x02;
@@ -50,13 +58,26 @@ namespace NovaSonics.Services
         private DateTime _nextAllowedCommandUtc = DateTime.MinValue;
         private bool _hasInitialStatusRead;
         private int _settingsSyncGeneration;
+        private int _resumeGeneration;
 
         private CancellationTokenSource? _cts;
         private AutoResetEvent? _pollWakeEvent;
-        private SystemPowerMonitor? _powerMonitor;
         private readonly object _ioLock = new();
         private readonly object _flashTimerLock = new();
         private System.Threading.Timer? _flashCommitDebounceTimer;
+
+        // Latest-value-wins coalesced write queue: prevents slider drags from flooding _ioLock out of order
+        private readonly object _writeQueueLock = new();
+        private readonly Dictionary<byte, byte> _pendingRegisterWrites = new();
+        private float[]? _pendingEqBands;
+        private TaskCompletionSource<bool>? _pendingWriteFlushTcs;
+        private System.Threading.Timer? _writeCoalesceTimer;
+        private int _isDrainingWrites;
+
+        // Cached SteelSeriesEngine process presence check (avoids full OS process snapshots on rapid calls)
+        private DateTime _lastGgCheckUtc = DateTime.MinValue;
+        private bool _cachedGgRunning;
+
         private float _previousBalance = float.NaN;
         private bool? _lastNotifiedOnline;
 
@@ -70,17 +91,54 @@ namespace NovaSonics.Services
         private volatile bool _isSuspended;
         private volatile bool _forceStatusQuery;
 
+        public ArctisNova7Device(SystemPowerMonitor? sharedPowerMonitor = null)
+        {
+            if (sharedPowerMonitor != null)
+            {
+                _powerMonitor = sharedPowerMonitor;
+                _ownsPowerMonitor = false;
+            }
+            else
+            {
+                _ownsPowerMonitor = true;
+            }
+        }
+
         public void Start()
         {
             if (_cts != null) return;
             _cts = new CancellationTokenSource();
             _pollWakeEvent = new AutoResetEvent(false);
 
+            lock (_flashTimerLock)
+            {
+                _flashCommitDebounceTimer = new System.Threading.Timer(
+                    _ => { _ = CommitToFlashInternalAsync(); },
+                    null,
+                    Timeout.Infinite,
+                    Timeout.Infinite);
+            }
+
+            lock (_writeQueueLock)
+            {
+                _writeCoalesceTimer = new System.Threading.Timer(
+                    _ => DrainPendingWrites(),
+                    null,
+                    Timeout.Infinite,
+                    Timeout.Infinite);
+            }
+
             try
             {
-                _powerMonitor = new SystemPowerMonitor();
-                _powerMonitor.Suspending += OnSystemSuspending;
-                _powerMonitor.Resumed += OnSystemResumed;
+                if (_powerMonitor == null && _ownsPowerMonitor)
+                {
+                    _powerMonitor = new SystemPowerMonitor();
+                }
+                if (_powerMonitor != null)
+                {
+                    _powerMonitor.Suspending += OnSystemSuspending;
+                    _powerMonitor.Resumed += OnSystemResumed;
+                }
             }
             catch { }
 
@@ -137,13 +195,17 @@ namespace NovaSonics.Services
                 {
                     _powerMonitor.Suspending -= OnSystemSuspending;
                     _powerMonitor.Resumed -= OnSystemResumed;
-                    _powerMonitor.Dispose();
+                    if (_ownsPowerMonitor)
+                    {
+                        _powerMonitor.Dispose();
+                    }
                 }
                 catch { }
-                _powerMonitor = null;
+                if (_ownsPowerMonitor) _powerMonitor = null;
             }
 
-            CancelPendingFlashCommit();
+            ClearPendingWrites(disposeTimer: true);
+            CancelPendingFlashCommit(disposeTimer: true);
             CloseStreams();
 
             try { _pollWakeEvent?.Dispose(); } catch { }
@@ -166,13 +228,16 @@ namespace NovaSonics.Services
         private void OnSystemSuspending(object? sender, EventArgs e)
         {
             _isSuspended = true;
+            Interlocked.Increment(ref _resumeGeneration);
             Interlocked.Increment(ref _settingsSyncGeneration);
-            CancelPendingFlashCommit();
+            ClearPendingWrites(disposeTimer: false);
+            CancelPendingFlashCommit(disposeTimer: false);
             CloseStreams();
         }
 
         private void OnSystemResumed(object? sender, EventArgs e)
         {
+            int gen = Interlocked.Increment(ref _resumeGeneration);
             var token = _cts?.Token ?? CancellationToken.None;
             Task.Run(async () =>
             {
@@ -186,7 +251,8 @@ namespace NovaSonics.Services
                     return;
                 }
 
-                if (token.IsCancellationRequested) return;
+                // Abort if another suspend/resume cycle occurred while waiting
+                if (token.IsCancellationRequested || Volatile.Read(ref _resumeGeneration) != gen) return;
                 _isSuspended = false;
                 CloseStreams();
                 _forceStatusQuery = true;
@@ -194,18 +260,48 @@ namespace NovaSonics.Services
             });
         }
 
-        private void CancelPendingFlashCommit()
+        private void CancelPendingFlashCommit(bool disposeTimer = false)
         {
             lock (_flashTimerLock)
             {
-                _flashCommitDebounceTimer?.Dispose();
-                _flashCommitDebounceTimer = null;
+                if (disposeTimer)
+                {
+                    try { _flashCommitDebounceTimer?.Dispose(); } catch { }
+                    _flashCommitDebounceTimer = null;
+                }
+                else
+                {
+                    try { _flashCommitDebounceTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                }
             }
+        }
+
+        private void ClearPendingWrites(bool disposeTimer)
+        {
+            TaskCompletionSource<bool>? tcs;
+            lock (_writeQueueLock)
+            {
+                _pendingRegisterWrites.Clear();
+                _pendingEqBands = null;
+                tcs = _pendingWriteFlushTcs;
+                _pendingWriteFlushTcs = null;
+
+                if (disposeTimer)
+                {
+                    try { _writeCoalesceTimer?.Dispose(); } catch { }
+                    _writeCoalesceTimer = null;
+                }
+                else
+                {
+                    try { _writeCoalesceTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                }
+            }
+            tcs?.TrySetResult(false);
         }
 
         private void CloseStreams()
         {
-            CancelPendingFlashCommit();
+            CancelPendingFlashCommit(disposeTimer: false);
             lock (_ioLock)
             {
                 try { _commandStream?.Dispose(); } catch { }
@@ -219,7 +315,7 @@ namespace NovaSonics.Services
 
         private void CloseCommandStreamOnly()
         {
-            CancelPendingFlashCommit();
+            CancelPendingFlashCommit(disposeTimer: false);
             lock (_ioLock)
             {
                 try { _commandStream?.Dispose(); } catch { }
@@ -240,37 +336,45 @@ namespace NovaSonics.Services
 
         private void HandleFatalStreamError()
         {
+            ClearPendingWrites(disposeTimer: false);
             CloseStreams();
             Status.IsDeviceConnected = false;
             Status.IsCharging = false;
             Interlocked.Increment(ref _settingsSyncGeneration);
-            if (_lastNotifiedOnline != false)
-            {
-                NotifyPowerState(false);
-            }
+            NotifyPowerState(false);
             StatusUpdated?.Invoke(this, Status);
         }
 
         private void NotifyPowerState(bool isOnline)
         {
-            if (!isOnline)
-            {
-                Interlocked.Increment(ref _settingsSyncGeneration);
-                CancelPendingFlashCommit();
-                Status.IsCharging = false;
-            }
-
+            bool changed;
             lock (_ioLock)
             {
-                if (_lastNotifiedOnline == isOnline) return;
+                changed = (_lastNotifiedOnline != isOnline);
+                if (!changed) return;
                 _lastNotifiedOnline = isOnline;
                 Status.IsHeadsetOnline = isOnline;
             }
+
+            if (!isOnline)
+            {
+                Interlocked.Increment(ref _settingsSyncGeneration);
+                ClearPendingWrites(disposeTimer: false);
+                CancelPendingFlashCommit(disposeTimer: false);
+                Status.IsCharging = false;
+            }
+
             PowerStateChanged?.Invoke(this, isOnline);
         }
 
-        private static bool IsSteelSeriesEngineRunning()
+        private bool IsSteelSeriesEngineRunning()
         {
+            var now = DateTime.UtcNow;
+            if ((now - _lastGgCheckUtc).TotalSeconds < 10)
+            {
+                return _cachedGgRunning;
+            }
+
             try
             {
                 var procs = Process.GetProcessesByName("SteelSeriesEngine");
@@ -279,6 +383,8 @@ namespace NovaSonics.Services
                 {
                     try { procs[i].Dispose(); } catch { }
                 }
+                _cachedGgRunning = running;
+                _lastGgCheckUtc = now;
                 return running;
             }
             catch
@@ -292,12 +398,26 @@ namespace NovaSonics.Services
             var now = DateTime.UtcNow;
             if (now < _nextAllowedCommandUtc)
             {
-                int waitMs = (int)Math.Ceiling((_nextAllowedCommandUtc - now).TotalMilliseconds);
+                int waitMs = Math.Min((int)Math.Ceiling((_nextAllowedCommandUtc - now).TotalMilliseconds), FlashSaveBlockMs + 250);
                 if (waitMs > 0)
                 {
-                    Thread.Sleep(Math.Min(waitMs, FlashSaveBlockMs + 250));
+                    var cts = _cts;
+                    if (cts != null)
+                    {
+                        try { cts.Token.WaitHandle.WaitOne(waitMs); } catch { }
+                    }
+                    else
+                    {
+                        Thread.Sleep(waitMs);
+                    }
                 }
             }
+        }
+
+        private static string GetProductNameSafe(HidDevice dev)
+        {
+            try { return dev.GetProductName() ?? string.Empty; }
+            catch { return string.Empty; }
         }
 
         private bool EnsureConnected()
@@ -308,9 +428,16 @@ namespace NovaSonics.Services
 
                 try
                 {
-                    var devices = DeviceList.Local.GetHidDevices(VendorId)
-                        .Where(d => SupportedPids.Contains(d.ProductID))
-                        .ToList();
+                    var vendorDevices = DeviceList.Local.GetHidDevices(VendorId).ToList();
+                    var devices = vendorDevices.Where(d => SupportedPids.Contains(d.ProductID)).ToList();
+
+                    // Product-string fallback for future Nova 7 hardware revision PIDs
+                    if (devices.Count == 0)
+                    {
+                        devices = vendorDevices
+                            .Where(d => GetProductNameSafe(d).Contains("Arctis Nova 7", StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                    }
 
                     if (devices.Count == 0)
                     {
@@ -342,8 +469,9 @@ namespace NovaSonics.Services
                             d.GetMaxOutputReportLength() == 65 &&
                             GetUsagePageSafe(d) == 0xFFC0);
 
-                        if (cmdDev != null && cmdDev.TryOpen(out _commandStream))
+                        if (cmdDev != null && cmdDev.TryOpen(out HidStream? openedCmd))
                         {
+                            _commandStream = openedCmd;
                             _commandDevicePath = cmdDev.DevicePath;
                             _activePid = cmdDev.ProductID;
                             _consecutiveCommandTimeouts = 0;
@@ -358,9 +486,7 @@ namespace NovaSonics.Services
                                 0x223A => "Nova 7 D4",
                                 0x2258 => "Nova 7 White",
                                 0x227A => "Nova 7 Dota2",
-                                0x12e0 or 0x12e2 or 0x12e4 or 0x12e6 => "Nova Pro",
-                                0x2234 or 0x2238 => "Nova 5",
-                                _ => "Arctis Nova"
+                                _ => "Arctis Nova 7"
                             };
                         }
                     }
@@ -374,9 +500,10 @@ namespace NovaSonics.Services
                              d.DevicePath.Contains("&mi_05", StringComparison.OrdinalIgnoreCase) ||
                              d.DevicePath.Contains("col02", StringComparison.OrdinalIgnoreCase)));
 
-                        if (syncDev != null && syncDev.TryOpen(out _syncStream))
+                        if (syncDev != null && syncDev.TryOpen(out HidStream? openedSync))
                         {
-                            _syncStream.ReadTimeout = 1000;
+                            openedSync.ReadTimeout = 1000;
+                            _syncStream = openedSync;
                         }
                     }
 
@@ -406,38 +533,22 @@ namespace NovaSonics.Services
             return 0;
         }
 
-        private bool ApplyStatusResponse(byte[] resp, bool suppressPowerEvent = false)
+        private int DecodeBatteryPercent(byte rawBattery)
         {
-            byte connByte = resp[2];      // [0] Not paired, [1] Searching, [2] Paired offline, [3] Paired connected
-            byte battByte = resp[3];      // Gen2/Upgrade (0x22A1, 0x227E): 1..100%; Gen1 (0x2202): 0..4 (*25%)
-            byte chargeByte = resp[4];    // [0] Disconnected, [1] Charging, [2] Plugged not charging, [3] Discharging
-            byte gameAtten = resp[5];     // 0..100
-            byte chatAtten = resp[6];     // 0..100
+            return LegacyBatteryScalePids.Contains(_activePid)
+                ? Math.Clamp(rawBattery * 25, 0, 100)
+                : Math.Clamp((int)rawBattery, 0, 100);
+        }
 
-            _lastConnectionByte = connByte;
-            bool isOnline = (connByte == 0x03);
-            Status.IsHeadsetOnline = isOnline;
-            Status.IsCharging = isOnline && (chargeByte == 0x01);
-
-            if (isOnline)
-            {
-                int pct = LegacyBatteryScalePids.Contains(_activePid)
-                    ? Math.Clamp(battByte * 25, 0, 100)
-                    : Math.Clamp((int)battByte, 0, 100);
-                if (pct > 0)
-                {
-                    Status.BatteryPercent = pct;
-                }
-            }
-
-            int g = Math.Clamp((int)gameAtten, 0, 100);
-            int c = Math.Clamp((int)chatAtten, 0, 100);
+        private bool UpdateChatMixAttenuation(byte rawGame, byte rawChat)
+        {
+            int g = Math.Clamp((int)rawGame, 0, 100);
+            int c = Math.Clamp((int)rawChat, 0, 100);
             Status.GameAttenuation = g;
             Status.ChatAttenuation = c;
 
             // Calculate balance: -1.0 (Full Game) to +1.0 (Full Chat), 0.0 = Center
-            float rawBalance = (c - g) / 100.0f;
-            rawBalance = Math.Clamp(rawBalance, -1.0f, 1.0f);
+            float rawBalance = Math.Clamp((c - g) / 100.0f, -1.0f, 1.0f);
 
             // Center detent deadzone snap: when dial is within 5% of center (or both >= 95), snap strictly to 0.0f
             float balance = (Math.Abs(rawBalance) < 0.05f || (g >= 95 && c >= 95)) ? 0.0f : rawBalance;
@@ -451,7 +562,32 @@ namespace NovaSonics.Services
             {
                 _previousBalance = balance;
                 ChatMixChanged?.Invoke(this, balance);
+                return true;
             }
+            return false;
+        }
+
+        private bool ApplyStatusResponse(byte[] resp, bool suppressPowerEvent = false)
+        {
+            byte connByte = resp[2];      // [0] Not paired, [1] Searching, [2] Paired offline, [3] Paired connected
+            byte battByte = resp[3];      // Gen2/Upgrade: 1..100%; Gen1: 0..4 (*25%)
+            byte chargeByte = resp[4];    // [0] Disconnected, [1] Charging, [2] Plugged not charging, [3] Discharging
+
+            _lastConnectionByte = connByte;
+            bool isOnline = (connByte == 0x03);
+            Status.IsHeadsetOnline = isOnline;
+            Status.IsCharging = isOnline && (chargeByte == 0x01);
+
+            if (isOnline)
+            {
+                int pct = DecodeBatteryPercent(battByte);
+                if (pct > 0)
+                {
+                    Status.BatteryPercent = pct;
+                }
+            }
+
+            UpdateChatMixAttenuation(resp[5], resp[6]);
 
             if (!suppressPowerEvent && _lastNotifiedOnline != isOnline)
             {
@@ -508,7 +644,6 @@ namespace NovaSonics.Services
         {
             if (_hasInitialStatusRead)
             {
-                // Initial 0xB0 already succeeded in Start(); wait before first gentle heartbeat
                 WaitInterruptible(_syncStream != null ? 10000 : 3000, token);
             }
 
@@ -520,11 +655,8 @@ namespace NovaSonics.Services
                     continue;
                 }
 
-                bool ggRunning = IsSteelSeriesEngineRunning();
-                if (ggRunning)
+                if (IsSteelSeriesEngineRunning())
                 {
-                    // Yield 0xFFC0 command pipe cleanly while SteelSeries GG is running (pairing/reset/firmware ops)
-                    // Passive _syncStream continues delivering real-time power/battery/ChatMix events.
                     if (_commandStream != null)
                     {
                         CloseCommandStreamOnly();
@@ -541,25 +673,18 @@ namespace NovaSonics.Services
                 {
                     if (!EnsureConnected())
                     {
-                        if (_lastNotifiedOnline != false)
-                        {
-                            NotifyPowerState(false);
-                        }
+                        NotifyPowerState(false);
                         StatusUpdated?.Invoke(this, Status);
                         WaitInterruptible(5000, token);
                         continue;
                     }
 
-                    // If the dongle was just opened, let firmware settle briefly before querying 0xB0
                     if (!wasConnectedBefore)
                     {
-                        Thread.Sleep(150);
+                        token.WaitHandle.WaitOne(150);
+                        if (token.IsCancellationRequested) break;
                     }
 
-                    // Passive-first design matching SteelSeries Engine (.edevice spec):
-                    // _syncStream delivers instant 0xB9 (power), 0xB7 (battery), 0xBB (charging), and 0x45 (ChatMix) interrupts.
-                    // Send a gentle 0xB0 safety-net query only on connect/wake/topology-change or long heartbeat intervals,
-                    // never hammering the dongle MCU every 750ms while offline or pairing.
                     byte[]? resp = SendAndReceiveCommand(0xB0);
                     if (resp != null && resp.Length >= 8 && resp[1] == 0xB0)
                     {
@@ -583,17 +708,14 @@ namespace NovaSonics.Services
                 }
                 else if (_lastConnectionByte == 0x00 || _lastConnectionByte == 0x01)
                 {
-                    // Dongle is unpaired or actively searching/pairing: keep command bus completely quiet
                     nextWaitMs = 10000;
                 }
                 else if (_syncStream != null)
                 {
-                    // Healthy async interrupt stream: gentle heartbeat only (10s online, 15s offline)
                     nextWaitMs = Status.IsHeadsetOnline ? 10000 : 15000;
                 }
                 else
                 {
-                    // Fallback when sync interrupt interface is unavailable
                     nextWaitMs = 3000;
                 }
 
@@ -607,7 +729,6 @@ namespace NovaSonics.Services
             {
                 if (_isSuspended || !Status.IsHeadsetOnline) return;
 
-                // If battery hasn't been reported yet after a 0xB9 wake event, fetch 0xB0 once
                 if (Status.BatteryPercent <= 0)
                 {
                     byte[]? statusResp = SendAndReceiveCommand(0xB0);
@@ -624,7 +745,6 @@ namespace NovaSonics.Services
                 byte[]? audioResp = SendAndReceiveCommand(0x20);
                 if (audioResp != null && audioResp.Length >= 5 && audioResp[1] == 0x20)
                 {
-                    // Guard against all-zero waking/uninitialized response (prevents overwriting mic gain to 0)
                     bool isAllZero = audioResp[2] == 0 && audioResp[3] == 0 && audioResp[4] == 0;
                     if (!isAllZero)
                     {
@@ -673,33 +793,16 @@ namespace NovaSonics.Services
                     if (read >= 3)
                     {
                         byte cmd = buffer[1];
-                        if (cmd == 0x45 && read >= 4) // Real-time ChatMix dial turn: [ReportID, 0x45, Game(0-100), Chat(0-100)]
+                        if (cmd == 0x45 && read >= 4) // Real-time ChatMix dial turn
                         {
-                            int g = Math.Clamp((int)buffer[2], 0, 100);
-                            int c = Math.Clamp((int)buffer[3], 0, 100);
-                            Status.GameAttenuation = g;
-                            Status.ChatAttenuation = c;
-
-                            float rawBalance = (c - g) / 100.0f;
-                            rawBalance = Math.Clamp(rawBalance, -1.0f, 1.0f);
-                            float balance = (Math.Abs(rawBalance) < 0.05f || (g >= 95 && c >= 95)) ? 0.0f : rawBalance;
-                            Status.Balance = balance;
-
-                            if (float.IsNaN(_previousBalance) ||
-                                (balance == 0.0f && _previousBalance != 0.0f) ||
-                                (balance != 0.0f && _previousBalance == 0.0f) ||
-                                Math.Abs(balance - _previousBalance) >= 0.025f)
+                            if (UpdateChatMixAttenuation(buffer[2], buffer[3]))
                             {
-                                _previousBalance = balance;
-                                ChatMixChanged?.Invoke(this, balance);
                                 StatusUpdated?.Invoke(this, Status);
                             }
                         }
-                        else if (cmd == 0xB7) // Battery event: [ReportID, 0xB7, Battery] (implies PAIRED_CONNECTED per .edevice spec)
+                        else if (cmd == 0xB7) // Battery event (implies PAIRED_CONNECTED)
                         {
-                            int pct = LegacyBatteryScalePids.Contains(_activePid)
-                                ? Math.Clamp(buffer[2] * 25, 0, 100)
-                                : Math.Clamp((int)buffer[2], 0, 100);
+                            int pct = DecodeBatteryPercent(buffer[2]);
                             if (pct > 0)
                             {
                                 Status.BatteryPercent = pct;
@@ -712,7 +815,7 @@ namespace NovaSonics.Services
                             }
                             StatusUpdated?.Invoke(this, Status);
                         }
-                        else if (cmd == 0xB9) // Connection event: [ReportID, 0xB9, ConnState (3 = PAIRED_CONNECTED)]
+                        else if (cmd == 0xB9) // Connection event
                         {
                             _lastConnectionByte = buffer[2];
                             bool isOnline = (buffer[2] == 0x03);
@@ -726,7 +829,7 @@ namespace NovaSonics.Services
                                 StatusUpdated?.Invoke(this, Status);
                             }
                         }
-                        else if (cmd == 0xBB) // Charging event: [ReportID, 0xBB, ChargingState (1 = PLUGGED_IN_CHARGING)]
+                        else if (cmd == 0xBB) // Charging event
                         {
                             Status.IsCharging = Status.IsHeadsetOnline && (buffer[2] == 0x01);
                             StatusUpdated?.Invoke(this, Status);
@@ -764,7 +867,6 @@ namespace NovaSonics.Services
                 }
                 catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is UnauthorizedAccessException)
                 {
-                    // Dongle disconnected, USB hub reset, or Modern Standby invalidated handle: release zombie stream immediately
                     CloseSyncStreamOnly();
                     _forceStatusQuery = true;
                     try { _pollWakeEvent?.Set(); } catch { }
@@ -785,29 +887,37 @@ namespace NovaSonics.Services
             {
                 lock (_ioLock)
                 {
-                    if (_isSuspended || _commandStream == null) return null;
+                    var cmdStream = _commandStream;
+                    if (_isSuspended || cmdStream == null) return null;
 
                     try
                     {
                         WaitCommandSpacingLocked();
+                        if (_isSuspended || _commandStream == null) return null;
 
                         // Drain up to 4 stale unread input reports from ring buffer without spinning
-                        int oldTimeout = _commandStream.ReadTimeout;
-                        _commandStream.ReadTimeout = 5;
-                        byte[] drainBuf = new byte[65];
-                        for (int d = 0; d < 4; d++)
+                        int oldTimeout = cmdStream.ReadTimeout;
+                        try
                         {
-                            try
+                            cmdStream.ReadTimeout = 5;
+                            byte[] drainBuf = new byte[65];
+                            for (int d = 0; d < 4; d++)
                             {
-                                int drained = _commandStream.Read(drainBuf, 0, drainBuf.Length);
-                                if (drained <= 0) break;
-                            }
-                            catch (TimeoutException)
-                            {
-                                break;
+                                try
+                                {
+                                    int drained = cmdStream.Read(drainBuf, 0, drainBuf.Length);
+                                    if (drained <= 0) break;
+                                }
+                                catch (TimeoutException)
+                                {
+                                    break;
+                                }
                             }
                         }
-                        _commandStream.ReadTimeout = oldTimeout;
+                        finally
+                        {
+                            try { cmdStream.ReadTimeout = oldTimeout; } catch { }
+                        }
 
                         byte[] packet = new byte[65];
                         packet[0] = 0x00; // Report ID 0
@@ -817,22 +927,28 @@ namespace NovaSonics.Services
                             packet[i + 2] = args[i];
                         }
 
-                        _commandStream.Write(packet, 0, packet.Length);
+                        cmdStream.Write(packet, 0, packet.Length);
 
                         byte[] response = new byte[65];
-                        int bytesRead = _commandStream.Read(response, 0, response.Length);
+                        int bytesRead = cmdStream.Read(response, 0, response.Length);
                         _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
                         _consecutiveCommandTimeouts = 0;
 
                         if (bytesRead > 0)
                         {
-                            // If response opcode doesn't match commandId, try one more read in case an ack was in flight
                             if (response.Length >= 2 && response[1] != commandId)
                             {
-                                byte[] secondResp = new byte[65];
-                                int secondRead = _commandStream.Read(secondResp, 0, secondResp.Length);
-                                if (secondRead > 0 && secondResp[1] == commandId)
-                                    return secondResp;
+                                try
+                                {
+                                    byte[] secondResp = new byte[65];
+                                    int secondRead = cmdStream.Read(secondResp, 0, secondResp.Length);
+                                    if (secondRead > 0 && secondResp[1] == commandId)
+                                        return secondResp;
+                                }
+                                catch (TimeoutException)
+                                {
+                                    return null;
+                                }
                             }
                             return response;
                         }
@@ -875,11 +991,13 @@ namespace NovaSonics.Services
             {
                 lock (_ioLock)
                 {
-                    if (_isSuspended || _commandStream == null || !Status.IsHeadsetOnline) return false;
+                    var cmdStream = _commandStream;
+                    if (_isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return false;
 
                     try
                     {
                         WaitCommandSpacingLocked();
+                        if (_isSuspended || _commandStream == null || !Status.IsHeadsetOnline) return false;
 
                         byte[] packet = new byte[65];
                         packet[0] = 0x00;
@@ -889,7 +1007,7 @@ namespace NovaSonics.Services
                             packet[i + 2] = args[i];
                         }
 
-                        _commandStream.Write(packet, 0, packet.Length);
+                        cmdStream.Write(packet, 0, packet.Length);
                         _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
                         return true;
                     }
@@ -913,46 +1031,155 @@ namespace NovaSonics.Services
             }
         }
 
+        private Task EnqueueCoalescedRegisterWrite(byte opcode, byte val)
+        {
+            if (_cts == null) return Task.CompletedTask;
+            TaskCompletionSource<bool> tcs;
+            lock (_writeQueueLock)
+            {
+                if (_writeCoalesceTimer == null) return Task.CompletedTask;
+                _pendingRegisterWrites[opcode] = val;
+                _pendingWriteFlushTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                tcs = _pendingWriteFlushTcs;
+                try { _writeCoalesceTimer.Change(WriteCoalesceMs, Timeout.Infinite); } catch { }
+            }
+            return tcs.Task;
+        }
+
+        private Task EnqueueCoalescedEqWrite(float[] bands)
+        {
+            if (_cts == null) return Task.CompletedTask;
+            float[] copy = new float[10];
+            Array.Copy(bands, copy, 10);
+
+            TaskCompletionSource<bool> tcs;
+            lock (_writeQueueLock)
+            {
+                if (_writeCoalesceTimer == null) return Task.CompletedTask;
+                _pendingEqBands = copy;
+                _pendingWriteFlushTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                tcs = _pendingWriteFlushTcs;
+                try { _writeCoalesceTimer.Change(WriteCoalesceMs, Timeout.Infinite); } catch { }
+            }
+            return tcs.Task;
+        }
+
+        private void DrainPendingWrites()
+        {
+            if (Interlocked.CompareExchange(ref _isDrainingWrites, 1, 0) != 0) return;
+
+            try
+            {
+                while (true)
+                {
+                    List<KeyValuePair<byte, byte>> regBatch;
+                    float[]? eqBatch;
+                    TaskCompletionSource<bool>? batchTcs;
+
+                    lock (_writeQueueLock)
+                    {
+                        if (_pendingRegisterWrites.Count == 0 && _pendingEqBands == null)
+                        {
+                            batchTcs = _pendingWriteFlushTcs;
+                            _pendingWriteFlushTcs = null;
+                            batchTcs?.TrySetResult(true);
+                            break;
+                        }
+
+                        regBatch = _pendingRegisterWrites.ToList();
+                        _pendingRegisterWrites.Clear();
+                        eqBatch = _pendingEqBands;
+                        _pendingEqBands = null;
+                        batchTcs = _pendingWriteFlushTcs;
+                        _pendingWriteFlushTcs = null;
+                    }
+
+                    bool anyWritten = false;
+                    foreach (var kv in regBatch)
+                    {
+                        if (SendWriteRegister(kv.Key, kv.Value))
+                        {
+                            anyWritten = true;
+                        }
+                    }
+
+                    if (eqBatch != null)
+                    {
+                        if (WriteEqualizerBandsInternal(eqBatch))
+                        {
+                            anyWritten = true;
+                        }
+                    }
+
+                    if (anyWritten)
+                    {
+                        QueueFlashCommit();
+                    }
+
+                    batchTcs?.TrySetResult(anyWritten);
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _isDrainingWrites, 0);
+
+                // Check if new writes arrived right as we released the drain gate
+                bool hasMore;
+                lock (_writeQueueLock)
+                {
+                    hasMore = _pendingRegisterWrites.Count > 0 || _pendingEqBands != null;
+                }
+                if (hasMore)
+                {
+                    try { _writeCoalesceTimer?.Change(0, Timeout.Infinite); } catch { }
+                }
+            }
+        }
+
         private void QueueFlashCommit()
         {
             if (_isSuspended || !Status.IsHeadsetOnline) return;
             lock (_flashTimerLock)
             {
-                _flashCommitDebounceTimer?.Dispose();
-                _flashCommitDebounceTimer = new System.Threading.Timer(_ =>
-                {
-                    _ = CommitToFlashInternalAsync();
-                }, null, 2500, Timeout.Infinite);
+                try { _flashCommitDebounceTimer?.Change(FlashCommitDebounceMs, Timeout.Infinite); } catch { }
             }
         }
 
-        public Task CommitToFlashAsync()
+        public async Task<bool> CommitToFlashAsync()
         {
-            CancelPendingFlashCommit();
-            return CommitToFlashInternalAsync();
+            CancelPendingFlashCommit(disposeTimer: false);
+            // Flush any coalesced EQ/register writes immediately before committing EEPROM
+            await Task.Run(DrainPendingWrites);
+            return await CommitToFlashInternalAsync();
         }
 
-        private Task CommitToFlashInternalAsync()
+        private Task<bool> CommitToFlashInternalAsync()
         {
             return Task.Run(() =>
             {
                 bool fatalError = false;
+                bool committed = false;
                 try
                 {
+                    if (_isSuspended || !Status.IsHeadsetOnline || IsSteelSeriesEngineRunning()) return false;
+
                     lock (_ioLock)
                     {
-                        if (_isSuspended || _commandStream == null || !Status.IsHeadsetOnline) return;
-                        if (IsSteelSeriesEngineRunning()) return;
+                        var cmdStream = _commandStream;
+                        if (_isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return false;
 
                         try
                         {
                             WaitCommandSpacingLocked();
+                            if (_isSuspended || _commandStream == null || !Status.IsHeadsetOnline) return false;
+
                             byte[] savePacket = new byte[65];
                             savePacket[0] = 0x00;
                             savePacket[1] = 0x09;
-                            _commandStream.Write(savePacket, 0, savePacket.Length);
+                            cmdStream.Write(savePacket, 0, savePacket.Length);
+                            // Enforce 1600ms firmware lockout via _nextAllowedCommandUtc without holding _ioLock during sleep
                             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(FlashSaveBlockMs + 100);
-                            Thread.Sleep(FlashSaveBlockMs); // Firmware block delay per save_to_flash spec
+                            committed = true;
                         }
                         catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is UnauthorizedAccessException)
                         {
@@ -968,183 +1195,160 @@ namespace NovaSonics.Services
                         HandleFatalStreamError();
                     }
                 }
+                return committed;
             });
         }
 
         public Task SetSidetoneAsync(int level)
         {
-            // Command 0x39: Sidetone (0=Off, 1=Low, 2=Med, 3=High)
             byte val = (byte)Math.Clamp(level, 0, 3);
             Status.SidetoneLevel = val;
-            return Task.Run(() =>
-            {
-                if (SendWriteRegister(0x39, val))
-                {
-                    QueueFlashCommit();
-                }
-            });
+            return EnqueueCoalescedRegisterWrite(0x39, val);
         }
 
         public Task SetInactiveTimerAsync(int minutes)
         {
-            // Command 0xA3: Inactivity Timer in minutes (0=Never, 1..255 minutes)
             byte val = (byte)Math.Clamp(minutes, 0, 255);
             Status.InactiveTimerMinutes = val;
-            return Task.Run(() =>
-            {
-                if (SendWriteRegister(0xA3, val))
-                {
-                    QueueFlashCommit();
-                }
-            });
+            return EnqueueCoalescedRegisterWrite(0xA3, val);
         }
 
         public Task SetMicMuteBrightnessAsync(int brightness)
         {
-            // Command 0xAE: Muted Mic LED Brightness (0=Off, 1=Low, 2=Med, 3=High)
             byte val = (byte)Math.Clamp(brightness, 0, 3);
             Status.MicMuteBrightness = val;
-            return Task.Run(() =>
-            {
-                if (SendWriteRegister(0xAE, val))
-                {
-                    QueueFlashCommit();
-                }
-            });
+            return EnqueueCoalescedRegisterWrite(0xAE, val);
         }
 
         public Task SetMicVolumeLevelAsync(int level)
         {
-            // Command 0x37: On-headset Hardware Mic Volume (0..7, default 7)
             byte val = (byte)Math.Clamp(level, 0, 7);
             Status.MicVolumeLevel = val;
-            return Task.Run(() =>
-            {
-                if (SendWriteRegister(0x37, val))
-                {
-                    QueueFlashCommit();
-                }
-            });
+            return EnqueueCoalescedRegisterWrite(0x37, val);
         }
 
         public Task SetVolumeLimiterAsync(bool enabled)
         {
-            // Command 0x3A: EU Volume Limiter (0=Disabled 105dB max, 1=Enabled 99dB max)
             byte val = (byte)(enabled ? 1 : 0);
             Status.VolumeLimiterEnabled = enabled;
-            return Task.Run(() =>
-            {
-                if (SendWriteRegister(0x3A, val))
-                {
-                    QueueFlashCommit();
-                }
-            });
+            return EnqueueCoalescedRegisterWrite(0x3A, val);
         }
 
         public Task SetEqualizerBandsAsync(float[] bands)
         {
             if (bands == null || bands.Length != 10) return Task.CompletedTask;
+            return EnqueueCoalescedEqWrite(bands);
+        }
 
-            return Task.Run(() =>
+        private void WriteGen2PeqLocked(
+            HidStream cmdStream,
+            byte connectionType,
+            byte presetSlot,
+            string presetName,
+            ushort[] freqs,
+            byte[] filterTypes,
+            float[] gainsDb)
+        {
+            // Packet 1: 0xA7 preset name
+            WaitCommandSpacingLocked();
+            byte[] namePkt = new byte[65];
+            namePkt[0] = 0x00;
+            namePkt[1] = 0xA7;
+            namePkt[2] = connectionType;
+            namePkt[3] = presetSlot;
+            byte[] nameBytes = System.Text.Encoding.ASCII.GetBytes(presetName + "\0");
+            Array.Copy(nameBytes, 0, namePkt, 4, Math.Min(nameBytes.Length, 61));
+            cmdStream.Write(namePkt, 0, namePkt.Length);
+            _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
+
+            // Packet 2: 0x33 PEQ 10 bands (60 bytes payload: uint16 freq LE, uint8 type, int8 gain*10, uint16 Q=1414 LE)
+            WaitCommandSpacingLocked();
+            byte[] bandPkt = new byte[65];
+            bandPkt[0] = 0x00;
+            bandPkt[1] = 0x33;
+            bandPkt[2] = connectionType;
+
+            const ushort qFactor = 1414;
+            for (int i = 0; i < 10; i++)
             {
-                bool fatalError = false;
-                try
+                int offset = 3 + (i * 6);
+                ushort f = freqs[i];
+                float clampedDb = Math.Clamp(gainsDb[i], -12.0f, 12.0f);
+                sbyte gainByte = (sbyte)Math.Clamp((int)Math.Round(clampedDb * 10f), -120, 120);
+
+                bandPkt[offset] = (byte)(f & 0xFF);
+                bandPkt[offset + 1] = (byte)((f >> 8) & 0xFF);
+                bandPkt[offset + 2] = filterTypes[i];
+                bandPkt[offset + 3] = (byte)gainByte;
+                bandPkt[offset + 4] = (byte)(qFactor & 0xFF);
+                bandPkt[offset + 5] = (byte)((qFactor >> 8) & 0xFF);
+            }
+            cmdStream.Write(bandPkt, 0, bandPkt.Length);
+            _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
+
+            // Packet 3: 0x27 update_complete trigger (DSP reconfiguration)
+            WaitCommandSpacingLocked();
+            byte[] updatePkt = new byte[65];
+            updatePkt[0] = 0x00;
+            updatePkt[1] = 0x27;
+            cmdStream.Write(updatePkt, 0, updatePkt.Length);
+            _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
+        }
+
+        private bool WriteEqualizerBandsInternal(float[] bands)
+        {
+            bool fatalError = false;
+            try
+            {
+                lock (_ioLock)
                 {
-                    lock (_ioLock)
+                    var cmdStream = _commandStream;
+                    if (_isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return false;
+
+                    try
                     {
-                        if (_isSuspended || _commandStream == null || !Status.IsHeadsetOnline) return;
-
-                        try
+                        if (LegacyBatteryScalePids.Contains(_activePid))
                         {
-                            if (LegacyBatteryScalePids.Contains(_activePid))
-                            {
-                                // SteelSeries Arctis Nova 7 Gen 1 (0x2202, 0x2206, 0x220A): 10-byte Graphic EQ
-                                // Scale: -10 dB to +10 dB mapped to 0..40 (0x00..0x28), with 0 dB = 20 (0x14)
-                                byte[] args = new byte[10];
-                                for (int i = 0; i < 10; i++)
-                                {
-                                    float clamped = Math.Clamp(bands[i], -10.0f, 10.0f);
-                                    args[i] = (byte)Math.Clamp((int)Math.Round(2 * (10.0f + clamped)), 0, 40);
-                                }
-                                WaitCommandSpacingLocked();
-                                byte[] packet = new byte[65];
-                                packet[0] = 0x00;
-                                packet[1] = 0x33;
-                                Array.Copy(args, 0, packet, 2, 10);
-                                _commandStream.Write(packet, 0, packet.Length);
-                                _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
-                                QueueFlashCommit();
-                                return;
-                            }
-
-                            // SteelSeries Arctis Nova 7 Gen 2 / Upgrade (0x22A1, 0x227E, etc.):
-                            // 4-packet Parametric EQ sequence defined in base_arctis_nova_7_gen2_tx.edevice:
-                            // Packet 1: 0xA7 Custom preset name
-                            WaitCommandSpacingLocked();
-                            byte[] namePkt = new byte[65];
-                            namePkt[0] = 0x00;
-                            namePkt[1] = 0xA7;
-                            namePkt[2] = 0x00; // 0x00 = 2.4G RF connection
-                            namePkt[3] = 0x01; // 0x01 = Custom preset
-                            byte[] nameBytes = System.Text.Encoding.ASCII.GetBytes("Custom\0");
-                            Array.Copy(nameBytes, 0, namePkt, 4, Math.Min(nameBytes.Length, 61));
-                            _commandStream.Write(namePkt, 0, namePkt.Length);
-                            _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
-
-                            // Packet 2: 0x33 PEQ 10 bands (60 bytes payload)
-                            // Format per band: uint16 freq LE, uint8 filter_type, int8 gain (dB * 10), uint16 q_factor LE (1.414 * 1000 = 1414)
-                            WaitCommandSpacingLocked();
-                            byte[] bandPkt = new byte[65];
-                            bandPkt[0] = 0x00;
-                            bandPkt[1] = 0x33;
-                            bandPkt[2] = 0x00; // 0x00 = 2.4G RF connection
-
-                            ushort[] freqs = { 32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
+                            // Gen 1 (0x2202, 0x2206, 0x220A, etc.): 10-byte Graphic EQ (-10..+10 dB -> 0..40)
+                            byte[] args = new byte[10];
                             for (int i = 0; i < 10; i++)
                             {
-                                int offset = 3 + (i * 6);
-                                ushort f = freqs[i];
-                                byte filterType = 1; // Peaking EQ
-                                float clampedDb = Math.Clamp(bands[i], -12.0f, 12.0f);
-                                sbyte gainByte = (sbyte)Math.Clamp((int)Math.Round(clampedDb * 10f), -120, 120);
-                                ushort qFactor = 1414; // 1.414 * 1000
-
-                                bandPkt[offset] = (byte)(f & 0xFF);
-                                bandPkt[offset + 1] = (byte)((f >> 8) & 0xFF);
-                                bandPkt[offset + 2] = filterType;
-                                bandPkt[offset + 3] = (byte)gainByte;
-                                bandPkt[offset + 4] = (byte)(qFactor & 0xFF);
-                                bandPkt[offset + 5] = (byte)((qFactor >> 8) & 0xFF);
+                                float clamped = Math.Clamp(bands[i], -10.0f, 10.0f);
+                                args[i] = (byte)Math.Clamp((int)Math.Round(2 * (10.0f + clamped)), 0, 40);
                             }
-                            _commandStream.Write(bandPkt, 0, bandPkt.Length);
-                            _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
-
-                            // Packet 3: 0x27 update_complete trigger (DSP reconfiguration)
                             WaitCommandSpacingLocked();
-                            byte[] updatePkt = new byte[65];
-                            updatePkt[0] = 0x00;
-                            updatePkt[1] = 0x27;
-                            _commandStream.Write(updatePkt, 0, updatePkt.Length);
+                            byte[] packet = new byte[65];
+                            packet[0] = 0x00;
+                            packet[1] = 0x33;
+                            Array.Copy(args, 0, packet, 2, 10);
+                            cmdStream.Write(packet, 0, packet.Length);
                             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
+                            return true;
+                        }
 
-                            // Queue flash commit (0x09)
-                            QueueFlashCommit();
-                        }
-                        catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is UnauthorizedAccessException)
-                        {
-                            fatalError = true;
-                        }
-                        catch { }
+                        ushort[] freqs = { 32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
+                        byte[] filterTypes = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+                        WriteGen2PeqLocked(cmdStream, 0x00, 0x01, "Custom", freqs, filterTypes, bands);
+                        return true;
                     }
-                }
-                finally
-                {
-                    if (fatalError)
+                    catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is UnauthorizedAccessException)
                     {
-                        HandleFatalStreamError();
+                        fatalError = true;
+                        return false;
+                    }
+                    catch
+                    {
+                        return false;
                     }
                 }
-            });
+            }
+            finally
+            {
+                if (fatalError)
+                {
+                    HandleFatalStreamError();
+                }
+            }
         }
 
         public Task ResetMicrophoneDspAndGainAsync()
@@ -1156,51 +1360,17 @@ namespace NovaSonics.Services
                 {
                     lock (_ioLock)
                     {
-                        if (_isSuspended || _commandStream == null || !Status.IsHeadsetOnline) return;
+                        var cmdStream = _commandStream;
+                        if (_isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return;
 
                         try
                         {
                             if (!LegacyBatteryScalePids.Contains(_activePid))
                             {
-                                // Reset Gen 2 Mic PEQ (connection_type = 0x02) to flat defaults from base_arctis_nova_7_gen2_tx.edevice
-                                WaitCommandSpacingLocked();
-                                byte[] namePkt = new byte[65];
-                                namePkt[0] = 0x00;
-                                namePkt[1] = 0xA7;
-                                namePkt[2] = 0x02; // 0x02 = Mic PEQ
-                                namePkt[3] = 0x00; // 0x00 = Preset Flat
-                                byte[] nameBytes = System.Text.Encoding.ASCII.GetBytes("Flat\0");
-                                Array.Copy(nameBytes, 0, namePkt, 4, Math.Min(nameBytes.Length, 61));
-                                _commandStream.Write(namePkt, 0, namePkt.Length);
-                                _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
-
-                                WaitCommandSpacingLocked();
-                                byte[] bandPkt = new byte[65];
-                                bandPkt[0] = 0x00;
-                                bandPkt[1] = 0x33;
-                                bandPkt[2] = 0x02; // 0x02 = Mic PEQ
-
                                 ushort[] micFreqs = { 31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
                                 byte[] filterTypes = { 4, 1, 1, 1, 1, 1, 1, 1, 1, 5 }; // Low Shelf (4), Peaking (1), High Shelf (5)
-                                for (int i = 0; i < 10; i++)
-                                {
-                                    int offset = 3 + (i * 6);
-                                    bandPkt[offset] = (byte)(micFreqs[i] & 0xFF);
-                                    bandPkt[offset + 1] = (byte)((micFreqs[i] >> 8) & 0xFF);
-                                    bandPkt[offset + 2] = filterTypes[i];
-                                    bandPkt[offset + 3] = 0x00; // 0.0 dB gain
-                                    bandPkt[offset + 4] = (byte)(1414 & 0xFF);
-                                    bandPkt[offset + 5] = (byte)((1414 >> 8) & 0xFF);
-                                }
-                                _commandStream.Write(bandPkt, 0, bandPkt.Length);
-                                _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
-
-                                WaitCommandSpacingLocked();
-                                byte[] updatePkt = new byte[65];
-                                updatePkt[0] = 0x00;
-                                updatePkt[1] = 0x27;
-                                _commandStream.Write(updatePkt, 0, updatePkt.Length);
-                                _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
+                                float[] flatGains = new float[10];
+                                WriteGen2PeqLocked(cmdStream, 0x02, 0x00, "Flat", micFreqs, filterTypes, flatGains);
                             }
 
                             // Restore Hardware Mic Gain to 7 (100% hardware mic volume)
@@ -1209,7 +1379,7 @@ namespace NovaSonics.Services
                             micPkt[0] = 0x00;
                             micPkt[1] = 0x37;
                             micPkt[2] = 0x07;
-                            _commandStream.Write(micPkt, 0, micPkt.Length);
+                            cmdStream.Write(micPkt, 0, micPkt.Length);
                             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
 
                             Status.MicVolumeLevel = 7;

@@ -4,19 +4,12 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
              xmlns:vm="clr-namespace:NovaSonics.ViewModels"
-             xmlns:conv="clr-namespace:NovaSonics.Converters"
              mc:Ignorable="d" 
              d:DataContext="{d:DesignInstance Type=vm:DeviceManagerViewModel}"
              d:DesignHeight="700" d:DesignWidth="1000"
              Background="Transparent">
 
     <UserControl.Resources>
-        <conv:BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
-        <conv:InverseBooleanToVisibilityConverter x:Key="InverseBooleanToVisibilityConverter" />
-        <conv:BooleanToOpacityConverter x:Key="BooleanToOpacityConverter" />
-        <conv:InverseBooleanConverter x:Key="InverseBooleanConverter" />
-        <conv:FloatToPercentageConverter x:Key="FloatToPercentageConverter" />
-
         <!-- Sleek Icon Button Style -->
         <Style x:Key="IconButton" TargetType="Button">
             <Setter Property="Width" Value="28" />
@@ -182,7 +175,10 @@
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <Border Background="#16181F" CornerRadius="6" Padding="12,10" Margin="0,4" BorderBrush="#2D3340" BorderThickness="1"
-                                            AllowDrop="True" MouseMove="DeviceCard_MouseMove" Drop="PriorityCard_Drop" Cursor="Hand"
+                                            AllowDrop="True"
+                                            PreviewMouseLeftButtonDown="DeviceCard_PreviewMouseLeftButtonDown"
+                                            MouseMove="DeviceCard_MouseMove"
+                                            Drop="PriorityCard_Drop" Cursor="Hand"
                                             Opacity="{Binding IsOnline, Converter={StaticResource BooleanToOpacityConverter}}">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -362,6 +358,7 @@
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
                                         <Border Background="#16181F" CornerRadius="6" Padding="12,10" Margin="0,4" BorderBrush="#262B36" BorderThickness="1"
+                                                PreviewMouseLeftButtonDown="DeviceCard_PreviewMouseLeftButtonDown"
                                                 MouseMove="DeviceCard_MouseMove" Cursor="Hand">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>

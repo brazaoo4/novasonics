@@ -16,11 +16,11 @@ flowchart TD
     end
 
     subgraph Services["Core Services Layer (NovaSonics.Services)"]
-        HID["ArctisNova7Device\n• Command Stream (MI_03 / 0xFFC0)\n• Interrupt Stream (MI_05 / 0xFF00)\n• Volatile Writes (15ms) + Debounced 0x09 EEPROM Commit\n• Sleep/Wake Suspend & Resume 2.5s Settle"]
-        Mixer["WasapiSessionMixer\n• Cached App Session Categorization (Game/Media/Chat)\n• Non-Destructive ChatMix Attenuation Multiplier\n• Zero-Allocation Cached Peak Metering (33ms Active / Paused in Tray)\n• Instant Volume Sync on Active & Inactive Sessions\n• SessionEventClient OnStateChanged Immediate Vol Re-Apply"]
-        Switch["DeviceSwitchService\n• IMMNotificationClient Topology Watcher\n• 300ms Coalescing Debounce Timer\n• Wireless Power-State Aware Priority Fallback\n• Sleep/Wake Settle Delay (2.5s) & APO Registry Sanitizer"]
-        Router["AudioRoutingService & AudioPolicyConfigInterop\n• Unambiguous FriendlyName & MMDevice ID Endpoint Routing\n• Native WinRT Interop (<1ms Instantaneous Redirection)\n• ClearAllPersistedEndpoints() Mixer Purge"]
-        Config["ConfigService\n• Thread-Safe Mutex Lock\n• Atomic .tmp File Swap Persistence\n• %APPDATA%\\NovaSonics\\config.json"]
+        HID["ArctisNova7Device\n• Command Stream (MI_03 / 0xFFC0)\n• Interrupt Stream (MI_05 / 0xFF00)\n• Coalesced Volatile Writes (60ms / 35ms spacing) + Debounced 0x09 Commit\n• Shared SystemPowerMonitor S3/S0ix Settle (2.5s)"]
+        Mixer["WasapiSessionMixer\n• Cached App Session Categorization (Game/Media/Chat)\n• Non-Destructive ChatMix Attenuation Multiplier\n• MTA Peak Metering (33ms Active / Paused in Tray)\n• Non-Blocking Coalesced MTA Volume Writer\n• SessionEventClient OnStateChanged & OnSessionDisconnected"]
+        Switch["DeviceSwitchService\n• IMMNotificationClient Topology Watcher (MTA)\n• 300ms Coalescing Debounce + 5s Watchdog\n• Wireless Power-State Aware Priority Fallback\n• Shared SystemPowerMonitor Settle (2.5s) & Registry Sanitizer"]
+        Router["AudioRoutingService & AudioPolicyConfigInterop\n• Ordered FIFO Routing Queue + Validated MMDevice IDs\n• Synchronized Native WinRT Interop (<1ms)\n• ClearAllPersistedEndpoints() Mixer Purge"]
+        Config["ConfigService\n• Thread-Safe SyncRoot Lock & Reused 150ms Debounce Timer\n• Atomic .tmp File Swap Persistence\n• %APPDATA%\\NovaSonics\\config.json"]
         Updater["UpdateService\n• Dual-Mode (Installed/Portable) GitHub Release In-Place Updater\n• Zone.Identifier Stripping & Smart Inno/Zip Selection\n• Hidden Self-Terminating Process Wait Scripts"]
     end
 
@@ -77,12 +77,12 @@ Manages low-level, lock-synchronized (`_ioLock`) USB HID communication with the 
   * Enumerates all HID devices matching Vendor ID `0x1038` and supported Nova 7 Product IDs (`SupportedPids`), falling back to product name matching (`"Arctis Nova 7"`).
   * **Command Interface (`_commandStream`)**: Selected by matching path tokens `mi_03` and `col01` (or HID Report Descriptor `UsagePage == 0xFFC0 && Usage == 0x0001`), requiring `GetMaxOutputReportLength() == 65`. Used for request/response queries and writing hardware registers.
   * **Async Interrupt Interface (`_syncStream`)**: Selected by matching path tokens `mi_03` and `col02` (or `UsagePage == 0xFF00`). Used for real-time hardware dial and state interrupts pushed by the dongle when the user rotates the physical ChatMix wheel or toggles headset power.
-* **EEPROM Flash Wear Protection (`0x09` Decoupling)**:
-  * Register modifications (Hardware Mic Volume `0x37`, Sidetone `0x39`, Volume Limiter `0x3A`, Auto-Shutoff `0xA3`, Mic Mute LED `0xAE`, 10-Band EQ `0x33`) execute via `SendWriteRegister` with a minimal `15ms` settle delay, writing directly into the headset's volatile RAM.
-  * Dragging sliders produces zero flash wear. A single thread-safe debounced timer (`_flashCommitDebounceTimer`, `2500ms`) automatically issues the expensive `0x09` EEPROM commit once user adjustments settle.
-  * An explicit commit method `CommitToFlashAsync()` is exposed for immediate "Save to Headset" button clicks.
+* **EEPROM Flash Wear Protection (`0x09` Decoupling & Write Coalescing)**:
+  * Register modifications (Hardware Mic Volume `0x37`, Sidetone `0x39`, Volume Limiter `0x3A`, Auto-Shutoff `0xA3`, Mic Mute LED `0xAE`, 10-Band EQ `0x33`) are coalesced in a `60ms` latest-value-wins queue and sent with `35ms` firmware command spacing directly into the headset's volatile RAM.
+  * Dragging sliders produces zero flash wear and cannot queue out-of-order HID backlogs. A single reused debounced timer (`_flashCommitDebounceTimer`, `2500ms`) automatically issues the `0x09` EEPROM commit once user adjustments settle, enforcing the `1500ms` post-flash lockout via `_nextAllowedCommandUtc` without holding `_ioLock` during sleep.
+  * An explicit commit method `CommitToFlashAsync()` flushes any coalesced writes and returns whether the `0x09` EEPROM commit succeeded on an online headset.
 * **Sleep/Wake & USB Disconnect Resilience**:
-  * Uses `SystemPowerMonitor` (Win32 `PowrProf.dll!PowerRegisterSuspendResumeNotification` + `SystemEvents.PowerModeChanged`) to detect both Modern Standby (`S0ix`) and legacy S3 sleep/resume.
+  * Shares a singleton `SystemPowerMonitor` (Win32 `PowrProf.dll!PowerRegisterSuspendResumeNotification` + `SystemEvents.PowerModeChanged`) with `DeviceSwitchService` to detect both Modern Standby (`S0ix`) and legacy S3 sleep/resume, guarded by a resume generation counter against rapid S0ix wake/suspend bounces.
   * On Suspend: Sets `_isSuspended = true`, cancels any pending `0x09` flash commit timer, and closes all HID streams cleanly so USB hubs suspend without wedging the dongle.
   * On Resume: Waits `2500ms` for USB root hubs to settle, re-opens fresh HID streams, and performs a single `0xB0` status read.
   * Immediately tears down broken HID handles on `IOException`/`ObjectDisposedException` or 2 consecutive command timeouts, and yields `_commandStream` cleanly whenever `SteelSeriesEngine` is running.
@@ -110,8 +110,8 @@ Replaces virtual audio cables by dynamically attenuating individual Windows WASA
 * **Zero-CPU Tray Idle (`SetActive(false)`)**:
   * When the main window is minimized, hidden to the system tray, or on another tab, `SetActive(false)` completely stops the 33ms `_peakTimer`, zeroes all live peak properties, and backs off session refresh polling from 1s to 5s, achieving true `0.0%` idle CPU usage.
 * **Unmanaged GDI Leak Prevention & Process Pruning**:
-  * Extracted window and executable icons are converted to `BitmapSource` and immediately invoke `[DllImport("user32.dll")] DestroyIcon(hIcon)` in a `finally` block, followed by `.Freeze()`, guaranteeing zero GDI object count growth.
-  * During session refresh, process lifetimes are verified (`proc.HasExited`). Terminated processes and inactive transient console sessions (`cmd`, `powershell`, `conhost`, `wt`) are pruned from the UI within 1 second.
+  * Extracted executable icons are converted to frozen `BitmapSource` via `using var sysIcon = Icon.ExtractAssociatedIcon(exePath)` (single-owned `HICON` disposal, outside `_sessionLock`), guaranteeing zero GDI handle growth or double-free races.
+  * Processes listed in `default_app_categories.json`'s `"exclusions"` array (plus `audiodg`, `novasonics`, `steelseriessonar`) are filtered out; terminated processes and inactive transient console sessions (`cmd`, `powershell`, `conhost`, `wt`) are pruned cleanly, and `_inactiveSinceTracker` is pruned on every refresh.
   * Friendly name resolution strips raw executable paths and Win32 DLL resource strings (`@%SystemRoot%...`), resolving clean process titles (e.g., `cmd` $\rightarrow$ `"Command Prompt"`, `explorer` $\rightarrow$ `"Windows Explorer"`).
 
 #### 3. `DeviceSwitchService.cs` (Endpoint Priority & Topology Engine)
@@ -136,16 +136,16 @@ Implements `IMMNotificationClient` to monitor Windows audio endpoint topology ch
 * **Sleep/Wake Suppression**:
   * Uses `SystemPowerMonitor` (`PowerRegisterSuspendResumeNotification` + `PowerModeChanged`) to suppress switching during S3 and Modern Standby `S0ix` suspend, then re-registers `IMMNotificationClient` and re-evaluates priority after a `2500ms` wake settle delay.
 * **Registry PropertyStore Sanitizer & Application Unpinning (`PurgeStalePropertyStoreKeys`)**:
-  * When `UseSameDeviceOnAllChannels` is enabled (default) or when clicking `Clean Volume Mixer`, purges application-specific override keys (`.exe` or `\Device\HarddiskVolume`) from `HKCU\Software\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore`.
-  * Also issues `AudioPolicyConfigInterop.ClearAllPersistedEndpoints()` to immediately clear Windows Runtime per-application routing, ensuring all applications instantly follow the active system default device without ghost entries.
+  * When clicking `Clean Volume Mixer`, purges legacy SteelSeries Sonar virtual device keys (`root#media`) and missing Discord squirrel version entries (`\Discord\app-*`) from `HKCU\Software\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore`.
+  * Pairs this with `AudioPolicyConfigInterop.ClearAllPersistedEndpoints()` to immediately clear Windows Runtime per-application routing, ensuring all applications follow the active system default device without ghost entries.
 
 #### 4. `AudioRoutingService.cs` & `AudioPolicyConfigInterop.cs` (100% Pure Native WinRT Routing)
 Routes individual mixer channels (`Game`, `Media`, `Chat`, `Mic`) to specific physical hardware endpoints when `Sync all channels with default device` is unchecked.
 * **100% Native COM / WinRT Interop**: Replaces all external helper binaries with direct Windows Runtime activation of `Windows.Media.Internal.AudioPolicyConfig` via `combase.dll!RoGetActivationFactory`.
+* **Ordered FIFO Queue & Synchronized COM Access**: `AudioRoutingService` dispatches all route and reset requests through a single ordered FIFO queue (`FlushAsync()` lets callers synchronize before rebinding sessions), while `AudioPolicyConfigInterop` serializes all COM vtable calls under `_syncLock`.
 * **Multi-Build Compatibility**: Automatically resolves `IAudioPolicyConfigFactory` across Windows 10 and Windows 11 builds (`ab3d4648-e242-459f-b02f-541c70306324`, `2a59116d-6c4f-45e0-a74f-707e3fef9258`, `a668fb11-7e5a-40e2-830d-6835b39b8798`).
 * **VTable Layout**:
   * **Slot 25**: `SetPersistedApplicationAudioEndpoint(this, pid, flow, role, hstring)`
-  * **Slot 26**: `GetPersistedApplicationAudioEndpoint(this, pid, flow, role, out hstring)`
   * **Slot 27**: `ClearAllPersistedApplicationEndpoints(this)`
 * **Device ID Format**: Formats standard MMDevice IDs into Windows Software Device (`SWD`) endpoint representations:
   * Render: `\\?\SWD#MMDEVAPI#{mmDeviceId}#{e6327cad-dcec-4949-ae8a-991e976a79d2}`
@@ -161,7 +161,7 @@ Routes individual mixer channels (`Game`, `Media`, `Chat`, `Mic`) to specific ph
 Provides fully autonomous, one-click in-place application updates for both Installed (`Inno Setup`) and Portable (`ZIP`) installations directly from the Settings tab:
 * **Installation Mode Detection**:
   * Detects presence of `unins000.exe` in `AppContext.BaseDirectory` to identify `IsInstalledVersion`.
-  * Exposes `CurrentVersionDisplay` (e.g. `v1.1.4 (Installed)` or `v1.1.4 (Portable)`).
+  * Exposes `CurrentVersionDisplay` (e.g. `v1.1.5 (Installed)` or `v1.1.5 (Portable)`).
 * **GitHub Releases API Query**:
   * Queries `https://api.github.com/repos/brazaoo4/novasonics/releases/latest` with a 10s timeout and `User-Agent: NovaSonics-Updater`.
   * Dynamically selects the proper release asset: `*Setup*.exe` for Installed builds or `*Portable*.zip` for Portable builds.
@@ -180,10 +180,10 @@ Provides fully autonomous, one-click in-place application updates for both Insta
 
 | Thread / Execution Context | Origin & Frequency | Responsibilities | Synchronization & Marshaling |
 | :--- | :--- | :--- | :--- |
-| **UI Dispatcher Thread (STA)** | Main WPF Thread + `MainViewModel._uiTimer` (33ms, paused in tray) | Renders XAML views, processes user slider interactions, handles Win32 `WndProc` hotkeys (`WM_HOTKEY`), updates `ObservableCollection` bindings, draws GDI battery tray icons, owns `WasapiSessionMixer` `MMDevice` COM apartment. | Uses re-entrancy guards (`_isUpdatingFromService`, `_isExternalUpdate`). UI timers pause during tray minimization. |
-| **HID Polling Thread** | `ArctisNova7Device.PollingLoop` (Background task, interruptible `10s` online / `15s` offline heartbeat) | Event-driven via `DeviceList.Local.Changed` / `WM_DEVICECHANGE` with gentle `0xB0` safety-net heartbeat, `35ms` inter-command pacing, `1500ms` post-connect `0x20`/`0xA0` sync, and automatic yield when `SteelSeriesEngine` runs. | Synchronized via `lock (_ioLock)` around `_commandStream`. Suspends via `SystemPowerMonitor` (S3 + Modern Standby S0ix). |
-| **HID Interrupt Thread** | `ArctisNova7Device.AsyncEventReaderLoop` (Background task, blocking read) | Reads asynchronous 65-byte interrupt packets from `_syncStream` (`0x45` ChatMix dial, `0xB7` battery, `0xB9` power, `0xBB` charging). | Dedicated handle (`_syncStream`); updates `Status` and dispatches events via `Dispatcher.BeginInvoke`. |
-| **WASAPI Session Timers** | `DispatcherTimer` (`_peakTimer` @ 33ms, `_sessionRefreshTimer` @ 1000ms active / 5000ms tray) | Zero-allocation peak meter reads from cached session instances; enumerates sessions and checks process exit status. | Synchronized via `lock (_sessionLock)` and STA thread affinity inside `WasapiSessionMixer`. Paused when app is minimized or hidden. |
+| **UI Dispatcher Thread (STA)** | Main WPF Thread + `MainViewModel._uiTimer` (33ms, paused in tray) | Renders XAML views (GPU `ScaleTransform` peak meters), processes user slider interactions, handles Win32 `WndProc` hotkeys (`WM_HOTKEY`), updates `ObservableCollection` bindings, draws cached GDI battery tray icons. | Uses re-entrancy guards (`_isExternalUpdate`, `_isInternalDeviceSwitch`, `_isReloadingConfig`). UI timers pause during tray minimization or non-Mixer tabs. |
+| **HID Polling & Coalesced Write Threads** | `ArctisNova7Device.PollingLoop` + `60ms` write coalescer | Event-driven via `DeviceList.Local.Changed` / `WM_DEVICECHANGE` with gentle `0xB0` safety-net heartbeat, `35ms` inter-command pacing, `1500ms` post-connect `0x20`/`0xA0` sync, latest-value-wins register/EQ writes, and yield when `SteelSeriesEngine` runs. | Synchronized via `lock (_ioLock)` around `_commandStream`. Suspends via shared `SystemPowerMonitor` with resume generation guard. |
+| **HID Interrupt Thread** | `ArctisNova7Device.AsyncEventReaderLoop` (Background task, blocking read) | Reads asynchronous 65-byte interrupt packets from `_syncStream` (`0x45` ChatMix dial, `0xB7` battery, `0xB9` power, `0xBB` charging, passive setting syncs). | Dedicated `volatile` handle (`_syncStream`); updates `Status` and dispatches events via `Dispatcher.BeginInvoke`. |
+| **WASAPI Session Timers & Volume Worker (MTA)** | `System.Threading.Timer` (`_peakTimer` @ 33ms, `_sessionRefreshTimer` @ 1000ms active / 5000ms tray) + coalesced MTA volume apply worker | Reads endpoint & session peaks under `_sessionLock`; extracts process metadata/icons outside `_sessionLock`; applies Master/Capture/Session volumes asynchronously on MTA threads so UI sliders never block. | Pure MTA COM apartment (`MMDeviceEnumerator` created on ThreadPool); `_peakTimer` paused when app is minimized, hidden, or off Mixer tab. |
 | **CoreAudio COM Callbacks (MTA)** | OS-managed `IMMNotificationClient` & `IAudioSessionEventsHandler` | Intercepts `OnDeviceStateChanged`, `OnDeviceAdded`, `OnDeviceRemoved`, `OnDefaultDeviceChanged`, and `OnStateChanged`. | Coalesced via 300ms `_topologyDebounceTimer` and protected by `_isSwitchingEndpoint` / `_switchCooldownExpiry` guards. Dispatches updates to UI STA thread via non-blocking `BeginInvoke`. |
 | **Flash Commit Timer** | `System.Threading.Timer` (`2500ms` debounce) | Issues `0x09` EEPROM flash commit only after slider adjustments settle. | Synchronized via `lock (_flashTimerLock)` and `lock (_ioLock)`. |
 
@@ -203,7 +203,7 @@ The Arctis Nova 7 wireless transceiver features a 10-band hardware digital-to-an
   * `🎙️ VOICE`: Communication tuning (Voice Clarity, Warm Voice, Podcast / Broadcast, Flat).
   * `⚙️ CUSTOM`: Fully customizable 10-band curve.
 * **Volatile vs. Non-Volatile Commits**:
-  * Adjusting any slider sends opcode `0x33` immediately with a 15ms delay into headset volatile RAM for zero-latency feedback.
+  * Adjusting any slider coalesces updates (`60ms` latest-value-wins) and sends opcode `0x33` (with `35ms` command spacing) into headset volatile RAM for smooth feedback without HID queuing lag.
   * Opcode `0x09` is debounced by 2.5 seconds or triggered explicitly via `Save to Headset`.
 
 ---
@@ -216,6 +216,9 @@ The Arctis Nova 7 wireless transceiver features a 10-band hardware digital-to-an
   * `0x2202`: Arctis Nova 7 (Gen 1 Default / PC)
   * `0x2206`: Arctis Nova 7X (Gen 1 Xbox/PC)
   * `0x220A`: Arctis Nova 7P (Gen 1 PlayStation/PC)
+  * `0x223A`: Arctis Nova 7 Diablo IV Edition
+  * `0x2258`: Arctis Nova 7 White
+  * `0x227A`: Arctis Nova 7 Dota 2 Edition
   * `0x227E`: Arctis Nova 7 (Gen 2)
   * `0x2298`: Arctis Nova 7P (Gen 2)
   * `0x229E`: Arctis Nova 7X (Gen 2)
@@ -250,8 +253,8 @@ The Arctis Nova 7 wireless transceiver features a 10-band hardware digital-to-an
 
 ### 5.3 Windows COM, WinRT & Win32 Constants
 * **Single-Instance Synchronization (`App.xaml.cs`)**:
-  * Mutex: `Global\NovaSonics_SingleInstance_Mutex`
-  * Wake Event: `Global\NovaSonics_ShowWindow_Event` (`EventWaitHandle`)
+  * Mutex: `Local\NovaSonics_SingleInstance_Mutex`
+  * Wake Event: `Local\NovaSonics_ShowWindow_Event` (`EventWaitHandle`)
 * **`PolicyConfigClient` CLSID**: `870af99c-171d-4f9e-af0d-e63df40c2bc9`
 * **`IPolicyConfig` IID (Win10/11)**: `f8679f50-850a-41cf-9c72-430f290290c8`
 * **`IPolicyConfigVista` IID (Fallback)**: `568b9108-44bf-40b4-9006-86afe5b5a620`
@@ -261,8 +264,8 @@ The Arctis Nova 7 wireless transceiver features a 10-band hardware digital-to-an
   * `2a59116d-6c4f-45e0-a74f-707e3fef9258` (Windows 10 1809–1909)
   * `a668fb11-7e5a-40e2-830d-6835b39b8798` (Windows 11 Insider / newer builds)
 * **Global Hotkeys (`MainWindow.xaml.cs`, `MOD_CONTROL | MOD_ALT = 0x0003`)**:
-  * `9001` (`Ctrl+Alt+Up`, `0x26`): Master Volume `+5%`
-  * `9002` (`Ctrl+Alt+Down`, `0x28`): Master Volume `-5%`
-  * `9003` (`Ctrl+Alt+Left`, `0x25`): Shift ChatMix toward Game (`-10%`)
-  * `9004` (`Ctrl+Alt+Right`, `0x27`): Shift ChatMix toward Chat (`+10%`)
-  * `9005` (`Ctrl+Alt+M`, `0x4D`): Toggle Microphone Mute
+  * `9001` (`Ctrl+Alt+Up`, `0x26`): Switch to Previous Playback Device
+  * `9002` (`Ctrl+Alt+Down`, `0x28`): Switch to Next Playback Device
+  * `9003` (`Ctrl+Alt+Plus`, `0xBB`): Master Volume `+5%`
+  * `9004` (`Ctrl+Alt+Minus`, `0xBD`): Master Volume `-5%`
+  * `9005` (`Ctrl+Alt+M`, `0x4D`): Toggle Master Mute

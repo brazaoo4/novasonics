@@ -25,6 +25,7 @@ namespace NovaSonics
         private static Mutex? _singleInstanceMutex;
         private static EventWaitHandle? _showWindowEvent;
         private CancellationTokenSource? _ipcCts;
+        private SystemPowerMonitor? _powerMonitor;
         private ArctisNova7Device? _headsetService;
         private AudioRoutingService? _routingService;
         private WasapiSessionMixer? _mixerService;
@@ -125,19 +126,14 @@ namespace NovaSonics
             }
             catch { }
 
-            try
-            {
-                NAudio.MediaFoundation.MediaFoundationApi.Startup();
-            }
-            catch { }
-
             _configService = new ConfigService();
+            _powerMonitor = new SystemPowerMonitor();
             _notificationService = new ToastNotificationService();
             _updateService = new UpdateService();
-            _headsetService = new ArctisNova7Device();
+            _headsetService = new ArctisNova7Device(_powerMonitor);
             _routingService = new AudioRoutingService();
             _mixerService = new WasapiSessionMixer(_configService, _routingService);
-            _deviceService = new DeviceSwitchService(_configService, _headsetService, _notificationService);
+            _deviceService = new DeviceSwitchService(_configService, _headsetService, _notificationService, _powerMonitor);
 
             // Sync Windows autostart registry entry with config
             StartupHelper.SetEnabled(_configService.Config.StartMinimizedToTray);
@@ -193,6 +189,8 @@ namespace NovaSonics
             _mixerService?.Dispose();
             _deviceService?.Dispose();
             _routingService?.Dispose();
+            _powerMonitor?.Dispose();
+            _configService?.Dispose();
             try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
             _singleInstanceMutex?.Dispose();
             _singleInstanceMutex = null;

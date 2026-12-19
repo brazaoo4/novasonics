@@ -9,7 +9,6 @@ namespace NovaSonics.Services.Interop
     /// <summary>
     /// Pure native C# WinRT / COM interop for Windows per-process audio endpoint routing
     /// via the undocumented Windows.Media.Internal.AudioPolicyConfig runtime class.
-    /// Eliminates all dependencies on external binaries such as SoundVolumeView.exe.
     /// </summary>
     public static class AudioPolicyConfigInterop
     {
@@ -50,9 +49,6 @@ namespace NovaSonics.Services.Interop
         [DllImport("combase.dll", PreserveSig = true)]
         private static extern int WindowsDeleteString(IntPtr hstring);
 
-        [DllImport("combase.dll", PreserveSig = true)]
-        private static extern IntPtr WindowsGetStringRawBuffer(IntPtr hstring, out uint length);
-
         #endregion
 
         #region VTable Delegate Definitions (IInspectable offset by 6: 3 IUnknown + 3 IInspectable)
@@ -66,15 +62,6 @@ namespace NovaSonics.Services.Interop
             ERole role,
             IntPtr deviceIdHString);
 
-        // Slot 26: GetPersistedApplicationAudioEndpoint
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int GetPersistedApplicationAudioEndpointDelegate(
-            IntPtr thisPtr,
-            uint processId,
-            DataFlow flow,
-            ERole role,
-            out IntPtr deviceIdHString);
-
         // Slot 27: ClearAllPersistedApplicationEndpoints
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int ClearAllPersistedApplicationEndpointsDelegate(
@@ -85,83 +72,72 @@ namespace NovaSonics.Services.Interop
         private static readonly object _syncLock = new();
         private static IntPtr _factoryPtr = IntPtr.Zero;
         private static SetPersistedApplicationAudioEndpointDelegate? _setEndpoint;
-        private static GetPersistedApplicationAudioEndpointDelegate? _getEndpoint;
         private static ClearAllPersistedApplicationEndpointsDelegate? _clearAllEndpoints;
 
         /// <summary>
-        /// Activates and caches the IAudioPolicyConfigFactory COM/WinRT interface.
+        /// Activates and caches the IAudioPolicyConfigFactory COM/WinRT interface. Caller must hold _syncLock.
         /// </summary>
-        private static bool EnsureInitialized()
+        private static bool EnsureInitializedLocked()
         {
             if (_factoryPtr != IntPtr.Zero && _setEndpoint != null && _clearAllEndpoints != null)
             {
                 return true;
             }
 
-            lock (_syncLock)
+            IntPtr classHString = IntPtr.Zero;
+            try
             {
-                if (_factoryPtr != IntPtr.Zero && _setEndpoint != null && _clearAllEndpoints != null)
-                {
-                    return true;
-                }
+                int hrStr = WindowsCreateString(AudioPolicyConfigClassId, (uint)AudioPolicyConfigClassId.Length, out classHString);
+                if (hrStr != 0 || classHString == IntPtr.Zero) return false;
 
-                IntPtr classHString = IntPtr.Zero;
-                try
+                foreach (var iid in KnownFactoryIids)
                 {
-                    int hrStr = WindowsCreateString(AudioPolicyConfigClassId, (uint)AudioPolicyConfigClassId.Length, out classHString);
-                    if (hrStr != 0 || classHString == IntPtr.Zero) return false;
+                    Guid currentIid = iid;
+                    int hr = RoGetActivationFactory(classHString, ref currentIid, out IntPtr factory);
 
-                    foreach (var iid in KnownFactoryIids)
+                    if (hr == CO_E_NOTINITIALIZED)
                     {
-                        Guid currentIid = iid;
-                        int hr = RoGetActivationFactory(classHString, ref currentIid, out IntPtr factory);
+                        try { RoInitialize(RO_INIT_MULTITHREADED); } catch { }
+                        hr = RoGetActivationFactory(classHString, ref currentIid, out factory);
+                    }
 
-                        if (hr == CO_E_NOTINITIALIZED)
+                    if (hr == 0 && factory != IntPtr.Zero)
+                    {
+                        try
                         {
-                            try { RoInitialize(RO_INIT_MULTITHREADED); } catch { }
-                            hr = RoGetActivationFactory(classHString, ref currentIid, out factory);
+                            IntPtr vtable = Marshal.ReadIntPtr(factory);
+                            IntPtr slot25 = Marshal.ReadIntPtr(vtable, 25 * IntPtr.Size);
+                            IntPtr slot27 = Marshal.ReadIntPtr(vtable, 27 * IntPtr.Size);
+
+                            _setEndpoint = Marshal.GetDelegateForFunctionPointer<SetPersistedApplicationAudioEndpointDelegate>(slot25);
+                            _clearAllEndpoints = Marshal.GetDelegateForFunctionPointer<ClearAllPersistedApplicationEndpointsDelegate>(slot27);
+                            _factoryPtr = factory;
+                            return true;
                         }
-
-                        if (hr == 0 && factory != IntPtr.Zero)
+                        catch
                         {
-                            try
+                            if (factory != IntPtr.Zero)
                             {
-                                IntPtr vtable = Marshal.ReadIntPtr(factory);
-                                IntPtr slot25 = Marshal.ReadIntPtr(vtable, 25 * IntPtr.Size);
-                                IntPtr slot26 = Marshal.ReadIntPtr(vtable, 26 * IntPtr.Size);
-                                IntPtr slot27 = Marshal.ReadIntPtr(vtable, 27 * IntPtr.Size);
-
-                                _setEndpoint = Marshal.GetDelegateForFunctionPointer<SetPersistedApplicationAudioEndpointDelegate>(slot25);
-                                _getEndpoint = Marshal.GetDelegateForFunctionPointer<GetPersistedApplicationAudioEndpointDelegate>(slot26);
-                                _clearAllEndpoints = Marshal.GetDelegateForFunctionPointer<ClearAllPersistedApplicationEndpointsDelegate>(slot27);
-                                _factoryPtr = factory;
-                                return true;
-                            }
-                            catch
-                            {
-                                if (factory != IntPtr.Zero)
-                                {
-                                    Marshal.Release(factory);
-                                }
+                                Marshal.Release(factory);
                             }
                         }
                     }
                 }
-                finally
-                {
-                    if (classHString != IntPtr.Zero)
-                    {
-                        WindowsDeleteString(classHString);
-                    }
-                }
-
-                return false;
             }
+            finally
+            {
+                if (classHString != IntPtr.Zero)
+                {
+                    WindowsDeleteString(classHString);
+                }
+            }
+
+            return false;
         }
 
         /// <summary>
         /// Formats an MMDevice.ID (e.g. "{0.0.0.00000000}.{guid}") into the Windows SWD device path expected by AudioPolicyConfig.
-        /// If mmDeviceId is null, empty, "Default", or "DefaultRenderDevice", returns null (which signals reset to Default).
+        /// Returns null when resetting to Default or when the input is not a valid MMDevice/SWD identifier.
         /// </summary>
         public static string? FormatSwdEndpointId(string? mmDeviceId, DataFlow dataFlow = DataFlow.Render)
         {
@@ -177,6 +153,11 @@ namespace NovaSonics.Services.Interop
                 return mmDeviceId;
             }
 
+            if (!mmDeviceId.StartsWith("{0.0.", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
             string suffix = (dataFlow == DataFlow.Capture) ? SwdCaptureSuffix : SwdRenderSuffix;
             return SwdPrefix + mmDeviceId + suffix;
         }
@@ -188,44 +169,48 @@ namespace NovaSonics.Services.Interop
         public static bool SetApplicationEndpoint(uint processId, string? mmDeviceId, DataFlow dataFlow = DataFlow.Render)
         {
             if (processId == 0) return false;
-            if (!EnsureInitialized() || _factoryPtr == IntPtr.Zero || _setEndpoint == null) return false;
 
             string? swdId = FormatSwdEndpointId(mmDeviceId, dataFlow);
-            IntPtr hstring = IntPtr.Zero;
-
-            try
+            if (!string.IsNullOrWhiteSpace(mmDeviceId) &&
+                !string.Equals(mmDeviceId, "Default", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(mmDeviceId, "DefaultRenderDevice", StringComparison.OrdinalIgnoreCase) &&
+                swdId == null)
             {
-                if (!string.IsNullOrEmpty(swdId))
-                {
-                    int hrStr = WindowsCreateString(swdId, (uint)swdId.Length, out hstring);
-                    if (hrStr != 0) return false;
-                }
-
-                int hr1 = _setEndpoint(_factoryPtr, processId, dataFlow, ERole.eConsole, hstring);
-                int hr2 = _setEndpoint(_factoryPtr, processId, dataFlow, ERole.eMultimedia, hstring);
-                int hr3 = _setEndpoint(_factoryPtr, processId, dataFlow, ERole.eCommunications, hstring);
-
-                return hr1 == 0 && hr2 == 0;
-            }
-            catch
-            {
+                // Unresolved friendly name or malformed endpoint ID — avoid writing invalid SWD paths
                 return false;
             }
-            finally
+
+            lock (_syncLock)
             {
-                if (hstring != IntPtr.Zero)
+                if (!EnsureInitializedLocked() || _factoryPtr == IntPtr.Zero || _setEndpoint == null) return false;
+
+                IntPtr hstring = IntPtr.Zero;
+                try
                 {
-                    WindowsDeleteString(hstring);
+                    if (!string.IsNullOrEmpty(swdId))
+                    {
+                        int hrStr = WindowsCreateString(swdId, (uint)swdId.Length, out hstring);
+                        if (hrStr != 0) return false;
+                    }
+
+                    int hr1 = _setEndpoint(_factoryPtr, processId, dataFlow, ERole.eConsole, hstring);
+                    int hr2 = _setEndpoint(_factoryPtr, processId, dataFlow, ERole.eMultimedia, hstring);
+                    int hr3 = _setEndpoint(_factoryPtr, processId, dataFlow, ERole.eCommunications, hstring);
+
+                    return hr1 == 0 && hr2 == 0;
+                }
+                catch
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (hstring != IntPtr.Zero)
+                    {
+                        WindowsDeleteString(hstring);
+                    }
                 }
             }
-        }
-
-        /// <summary>
-        /// Routes a specific process ID to a designated audio endpoint across Console, Multimedia, and Communications roles.
-        /// </summary>
-        public static bool SetApplicationEndpoint(int processId, string? mmDeviceId, DataFlow dataFlow = DataFlow.Render)
-        {
-            return processId > 0 && SetApplicationEndpoint((uint)processId, mmDeviceId, dataFlow);
         }
 
         /// <summary>
@@ -274,45 +259,19 @@ namespace NovaSonics.Services.Interop
         /// </summary>
         public static bool ClearAllPersistedEndpoints()
         {
-            if (!EnsureInitialized() || _factoryPtr == IntPtr.Zero || _clearAllEndpoints == null) return false;
-
-            try
+            lock (_syncLock)
             {
-                int hr = _clearAllEndpoints(_factoryPtr);
-                return hr == 0;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        /// <summary>
-        /// Gets the current persisted audio endpoint for a specific application PID, if any.
-        /// </summary>
-        public static string? GetApplicationEndpoint(uint processId, DataFlow dataFlow = DataFlow.Render, ERole role = ERole.eMultimedia)
-        {
-            if (processId == 0) return null;
-            if (!EnsureInitialized() || _factoryPtr == IntPtr.Zero || _getEndpoint == null) return null;
-
-            try
-            {
-                int hr = _getEndpoint(_factoryPtr, processId, dataFlow, role, out IntPtr hstring);
-                if (hr != 0 || hstring == IntPtr.Zero) return null;
+                if (!EnsureInitializedLocked() || _factoryPtr == IntPtr.Zero || _clearAllEndpoints == null) return false;
 
                 try
                 {
-                    IntPtr bufferPtr = WindowsGetStringRawBuffer(hstring, out uint len);
-                    return bufferPtr != IntPtr.Zero ? Marshal.PtrToStringUni(bufferPtr, (int)len) : null;
+                    int hr = _clearAllEndpoints(_factoryPtr);
+                    return hr == 0;
                 }
-                finally
+                catch
                 {
-                    WindowsDeleteString(hstring);
+                    return false;
                 }
-            }
-            catch
-            {
-                return null;
             }
         }
     }

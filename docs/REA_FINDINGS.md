@@ -31,7 +31,7 @@ This document details the reverse engineering discoveries extracted from the liv
 
 ## 2. USB HID Protocol & Opcode Definitions (Decrypted from `.edevice` GoLisp)
 
-By disassembling `github.com/steelseries/engine/pkg/utils/fileencryption.DecryptDeviceFile` (VA `0x1404692c0`) and `DecryptDeviceFile.func1` (VA `0x140469480`) in `SteelSeriesEngine.exe`, we recovered the 128-byte OpenPGP passphrase (`+T0mc(}@GOc4j9]C}K)=J)TS4WnLI0@!=qi5&~xX]#RB#&/ix5O~g[pg7moE4NqZzh{?pw48)NlU$y3^[I#j9DNEMKvkQM2Z6X67RJKwhWsI#m1mu5/Q2ZPF78Kz=U5f`[:128]) and decrypted the exact GoLisp device specifications for the Arctis Nova 7 family.
+By disassembling `github.com/steelseries/engine/pkg/utils/fileencryption.DecryptDeviceFile` (VA `0x1404692c0`) and `DecryptDeviceFile.func1` (VA `0x140469480`) in `SteelSeriesEngine.exe`, we recovered the 128-byte OpenPGP passphrase (`[REDACTED — extracted at runtime from SteelSeriesEngine.exe]`) and decrypted the exact GoLisp device specifications for the Arctis Nova 7 family.
 
 ### 2.1 Does the Nova 7 Require a Host "Enable ChatMix" Command?
 * **Verified Finding:** In `standard-boilerplate.edevice`, `(define (enable-chatmix) '())` and `(define (disable-chatmix) '())` are no-ops by default.
@@ -143,7 +143,7 @@ For any audio session $S$ managed by WASAPI:
 
 ## 4. Sonar App Categorization & Routing Map
 
-From `C:\ProgramData\SteelSeries\GG\apps\sonar\db\database.db` and `SoundStage.Services.dll`, exported to [`Resources/default_app_categories.json`](file:///C:/projects/titaniumseeries/Resources/default_app_categories.json):
+From `C:\ProgramData\SteelSeries\GG\apps\sonar\db\database.db` and `SoundStage.Services.dll`, exported to [`NovaSonics/Resources/default_app_categories.json`](../NovaSonics/Resources/default_app_categories.json):
 * **Voice / Communication (`CHAT`):** `discord.exe`, `ms-teams.exe`, `msteams.exe`, `slack.exe`, `zoom.exe`, `telegram.exe`, `skype.exe`, `whatsapp.exe`, `teamspeak3.exe`, `ts3client_win64.exe`, `signal.exe`, `element.exe`.
 * **Media Players & Browsers (`GAME`):** `spotify.exe`, `itunes.exe`, `vlc.exe`, `foobar2000.exe`, `musicbee.exe`, `tidal.exe`, `aimp.exe`, `chrome.exe`, `msedge.exe`, `firefox.exe`, `brave.exe`, `opera.exe`, `operagx.exe`, `vivaldi.exe`.
 * **Gaming Platforms & Games (`GAME`):** `steam.exe`, `epicgameslauncher.exe`, `riotclientservices.exe`, `valorant.exe`, `cs2.exe`, `leagueclient.exe`, etc.

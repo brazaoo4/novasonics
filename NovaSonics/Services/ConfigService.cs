@@ -7,20 +7,31 @@ namespace NovaSonics.Services
 {
     public class ConfigService : IConfigService
     {
-        private static readonly object _fileLock = new();
+        private readonly object _fileLock = new();
+        private readonly object _saveTimerLock = new();
         private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
         private readonly string _configDirectory;
         private readonly string _configFilePath;
         private readonly string _backupFilePath;
+        private System.Threading.Timer? _saveDebounceTimer;
+        private bool _disposed;
 
+        public object SyncRoot => _fileLock;
         public NovaSonicsConfig Config { get; private set; } = new();
         public event EventHandler? ConfigImported;
+        public event EventHandler<bool>? UseSameDeviceOnAllChannelsChanged;
+
+        public void NotifyUseSameDeviceChanged(bool value)
+        {
+            UseSameDeviceOnAllChannelsChanged?.Invoke(this, value);
+        }
 
         public ConfigService()
         {
             _configDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NovaSonics");
             _configFilePath = Path.Combine(_configDirectory, "config.json");
             _backupFilePath = Path.Combine(_configDirectory, "config.bak.json");
+            _saveDebounceTimer = new System.Threading.Timer(_ => SaveImmediate(), null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
             Load();
         }
 
@@ -118,18 +129,16 @@ namespace NovaSonics.Services
             }
         }
 
-        private System.Threading.Timer? _saveDebounceTimer;
-        private readonly object _saveTimerLock = new();
-
         public void Save()
         {
             lock (_saveTimerLock)
             {
-                _saveDebounceTimer?.Dispose();
-                _saveDebounceTimer = new System.Threading.Timer(_ =>
+                if (_disposed) return;
+                try
                 {
-                    SaveImmediate();
-                }, null, 150, System.Threading.Timeout.Infinite);
+                    _saveDebounceTimer?.Change(150, System.Threading.Timeout.Infinite);
+                }
+                catch { }
             }
         }
 
@@ -137,8 +146,11 @@ namespace NovaSonics.Services
         {
             lock (_saveTimerLock)
             {
-                _saveDebounceTimer?.Dispose();
-                _saveDebounceTimer = null;
+                try
+                {
+                    _saveDebounceTimer?.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+                }
+                catch { }
             }
 
             lock (_fileLock)
@@ -169,7 +181,21 @@ namespace NovaSonics.Services
 
                     File.Move(tmpFile, _configFilePath, overwrite: true);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    App.LogCrash("ConfigService.SaveImmediate", ex);
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_saveTimerLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try { _saveDebounceTimer?.Dispose(); } catch { }
+                _saveDebounceTimer = null;
             }
         }
 

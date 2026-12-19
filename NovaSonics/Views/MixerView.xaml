@@ -4,17 +4,12 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
              xmlns:vm="clr-namespace:NovaSonics.ViewModels"
-             xmlns:conv="clr-namespace:NovaSonics.Converters"
              mc:Ignorable="d" 
              d:DataContext="{d:DesignInstance Type=vm:MixerViewModel}"
              d:DesignHeight="700" d:DesignWidth="1100"
              Background="Transparent">
 
     <UserControl.Resources>
-        <conv:ChannelToBrushConverter x:Key="ChannelToBrushConverter" />
-        <conv:PeakToHeightConverter x:Key="PeakToHeightConverter" />
-        <conv:FloatToPercentageConverter x:Key="FloatToPercentageConverter" />
-
         <!-- Vertical Slider Style with Integrated Peak Meter Track -->
         <Style x:Key="SonarVerticalSlider" TargetType="Slider">
             <Setter Property="Orientation" Value="Vertical" />
@@ -44,10 +39,7 @@
                                         <Thumb.Template>
                                             <ControlTemplate>
                                                 <Grid Width="32" Height="18">
-                                                    <Border Background="#E2E8F0" CornerRadius="4" BorderBrush="#00E5FF" BorderThickness="1">
-                                                        <Border.Effect>
-                                                            <DropShadowEffect BlurRadius="6" ShadowDepth="1" Opacity="0.5" Color="#00E5FF"/>
-                                                        </Border.Effect>
+                                                    <Border Background="#E2E8F0" CornerRadius="4" BorderBrush="#00E5FF" BorderThickness="1.2">
                                                         <Rectangle Width="10" Height="2" Fill="#0F172A" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                     </Border>
                                                 </Grid>
@@ -81,7 +73,7 @@
 
             <!-- 1. MASTER STRIP -->
             <Border Grid.Column="0" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    MouseWheel="Master_MouseWheel">
+                    Tag="Master" MouseWheel="Channel_MouseWheel">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -90,7 +82,7 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10" MinHeight="52" PreviewMouseWheel="Master_MouseWheel" VerticalAlignment="Center">
+                    <StackPanel Grid.Row="0" Margin="0,0,0,10" MinHeight="52" VerticalAlignment="Center">
                         <Grid Margin="0,4,0,4">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -101,11 +93,14 @@
                         </Grid>
                     </StackPanel>
 
-                    <!-- Slider + Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" PreviewMouseWheel="Master_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center">
-                            <Border Width="6" Height="{Binding MasterPeak, Converter={StaticResource PeakToHeightConverter}, ConverterParameter=200}"
-                                    Background="#00E5FF" CornerRadius="3" VerticalAlignment="Bottom" />
+                    <!-- Slider + GPU-Composited Peak Meter Track -->
+                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Master" PreviewMouseWheel="Channel_MouseWheel">
+                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
+                            <Border Width="6" Height="200" Background="#00E5FF" CornerRadius="3" RenderTransformOrigin="0.5,1">
+                                <Border.RenderTransform>
+                                    <ScaleTransform ScaleY="{Binding MasterPeak}" />
+                                </Border.RenderTransform>
+                            </Border>
                         </Border>
                         <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding MasterVolume, Mode=TwoWay}" />
                     </Grid>
@@ -131,7 +126,7 @@
 
                     <!-- App Routing Box (Unassigned/Master Apps) -->
                     <Border Grid.Row="3" Background="#14161C" CornerRadius="6" Padding="8" BorderBrush="#222631" BorderThickness="1"
-                            AllowDrop="True" Drop="MasterApps_Drop">
+                            AllowDrop="True" Tag="Master" Drop="ChannelApps_Drop">
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                             <StackPanel>
                                 <TextBlock Text="Apps to be routed" FontSize="10" Foreground="#64748B" Margin="0,0,0,6" FontWeight="SemiBold"/>
@@ -139,6 +134,7 @@
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <Border Background="#1E222B" CornerRadius="6" Padding="5,3" Margin="0,2" BorderBrush="#2D3340" BorderThickness="1"
+                                                    PreviewMouseLeftButtonDown="AppPill_PreviewMouseLeftButtonDown"
                                                     MouseMove="AppPill_MouseMove">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions>
@@ -169,7 +165,7 @@
 
             <!-- 2. GAME STRIP -->
             <Border Grid.Column="1" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    MouseWheel="Game_MouseWheel">
+                    Tag="Game" MouseWheel="Channel_MouseWheel">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -178,7 +174,7 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10" PreviewMouseWheel="Game_MouseWheel">
+                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
                         <Grid Margin="0,0,0,3">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -198,11 +194,14 @@
                         </ComboBox>
                     </StackPanel>
 
-                    <!-- Slider + Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" PreviewMouseWheel="Game_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center">
-                            <Border Width="6" Height="{Binding GamePeak, Converter={StaticResource PeakToHeightConverter}, ConverterParameter=200}"
-                                     Background="#00E5FF" CornerRadius="3" VerticalAlignment="Bottom" />
+                    <!-- Slider + GPU-Composited Peak Meter Track -->
+                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Game" PreviewMouseWheel="Channel_MouseWheel">
+                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
+                            <Border Width="6" Height="200" Background="#00E5FF" CornerRadius="3" RenderTransformOrigin="0.5,1">
+                                <Border.RenderTransform>
+                                    <ScaleTransform ScaleY="{Binding GamePeak}" />
+                                </Border.RenderTransform>
+                            </Border>
                         </Border>
                         <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding GameVolume, Mode=TwoWay}" />
                     </Grid>
@@ -227,7 +226,7 @@
 
                     <!-- Active Game Apps Box -->
                     <Border Grid.Row="3" Background="#14161C" CornerRadius="6" Padding="8" BorderBrush="#00E5FF" BorderThickness="1"
-                            AllowDrop="True" Drop="GameApps_Drop">
+                            AllowDrop="True" Tag="Game" Drop="ChannelApps_Drop">
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                             <StackPanel>
                                 <TextBlock Text="Game Apps" FontSize="10" Foreground="#00E5FF" Margin="0,0,0,6" FontWeight="SemiBold"/>
@@ -235,6 +234,7 @@
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <Border Background="#1A2533" CornerRadius="6" Padding="5,3" Margin="0,2" BorderBrush="#00B4D8" BorderThickness="1"
+                                                    PreviewMouseLeftButtonDown="AppPill_PreviewMouseLeftButtonDown"
                                                     MouseMove="AppPill_MouseMove">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions>
@@ -263,7 +263,7 @@
 
             <!-- 3. MEDIA STRIP -->
             <Border Grid.Column="2" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    MouseWheel="Media_MouseWheel">
+                    Tag="Media" MouseWheel="Channel_MouseWheel">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -272,7 +272,7 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10" PreviewMouseWheel="Media_MouseWheel">
+                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
                         <Grid Margin="0,0,0,3">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -292,11 +292,14 @@
                         </ComboBox>
                     </StackPanel>
 
-                    <!-- Slider + Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" PreviewMouseWheel="Media_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center">
-                            <Border Width="6" Height="{Binding MediaPeak, Converter={StaticResource PeakToHeightConverter}, ConverterParameter=200}"
-                                     Background="#F59E0B" CornerRadius="3" VerticalAlignment="Bottom" />
+                    <!-- Slider + GPU-Composited Peak Meter Track -->
+                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Media" PreviewMouseWheel="Channel_MouseWheel">
+                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
+                            <Border Width="6" Height="200" Background="#F59E0B" CornerRadius="3" RenderTransformOrigin="0.5,1">
+                                <Border.RenderTransform>
+                                    <ScaleTransform ScaleY="{Binding MediaPeak}" />
+                                </Border.RenderTransform>
+                            </Border>
                         </Border>
                         <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding MediaVolume, Mode=TwoWay}" />
                     </Grid>
@@ -321,7 +324,7 @@
 
                     <!-- Active Media Apps Box -->
                     <Border Grid.Row="3" Background="#14161C" CornerRadius="6" Padding="8" BorderBrush="#F59E0B" BorderThickness="1"
-                            AllowDrop="True" Drop="MediaApps_Drop">
+                            AllowDrop="True" Tag="Media" Drop="ChannelApps_Drop">
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                             <StackPanel>
                                 <TextBlock Text="Media / Music Apps" FontSize="10" Foreground="#F59E0B" Margin="0,0,0,6" FontWeight="SemiBold"/>
@@ -329,6 +332,7 @@
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <Border Background="#2B2315" CornerRadius="6" Padding="5,3" Margin="0,2" BorderBrush="#D97706" BorderThickness="1"
+                                                    PreviewMouseLeftButtonDown="AppPill_PreviewMouseLeftButtonDown"
                                                     MouseMove="AppPill_MouseMove">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions>
@@ -357,7 +361,7 @@
 
             <!-- 4. CHAT STRIP -->
             <Border Grid.Column="3" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    MouseWheel="Chat_MouseWheel">
+                    Tag="Chat" MouseWheel="Channel_MouseWheel">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -366,7 +370,7 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10" PreviewMouseWheel="Chat_MouseWheel">
+                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
                         <Grid Margin="0,0,0,3">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -386,11 +390,14 @@
                         </ComboBox>
                     </StackPanel>
 
-                    <!-- Slider + Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" PreviewMouseWheel="Chat_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center">
-                            <Border Width="6" Height="{Binding ChatPeak, Converter={StaticResource PeakToHeightConverter}, ConverterParameter=200}"
-                                     Background="#A78BFA" CornerRadius="3" VerticalAlignment="Bottom" />
+                    <!-- Slider + GPU-Composited Peak Meter Track -->
+                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Chat" PreviewMouseWheel="Channel_MouseWheel">
+                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
+                            <Border Width="6" Height="200" Background="#A78BFA" CornerRadius="3" RenderTransformOrigin="0.5,1">
+                                <Border.RenderTransform>
+                                    <ScaleTransform ScaleY="{Binding ChatPeak}" />
+                                </Border.RenderTransform>
+                            </Border>
                         </Border>
                         <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding ChatVolume, Mode=TwoWay}" />
                     </Grid>
@@ -415,7 +422,7 @@
 
                     <!-- Active Chat Apps Box -->
                     <Border Grid.Row="3" Background="#14161C" CornerRadius="6" Padding="8" BorderBrush="#8B5CF6" BorderThickness="1"
-                            AllowDrop="True" Drop="ChatApps_Drop">
+                            AllowDrop="True" Tag="Chat" Drop="ChannelApps_Drop">
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                             <StackPanel>
                                 <TextBlock Text="Voice / Chat Apps" FontSize="10" Foreground="#A78BFA" Margin="0,0,0,6" FontWeight="SemiBold"/>
@@ -423,6 +430,7 @@
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <Border Background="#261E38" CornerRadius="6" Padding="5,3" Margin="0,2" BorderBrush="#8B5CF6" BorderThickness="1"
+                                                    PreviewMouseLeftButtonDown="AppPill_PreviewMouseLeftButtonDown"
                                                     MouseMove="AppPill_MouseMove">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions>
@@ -451,7 +459,7 @@
 
             <!-- 5. MIC STRIP -->
             <Border Grid.Column="4" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    MouseWheel="Mic_MouseWheel">
+                    Tag="Mic" MouseWheel="Channel_MouseWheel">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -460,7 +468,7 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10" PreviewMouseWheel="Mic_MouseWheel">
+                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
                         <Grid Margin="0,0,0,3">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -480,11 +488,14 @@
                         </ComboBox>
                     </StackPanel>
 
-                    <!-- Slider + Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" PreviewMouseWheel="Mic_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center">
-                            <Border Width="6" Height="{Binding MicPeak, Converter={StaticResource PeakToHeightConverter}, ConverterParameter=200}"
-                                    Background="#10B981" CornerRadius="3" VerticalAlignment="Bottom" />
+                    <!-- Slider + GPU-Composited Peak Meter Track -->
+                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Mic" PreviewMouseWheel="Channel_MouseWheel">
+                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
+                            <Border Width="6" Height="200" Background="#10B981" CornerRadius="3" RenderTransformOrigin="0.5,1">
+                                <Border.RenderTransform>
+                                    <ScaleTransform ScaleY="{Binding MicPeak}" />
+                                </Border.RenderTransform>
+                            </Border>
                         </Border>
                         <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding MicVolume, Mode=TwoWay}" />
                     </Grid>

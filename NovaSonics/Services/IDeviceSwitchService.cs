@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using NovaSonics.Models;
 
@@ -18,13 +19,11 @@ namespace NovaSonics.Services
         List<AudioDeviceModel> RefreshDevices();
         bool SwitchToDevice(string deviceId);
         bool SwitchCaptureDevice(string deviceId);
-        bool SetRoleEndpoint(string deviceId, Services.Interop.ERole role);
-        bool SwitchToDeviceByName(string nameSubstring);
         bool SwitchNextDevice();
         bool SwitchPreviousDevice();
         void HandleHeadsetPowerStateChanged(bool isOnline);
         void EnforcePriorityDevice(bool isHeadsetOnline = false);
         void TriggerTopologyCheck(bool forceEvaluatePriority = false);
-        int PurgeStalePropertyStoreKeys(string? activeDeviceId = null);
+        int PurgeStalePropertyStoreKeys();
     }
 }

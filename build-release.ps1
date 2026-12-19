@@ -105,7 +105,6 @@ Get-ChildItem -Path $publishDir -Filter "*.pdb" -ErrorAction SilentlyContinue | 
 $cliUpdateScript = Join-Path $ScriptRoot "Scripts\update-portable.ps1"
 if (Test-Path $cliUpdateScript) {
     Copy-Item -Path $cliUpdateScript -Destination (Join-Path $publishDir "update-portable.ps1") -Force
-    Copy-Item -Path $cliUpdateScript -Destination (Join-Path $publishDir "update.ps1") -Force
 }
 
 # 6. Package Portable ZIP Archive

@@ -57,21 +57,21 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
 - **🎚️ 10-Band Hardware DAC Parametric EQ**:
   Directly programmes the headset DSP's onboard digital-to-analog converter with 4 profile slots (`GAME`, `MEDIA`, `VOICE`, `CUSTOM`). Settings persist in headset hardware even when plugged into a PlayStation, Nintendo Switch, or phone.
 - **🛡️ EEPROM Flash Wear Protection**:
-  Slider adjustments execute instantly in volatile RAM (`15ms` register writes). An intelligent 2.5-second debounce timer commits to EEPROM (`0x09`) only when adjustments settle, protecting headset flash memory from premature wear.
+  Slider adjustments coalesce (60ms latest-value-wins) and execute in volatile RAM with firmware-compliant `35ms` command spacing. An intelligent 2.5-second debounce timer commits to EEPROM (`0x09`) only when adjustments settle, protecting headset flash memory from premature wear.
 - **🔄 Intelligent Endpoint Auto-Switching**:
   Monitors physical wireless power state (`PowerStateChanged`). When the headset turns on, output seamlessly switches to Nova 7. When powered off, output immediately falls back to your speakers or secondary device.
 - **🧹 Volume Mixer Cache Purge**:
-  One-click cleanup of Windows Volume Mixer ghost sliders and orphaned audio session registry keys (`HKCU\...\PropertyStore`).
+  One-click cleanup of Windows Volume Mixer ghost sliders, legacy Sonar keys, and persisted per-app routing (`HKCU\...\PropertyStore` + `ClearAllPersistedApplicationEndpoints`).
 - **🔋 Live Dynamic Battery Tray Icon**:
-  Pixel-perfect GDI battery gauge rendered live in the system tray with distinct charging animations and Windows toast notifications at 20% remaining battery.
+  Pixel-perfect GDI battery gauge rendered live in the system tray with distinct charging colors and configurable Windows toast notifications (default `30%`, range `10%–50%`).
 - **🔄 One-Click In-App Updates**:
-  Built-in GitHub Release updater in the Settings tab supporting both Installed (Inno Setup) and Portable (ZIP) editions with zero disruptive command windows, plus a standalone `update.ps1` fallback script.
-- **⌨️ Customizable Global Hotkeys**:
-  - `Ctrl + Alt + Up`: Master Volume +5%
-  - `Ctrl + Alt + Down`: Master Volume -5%
-  - `Ctrl + Alt + Left`: Shift ChatMix toward Game (-10%)
-  - `Ctrl + Alt + Right`: Shift ChatMix toward Chat (+10%)
-  - `Ctrl + Alt + M`: Toggle Microphone Mute
+  Built-in GitHub Release updater in the Settings tab supporting both Installed (Inno Setup) and Portable (ZIP) editions with zero disruptive command windows, plus a standalone `update-portable.ps1` fallback script.
+- **⌨️ Global Hotkeys**:
+  - `Ctrl + Alt + Up`: Switch to Previous Playback Device
+  - `Ctrl + Alt + Down`: Switch to Next Playback Device
+  - `Ctrl + Alt + Plus (+)`: Master Volume +5%
+  - `Ctrl + Alt + Minus (-)`: Master Volume -5%
+  - `Ctrl + Alt + M`: Toggle Master Mute
 
 ---
 
@@ -84,6 +84,9 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 | `0x2202` | SteelSeries Arctis Nova 7 (Gen 1 PC) | Legacy Battery Scale (`0..4`) |
 | `0x2206` | SteelSeries Arctis Nova 7X (Gen 1 Xbox/PC) | Legacy Battery Scale (`0..4`) |
 | `0x220A` | SteelSeries Arctis Nova 7P (Gen 1 PlayStation/PC) | Legacy Battery Scale (`0..4`) |
+| `0x223A` | SteelSeries Arctis Nova 7 Diablo IV Edition | Legacy Battery Scale (`0..4`) |
+| `0x2258` | SteelSeries Arctis Nova 7 White | Legacy Battery Scale (`0..4`) |
+| `0x227A` | SteelSeries Arctis Nova 7 Dota 2 Edition | Legacy Battery Scale (`0..4`) |
 | `0x227E` | SteelSeries Arctis Nova 7 (Gen 2 PC) | Direct Battery Scale (`1..100%`) |
 | `0x2298` | SteelSeries Arctis Nova 7P (Gen 2 PlayStation) | Direct Battery Scale (`1..100%`) |
 | `0x229E` | SteelSeries Arctis Nova 7X (Gen 2 Xbox) | Direct Battery Scale (`1..100%`) |
@@ -98,7 +101,7 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 ## 🚀 Installation
 
 ### Option 1: Inno Setup Installer (Recommended)
-1. Download the latest installer `NovaSonics-Setup-v1.1.4.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
+1. Download the latest installer `NovaSonics-Setup-v1.1.5.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
 2. Run the setup wizard.
    - Choose whether to create a desktop shortcut.
    - Choose whether to launch automatically with Windows (minimized to system tray).
@@ -108,7 +111,7 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 > **Windows SmartScreen Note**: Because NovaSonics is a freshly built community open-source application without an expensive commercial EV code-signing certificate, Windows SmartScreen may display an alert. Click **"More info"** and then **"Run anyway"**. You can inspect 100% of the source code in this repository.
 
 ### Option 2: Portable Archive (.zip)
-1. Download `NovaSonics-v1.1.4-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
+1. Download `NovaSonics-v1.1.5-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
 2. Extract the archive into any folder (e.g. `C:\Tools\NovaSonics`).
 3. Run `NovaSonics.exe`. Settings are saved to `%APPDATA%\NovaSonics\config.json`.
 

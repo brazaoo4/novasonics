@@ -38,9 +38,7 @@ namespace NovaSonics.Models
 
         public List<string> PriorityDevices { get; set; } = new()
         {
-            "Headphones (Arctis Nova 7)",
-            "L29w-30 (NVIDIA High Definition Audio)",
-            "Speakers (Realtek(R) Audio)"
+            "Headphones (Arctis Nova 7)"
         };
 
         public List<string> ExcludedDevices { get; set; } = new();
@@ -54,7 +52,7 @@ namespace NovaSonics.Models
         public Dictionary<string, float[]> ChannelEqualizerBands { get; set; } = new();
         public Dictionary<string, string> ChannelEqualizerPresets { get; set; } = new();
 
-        public Dictionary<string, string> AppChannelAssignments { get; set; } = new(); // processName -> channel ("game", "chat")
+        public Dictionary<string, string> AppChannelAssignments { get; set; } = new(); // processName -> channel ("game", "media", "chat", "master")
 
         public void ValidateAndSanitize()
         {
@@ -119,14 +117,6 @@ namespace NovaSonics.Models
             AppChannelAssignments ??= new Dictionary<string, string>();
             AppChannelAssignments.Remove("audiodg");
             AppChannelAssignments.Remove("audiodg.exe");
-
-            if (!string.IsNullOrEmpty(MasterDeviceId) &&
-                string.Equals(GameDeviceId, MasterDeviceId, System.StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(MediaDeviceId, MasterDeviceId, System.StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(ChatDeviceId, MasterDeviceId, System.StringComparison.OrdinalIgnoreCase))
-            {
-                UseSameDeviceOnAllChannels = true;
-            }
         }
     }
 }

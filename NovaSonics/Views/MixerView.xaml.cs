@@ -1,7 +1,9 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Media;
 using NovaSonics.Models;
 using NovaSonics.ViewModels;
 
@@ -9,6 +11,9 @@ namespace NovaSonics.Views
 {
     public partial class MixerView : UserControl
     {
+        private Point _dragStartPoint;
+        private bool _isDragCandidate;
+
         public MixerView()
         {
             InitializeComponent();
@@ -21,9 +26,46 @@ namespace NovaSonics.Views
             };
         }
 
+        private static bool HasAncestorOfType<T>(DependencyObject? current) where T : DependencyObject
+        {
+            while (current != null)
+            {
+                if (current is T) return true;
+                current = (current is Visual || current is System.Windows.Media.Media3D.Visual3D)
+                    ? VisualTreeHelper.GetParent(current)
+                    : LogicalTreeHelper.GetParent(current);
+            }
+            return false;
+        }
+
+        private void AppPill_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (HasAncestorOfType<ButtonBase>(e.OriginalSource as DependencyObject))
+            {
+                _isDragCandidate = false;
+                return;
+            }
+            _dragStartPoint = e.GetPosition(null);
+            _isDragCandidate = true;
+        }
+
         private void AppPill_MouseMove(object sender, MouseEventArgs e)
         {
-            if (e.LeftButton == MouseButtonState.Pressed && sender is FrameworkElement element && element.DataContext is AppSessionModel app)
+            if (!_isDragCandidate || e.LeftButton != MouseButtonState.Pressed)
+            {
+                _isDragCandidate = false;
+                return;
+            }
+
+            Vector diff = e.GetPosition(null) - _dragStartPoint;
+            if (Math.Abs(diff.X) < SystemParameters.MinimumHorizontalDragDistance &&
+                Math.Abs(diff.Y) < SystemParameters.MinimumVerticalDragDistance)
+            {
+                return;
+            }
+
+            _isDragCandidate = false;
+            if (sender is FrameworkElement element && element.DataContext is AppSessionModel app)
             {
                 try
                 {
@@ -34,39 +76,16 @@ namespace NovaSonics.Views
             }
         }
 
-        private void MasterApps_Drop(object sender, DragEventArgs e)
+        private void ChannelApps_Drop(object sender, DragEventArgs e)
         {
-            if (e.Data.GetDataPresent("AppSessionModel") && e.Data.GetData("AppSessionModel") is AppSessionModel app
-                && DataContext is MixerViewModel vm)
+            if (sender is FrameworkElement fe &&
+                fe.Tag is string channelTag &&
+                Enum.TryParse<AppChannel>(channelTag, true, out var targetChannel) &&
+                e.Data.GetDataPresent("AppSessionModel") &&
+                e.Data.GetData("AppSessionModel") is AppSessionModel app &&
+                DataContext is MixerViewModel vm)
             {
-                vm.MoveAppToChannel(app, AppChannel.Master);
-            }
-        }
-
-        private void GameApps_Drop(object sender, DragEventArgs e)
-        {
-            if (e.Data.GetDataPresent("AppSessionModel") && e.Data.GetData("AppSessionModel") is AppSessionModel app
-                && DataContext is MixerViewModel vm)
-            {
-                vm.MoveAppToChannel(app, AppChannel.Game);
-            }
-        }
-
-        private void MediaApps_Drop(object sender, DragEventArgs e)
-        {
-            if (e.Data.GetDataPresent("AppSessionModel") && e.Data.GetData("AppSessionModel") is AppSessionModel app
-                && DataContext is MixerViewModel vm)
-            {
-                vm.MoveAppToChannel(app, AppChannel.Media);
-            }
-        }
-
-        private void ChatApps_Drop(object sender, DragEventArgs e)
-        {
-            if (e.Data.GetDataPresent("AppSessionModel") && e.Data.GetData("AppSessionModel") is AppSessionModel app
-                && DataContext is MixerViewModel vm)
-            {
-                vm.MoveAppToChannel(app, AppChannel.Chat);
+                vm.MoveAppToChannel(app, targetChannel);
             }
         }
 
@@ -94,52 +113,28 @@ namespace NovaSonics.Views
             }
         }
 
-        private void Master_MouseWheel(object sender, MouseWheelEventArgs e)
+        private void Channel_MouseWheel(object sender, MouseWheelEventArgs e)
         {
-            if (DataContext is MixerViewModel vm)
+            if (HasAncestorOfType<ComboBox>(e.OriginalSource as DependencyObject) ||
+                HasAncestorOfType<ComboBoxItem>(e.OriginalSource as DependencyObject))
             {
-                float step = e.Delta > 0 ? 0.02f : -0.02f;
-                vm.MasterVolume = Math.Clamp(vm.MasterVolume + step, 0f, 1f);
-                e.Handled = true;
+                return;
             }
-        }
 
-        private void Game_MouseWheel(object sender, MouseWheelEventArgs e)
-        {
-            if (DataContext is MixerViewModel vm)
+            if (sender is FrameworkElement fe &&
+                fe.Tag is string channelTag &&
+                DataContext is MixerViewModel vm)
             {
                 float step = e.Delta > 0 ? 0.02f : -0.02f;
-                vm.GameVolume = Math.Clamp(vm.GameVolume + step, 0f, 1f);
-                e.Handled = true;
-            }
-        }
-
-        private void Media_MouseWheel(object sender, MouseWheelEventArgs e)
-        {
-            if (DataContext is MixerViewModel vm)
-            {
-                float step = e.Delta > 0 ? 0.02f : -0.02f;
-                vm.MediaVolume = Math.Clamp(vm.MediaVolume + step, 0f, 1f);
-                e.Handled = true;
-            }
-        }
-
-        private void Chat_MouseWheel(object sender, MouseWheelEventArgs e)
-        {
-            if (DataContext is MixerViewModel vm)
-            {
-                float step = e.Delta > 0 ? 0.02f : -0.02f;
-                vm.ChatVolume = Math.Clamp(vm.ChatVolume + step, 0f, 1f);
-                e.Handled = true;
-            }
-        }
-
-        private void Mic_MouseWheel(object sender, MouseWheelEventArgs e)
-        {
-            if (DataContext is MixerViewModel vm)
-            {
-                float step = e.Delta > 0 ? 0.02f : -0.02f;
-                vm.MicVolume = Math.Clamp(vm.MicVolume + step, 0f, 1f);
+                switch (channelTag)
+                {
+                    case "Master": vm.MasterVolume = Math.Clamp(vm.MasterVolume + step, 0f, 1f); break;
+                    case "Game": vm.GameVolume = Math.Clamp(vm.GameVolume + step, 0f, 1f); break;
+                    case "Media": vm.MediaVolume = Math.Clamp(vm.MediaVolume + step, 0f, 1f); break;
+                    case "Chat": vm.ChatVolume = Math.Clamp(vm.ChatVolume + step, 0f, 1f); break;
+                    case "Mic": vm.MicVolume = Math.Clamp(vm.MicVolume + step, 0f, 1f); break;
+                    default: return;
+                }
                 e.Handled = true;
             }
         }

@@ -4,16 +4,12 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
              xmlns:vm="clr-namespace:NovaSonics.ViewModels"
-             xmlns:conv="clr-namespace:NovaSonics.Converters"
              mc:Ignorable="d" 
              d:DataContext="{d:DesignInstance Type=vm:HardwareViewModel}"
              d:DesignHeight="850" d:DesignWidth="1000"
              Background="Transparent">
 
     <UserControl.Resources>
-        <conv:BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
-        <conv:InverseBooleanConverter x:Key="InverseBooleanConverter" />
-
         <!-- Sonar Style Pill Toggle Switch -->
         <Style x:Key="SonarToggleSwitch" TargetType="CheckBox">
             <Setter Property="Cursor" Value="Hand" />

@@ -10,6 +10,10 @@
             </ResourceDictionary.MergedDictionaries>
 
             <conv:BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
+            <conv:BooleanToOnlineTextConverter x:Key="BooleanToOnlineTextConverter" />
+            <conv:FloatToPercentageConverter x:Key="FloatToPercentageConverter" />
+            <conv:InverseBooleanConverter x:Key="InverseBooleanConverter" />
+            <conv:BooleanToOpacityConverter x:Key="BooleanToOpacityConverter" />
 
             <SolidColorBrush x:Key="BackgroundDark" Color="#111317" />
             <SolidColorBrush x:Key="CardDark" Color="#1C1F26" />
