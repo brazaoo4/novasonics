@@ -62,12 +62,13 @@ namespace NovaSonics.Services
 
         private CancellationTokenSource? _cts;
         private AutoResetEvent? _pollWakeEvent;
-        private readonly object _ioLock = new();
-        private readonly object _flashTimerLock = new();
+        private readonly Lock _ioLock = new();
+        private readonly Lock _flashTimerLock = new();
         private System.Threading.Timer? _flashCommitDebounceTimer;
+        private volatile bool _hasPendingFlashCommit;
 
         // Latest-value-wins coalesced write queue: prevents slider drags from flooding _ioLock out of order
-        private readonly object _writeQueueLock = new();
+        private readonly Lock _writeQueueLock = new();
         private readonly Dictionary<byte, byte> _pendingRegisterWrites = new();
         private float[]? _pendingEqBands;
         private TaskCompletionSource<bool>? _pendingWriteFlushTcs;
@@ -178,6 +179,9 @@ namespace NovaSonics.Services
 
         public void Stop()
         {
+            // Persist any dirty coalesced EQ/register changes to headset EEPROM on clean exit
+            FlushPendingWritesAndCommitOnExit();
+
             var cts = _cts;
             _cts = null;
             try { cts?.Cancel(); } catch { }
@@ -262,6 +266,7 @@ namespace NovaSonics.Services
 
         private void CancelPendingFlashCommit(bool disposeTimer = false)
         {
+            _hasPendingFlashCommit = false;
             lock (_flashTimerLock)
             {
                 if (disposeTimer)
@@ -274,6 +279,43 @@ namespace NovaSonics.Services
                     try { _flashCommitDebounceTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
                 }
             }
+        }
+
+        private void FlushPendingWritesAndCommitOnExit()
+        {
+            if (_isSuspended || !Status.IsHeadsetOnline || _commandStream == null || IsSteelSeriesEngineRunning())
+            {
+                return;
+            }
+
+            bool hasPendingWrites;
+            lock (_writeQueueLock)
+            {
+                hasPendingWrites = _pendingRegisterWrites.Count > 0 || _pendingEqBands != null;
+            }
+
+            if (!hasPendingWrites && !_hasPendingFlashCommit)
+            {
+                return;
+            }
+
+            try
+            {
+                var flushTask = Task.Run(() =>
+                {
+                    if (hasPendingWrites)
+                    {
+                        DrainPendingWrites();
+                    }
+                    if (_hasPendingFlashCommit)
+                    {
+                        CancelPendingFlashCommit(disposeTimer: false);
+                        _ = CommitToFlashInternalAsync().GetAwaiter().GetResult();
+                    }
+                });
+                _ = flushTask.Wait(1200);
+            }
+            catch { }
         }
 
         private void ClearPendingWrites(bool disposeTimer)
@@ -533,11 +575,25 @@ namespace NovaSonics.Services
             return 0;
         }
 
-        private int DecodeBatteryPercent(byte rawBattery)
+        internal static int DecodeBatteryPercent(int pid, byte rawBattery)
         {
-            return LegacyBatteryScalePids.Contains(_activePid)
+            return LegacyBatteryScalePids.Contains(pid)
                 ? Math.Clamp(rawBattery * 25, 0, 100)
                 : Math.Clamp((int)rawBattery, 0, 100);
+        }
+
+        private int DecodeBatteryPercent(byte rawBattery) => DecodeBatteryPercent(_activePid, rawBattery);
+
+        internal static float ComputeChatMixBalance(byte rawGame, byte rawChat)
+        {
+            int g = Math.Clamp((int)rawGame, 0, 100);
+            int c = Math.Clamp((int)rawChat, 0, 100);
+
+            // Calculate balance: -1.0 (Full Game) to +1.0 (Full Chat), 0.0 = Center
+            float rawBalance = Math.Clamp((c - g) / 100.0f, -1.0f, 1.0f);
+
+            // Center detent deadzone snap: when dial is within 5% of center (or both >= 95), snap strictly to 0.0f
+            return (Math.Abs(rawBalance) < 0.05f || (g >= 95 && c >= 95)) ? 0.0f : rawBalance;
         }
 
         private bool UpdateChatMixAttenuation(byte rawGame, byte rawChat)
@@ -547,11 +603,7 @@ namespace NovaSonics.Services
             Status.GameAttenuation = g;
             Status.ChatAttenuation = c;
 
-            // Calculate balance: -1.0 (Full Game) to +1.0 (Full Chat), 0.0 = Center
-            float rawBalance = Math.Clamp((c - g) / 100.0f, -1.0f, 1.0f);
-
-            // Center detent deadzone snap: when dial is within 5% of center (or both >= 95), snap strictly to 0.0f
-            float balance = (Math.Abs(rawBalance) < 0.05f || (g >= 95 && c >= 95)) ? 0.0f : rawBalance;
+            float balance = ComputeChatMixBalance(rawGame, rawChat);
             Status.Balance = balance;
 
             // Potentiometer deadband: only invoke when change is >= 0.025f (2.5%) or entering/leaving exact center
@@ -1139,6 +1191,7 @@ namespace NovaSonics.Services
         private void QueueFlashCommit()
         {
             if (_isSuspended || !Status.IsHeadsetOnline) return;
+            _hasPendingFlashCommit = true;
             lock (_flashTimerLock)
             {
                 try { _flashCommitDebounceTimer?.Change(FlashCommitDebounceMs, Timeout.Infinite); } catch { }
@@ -1155,6 +1208,7 @@ namespace NovaSonics.Services
 
         private Task<bool> CommitToFlashInternalAsync()
         {
+            _hasPendingFlashCommit = false;
             return Task.Run(() =>
             {
                 bool fatalError = false;
@@ -1213,16 +1267,16 @@ namespace NovaSonics.Services
             return EnqueueCoalescedRegisterWrite(0xA3, val);
         }
 
-        public Task SetMicMuteBrightnessAsync(int brightness)
+        public Task SetMicMuteBrightnessAsync(int level)
         {
-            byte val = (byte)Math.Clamp(brightness, 0, 3);
+            byte val = (byte)Math.Clamp(level, 0, 3);
             Status.MicMuteBrightness = val;
             return EnqueueCoalescedRegisterWrite(0xAE, val);
         }
 
         public Task SetMicVolumeLevelAsync(int level)
         {
-            byte val = (byte)Math.Clamp(level, 0, 7);
+            byte val = (byte)Math.Clamp(level, 1, 7);
             Status.MicVolumeLevel = val;
             return EnqueueCoalescedRegisterWrite(0x37, val);
         }
@@ -1240,6 +1294,62 @@ namespace NovaSonics.Services
             return EnqueueCoalescedEqWrite(bands);
         }
 
+        internal static byte[] BuildGen1EqPacket(ReadOnlySpan<float> bands)
+        {
+            byte[] packet = new byte[65];
+            packet[0] = 0x00;
+            packet[1] = 0x33;
+            int count = Math.Min(bands.Length, 10);
+            for (int i = 0; i < count; i++)
+            {
+                float clamped = Math.Clamp(float.IsFinite(bands[i]) ? bands[i] : 0f, -10.0f, 10.0f);
+                packet[2 + i] = (byte)Math.Clamp((int)Math.Round(2 * (10.0f + clamped)), 0, 40);
+            }
+            return packet;
+        }
+
+        internal static byte[] BuildGen2PresetNamePacket(byte connectionType, byte presetSlot, string presetName)
+        {
+            byte[] namePkt = new byte[65];
+            namePkt[0] = 0x00;
+            namePkt[1] = 0xA7;
+            namePkt[2] = connectionType;
+            namePkt[3] = presetSlot;
+            byte[] nameBytes = System.Text.Encoding.ASCII.GetBytes((presetName ?? string.Empty) + "\0");
+            Array.Copy(nameBytes, 0, namePkt, 4, Math.Min(nameBytes.Length, 61));
+            return namePkt;
+        }
+
+        internal static byte[] BuildGen2PeqPacket(
+            byte connectionType,
+            ReadOnlySpan<ushort> freqs,
+            ReadOnlySpan<byte> filterTypes,
+            ReadOnlySpan<float> gainsDb)
+        {
+            byte[] bandPkt = new byte[65];
+            bandPkt[0] = 0x00;
+            bandPkt[1] = 0x33;
+            bandPkt[2] = connectionType;
+
+            const ushort qFactor = 1414;
+            int count = Math.Min(10, Math.Min(freqs.Length, Math.Min(filterTypes.Length, gainsDb.Length)));
+            for (int i = 0; i < count; i++)
+            {
+                int offset = 3 + (i * 6);
+                ushort f = freqs[i];
+                float clampedDb = Math.Clamp(float.IsFinite(gainsDb[i]) ? gainsDb[i] : 0f, -12.0f, 12.0f);
+                sbyte gainByte = (sbyte)Math.Clamp((int)Math.Round(clampedDb * 10f), -120, 120);
+
+                bandPkt[offset] = (byte)(f & 0xFF);
+                bandPkt[offset + 1] = (byte)((f >> 8) & 0xFF);
+                bandPkt[offset + 2] = filterTypes[i];
+                bandPkt[offset + 3] = (byte)gainByte;
+                bandPkt[offset + 4] = (byte)(qFactor & 0xFF);
+                bandPkt[offset + 5] = (byte)((qFactor >> 8) & 0xFF);
+            }
+            return bandPkt;
+        }
+
         private void WriteGen2PeqLocked(
             HidStream cmdStream,
             byte connectionType,
@@ -1251,38 +1361,13 @@ namespace NovaSonics.Services
         {
             // Packet 1: 0xA7 preset name
             WaitCommandSpacingLocked();
-            byte[] namePkt = new byte[65];
-            namePkt[0] = 0x00;
-            namePkt[1] = 0xA7;
-            namePkt[2] = connectionType;
-            namePkt[3] = presetSlot;
-            byte[] nameBytes = System.Text.Encoding.ASCII.GetBytes(presetName + "\0");
-            Array.Copy(nameBytes, 0, namePkt, 4, Math.Min(nameBytes.Length, 61));
+            byte[] namePkt = BuildGen2PresetNamePacket(connectionType, presetSlot, presetName);
             cmdStream.Write(namePkt, 0, namePkt.Length);
             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
 
             // Packet 2: 0x33 PEQ 10 bands (60 bytes payload: uint16 freq LE, uint8 type, int8 gain*10, uint16 Q=1414 LE)
             WaitCommandSpacingLocked();
-            byte[] bandPkt = new byte[65];
-            bandPkt[0] = 0x00;
-            bandPkt[1] = 0x33;
-            bandPkt[2] = connectionType;
-
-            const ushort qFactor = 1414;
-            for (int i = 0; i < 10; i++)
-            {
-                int offset = 3 + (i * 6);
-                ushort f = freqs[i];
-                float clampedDb = Math.Clamp(gainsDb[i], -12.0f, 12.0f);
-                sbyte gainByte = (sbyte)Math.Clamp((int)Math.Round(clampedDb * 10f), -120, 120);
-
-                bandPkt[offset] = (byte)(f & 0xFF);
-                bandPkt[offset + 1] = (byte)((f >> 8) & 0xFF);
-                bandPkt[offset + 2] = filterTypes[i];
-                bandPkt[offset + 3] = (byte)gainByte;
-                bandPkt[offset + 4] = (byte)(qFactor & 0xFF);
-                bandPkt[offset + 5] = (byte)((qFactor >> 8) & 0xFF);
-            }
+            byte[] bandPkt = BuildGen2PeqPacket(connectionType, freqs, filterTypes, gainsDb);
             cmdStream.Write(bandPkt, 0, bandPkt.Length);
             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
 
@@ -1310,17 +1395,8 @@ namespace NovaSonics.Services
                         if (LegacyBatteryScalePids.Contains(_activePid))
                         {
                             // Gen 1 (0x2202, 0x2206, 0x220A, etc.): 10-byte Graphic EQ (-10..+10 dB -> 0..40)
-                            byte[] args = new byte[10];
-                            for (int i = 0; i < 10; i++)
-                            {
-                                float clamped = Math.Clamp(bands[i], -10.0f, 10.0f);
-                                args[i] = (byte)Math.Clamp((int)Math.Round(2 * (10.0f + clamped)), 0, 40);
-                            }
                             WaitCommandSpacingLocked();
-                            byte[] packet = new byte[65];
-                            packet[0] = 0x00;
-                            packet[1] = 0x33;
-                            Array.Copy(args, 0, packet, 2, 10);
+                            byte[] packet = BuildGen1EqPacket(bands);
                             cmdStream.Write(packet, 0, packet.Length);
                             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
                             return true;
@@ -1405,6 +1481,7 @@ namespace NovaSonics.Services
         public void Dispose()
         {
             Stop();
+            GC.SuppressFinalize(this);
         }
     }
 }

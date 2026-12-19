@@ -9,6 +9,9 @@ namespace NovaSonics.Services
     /// </summary>
     public class ToastNotificationService : INotificationService
     {
+        internal const int MaxBalloonTitleLength = 63;
+        internal const int MaxBalloonTextLength = 255;
+
         private volatile NotifyIcon? _notifyIcon;
 
         public void AttachNotifyIcon(NotifyIcon? notifyIcon)
@@ -29,8 +32,35 @@ namespace NovaSonics.Services
             ShowNotification(title, message, ToolTipIcon.Info);
         }
 
+        internal static (string Title, string Message)? SanitizeBalloonContent(string? title, string? message)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return null;
+            }
+
+            string cleanTitle = string.IsNullOrWhiteSpace(title) ? "NovaSonics" : title.Trim();
+            string cleanMessage = message.Trim();
+
+            if (cleanTitle.Length > MaxBalloonTitleLength)
+            {
+                cleanTitle = string.Concat(cleanTitle.AsSpan(0, MaxBalloonTitleLength - 1), "…");
+            }
+
+            if (cleanMessage.Length > MaxBalloonTextLength)
+            {
+                cleanMessage = string.Concat(cleanMessage.AsSpan(0, MaxBalloonTextLength - 1), "…");
+            }
+
+            return (cleanTitle, cleanMessage);
+        }
+
         private void ShowNotification(string title, string message, ToolTipIcon icon)
         {
+            var sanitized = SanitizeBalloonContent(title, message);
+            if (!sanitized.HasValue) return;
+
+            var (safeTitle, safeMessage) = sanitized.Value;
             var disp = System.Windows.Application.Current?.Dispatcher;
             if (disp == null || disp.HasShutdownStarted) return;
 
@@ -40,8 +70,8 @@ namespace NovaSonics.Services
                 if (tray == null) return;
                 try
                 {
-                    tray.BalloonTipTitle = title;
-                    tray.BalloonTipText = message;
+                    tray.BalloonTipTitle = safeTitle;
+                    tray.BalloonTipText = safeMessage;
                     tray.BalloonTipIcon = icon;
                     tray.ShowBalloonTip(5000);
                 }

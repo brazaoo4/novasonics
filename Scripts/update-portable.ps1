@@ -76,7 +76,45 @@ if (!$Force -and ($normRemote -le $normCurrent)) {
     exit 0
 }
 
-# 3. Locate Portable ZIP Asset
+function Test-AllowedDownloadUrl {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    try {
+        $uri = [Uri]$Url
+        if ($uri.Scheme -ne 'https') { return $false }
+        if ($uri.Host -ieq 'github.com') {
+            return $uri.AbsolutePath.StartsWith('/brazaoo4/novasonics/releases/download/', [StringComparison]::OrdinalIgnoreCase)
+        }
+        return ($uri.Host -ieq 'objects.githubusercontent.com' -or $uri.Host -ieq 'release-assets.githubusercontent.com')
+    } catch {
+        return $false
+    }
+}
+
+function Test-DotNet10DesktopRuntime {
+    $dirs = @(
+        "$env:ProgramFiles\dotnet\shared\Microsoft.WindowsDesktop.App",
+        "$env:USERPROFILE\.dotnet\shared\Microsoft.WindowsDesktop.App"
+    )
+    if (-not [string]::IsNullOrWhiteSpace($env:DOTNET_ROOT)) {
+        $dirs += (Join-Path $env:DOTNET_ROOT "shared\Microsoft.WindowsDesktop.App")
+    }
+    foreach ($dir in $dirs) {
+        if ((Test-Path $dir) -and (Get-ChildItem -Path $dir -Directory -Filter "10.*" -ErrorAction SilentlyContinue)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+if (-not $Force -and -not (Test-DotNet10DesktopRuntime)) {
+    Write-Warning ".NET 10.0 Desktop Runtime (x64) was not detected. NovaSonics v1.2+ requires it to run."
+    Write-Warning "Download from: https://dotnet.microsoft.com/en-us/download/dotnet/10.0"
+    Write-Error "Aborting update to preserve your current installation. Install .NET 10 Desktop Runtime or re-run with -Force."
+    exit 1
+}
+
+# 3. Locate Portable ZIP & SHA256SUMS.txt Assets
 $zipAsset = $release.assets | Where-Object { $_.name -like "*Portable*.zip" } | Select-Object -First 1
 if (-not $zipAsset) {
     $zipAsset = $release.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
@@ -87,56 +125,97 @@ if (-not $zipAsset) {
     exit 1
 }
 
-$downloadUrl = $zipAsset.browser_download_url
-$zipFileName = $zipAsset.name
-$tempZipPath = Join-Path $env:TEMP $zipFileName
-
-Write-Host "`nDownloading: $zipFileName" -ForegroundColor Cyan
-Write-Host "URL: $downloadUrl" -ForegroundColor Gray
-
-# Download file
-Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZipPath -UserAgent "NovaSonics-Updater"
-
-# Remove Zone.Identifier
-try {
-    Remove-Item -Path "$tempZipPath:Zone.Identifier" -Force -ErrorAction SilentlyContinue
-} catch {}
-
-# 4. Stop running NovaSonics process
-Get-Process -Name NovaSonics -ErrorAction SilentlyContinue | ForEach-Object {
-    Write-Host "Stopping running NovaSonics process (PID: $($_.Id))..." -ForegroundColor Yellow
-    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-}
-Start-Sleep -Milliseconds 500
-
-# 5. Extract to Staging
-$stagingDir = Join-Path $env:TEMP "NovaSonics_CLI_Staging"
-if (Test-Path $stagingDir) {
-    Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
-}
-New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
-
-Write-Host "Extracting payload..." -ForegroundColor Gray
-Expand-Archive -Path $tempZipPath -DestinationPath $stagingDir -Force
-
-$payloadExe = Get-ChildItem -Path $stagingDir -Filter "NovaSonics.exe" -Recurse | Select-Object -First 1
-if (-not $payloadExe) {
-    Write-Error "NovaSonics.exe was not found inside the downloaded archive."
+$sumsAsset = $release.assets | Where-Object { $_.name -ieq "SHA256SUMS.txt" } | Select-Object -First 1
+if (-not $sumsAsset) {
+    Write-Error "Release $remoteTag is missing SHA256SUMS.txt checksum manifest. Refusing unverified update."
     exit 1
 }
-$sourcePayloadDir = $payloadExe.DirectoryName
 
-# 6. Copy to Target Directory
-Write-Host "Applying update to $TargetDir..." -ForegroundColor Green
-Copy-Item -Path "$sourcePayloadDir\*" -Destination $TargetDir -Recurse -Force
+$downloadUrl = $zipAsset.browser_download_url
+$sumsUrl = $sumsAsset.browser_download_url
+if (-not (Test-AllowedDownloadUrl $downloadUrl) -or -not (Test-AllowedDownloadUrl $sumsUrl)) {
+    Write-Error "Untrusted download URL returned by GitHub API."
+    exit 1
+}
 
-# 7. Cleanup
-try { Remove-Item -Path $tempZipPath -Force -ErrorAction SilentlyContinue } catch {}
-try { Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+$zipFileName = [System.IO.Path]::GetFileName($zipAsset.name)
+$workDir = Join-Path $env:TEMP ("NovaSonics_CLI_" + [System.IO.Path]::GetRandomFileName())
+New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+$tempZipPath = Join-Path $workDir $zipFileName
+$tempSumsPath = Join-Path $workDir "SHA256SUMS.txt"
+
+try {
+    Write-Host "`nFetching SHA256SUMS.txt..." -ForegroundColor Gray
+    Invoke-WebRequest -Uri $sumsUrl -OutFile $tempSumsPath -UserAgent "NovaSonics-Updater"
+
+    $expectedHash = $null
+    foreach ($line in (Get-Content -Path $tempSumsPath)) {
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+            $entryName = [System.IO.Path]::GetFileName($Matches[2])
+            if ($entryName -ieq $zipFileName) {
+                $expectedHash = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+
+    if (-not $expectedHash) {
+        throw "No SHA-256 entry found for $zipFileName in SHA256SUMS.txt."
+    }
+
+    Write-Host "Downloading: $zipFileName" -ForegroundColor Cyan
+    Write-Host "URL: $downloadUrl" -ForegroundColor Gray
+    Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZipPath -UserAgent "NovaSonics-Updater"
+
+    $actualHash = (Get-FileHash -Path $tempZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw "SHA-256 mismatch for $zipFileName (expected $expectedHash, got $actualHash)."
+    }
+    Write-Host "SHA-256 verified: $actualHash" -ForegroundColor Green
+
+    # Remove Zone.Identifier only after SHA-256 verification succeeds
+    try {
+        Remove-Item -Path "$tempZipPath:Zone.Identifier" -Force -ErrorAction SilentlyContinue
+    } catch {}
+
+    # 4. Stop running NovaSonics process
+    Get-Process -Name NovaSonics -ErrorAction SilentlyContinue | ForEach-Object {
+        Write-Host "Stopping running NovaSonics process (PID: $($_.Id))..." -ForegroundColor Yellow
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 500
+
+    # 5. Extract to Staging
+    $stagingDir = Join-Path $workDir "staging"
+    New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+
+    Write-Host "Extracting payload..." -ForegroundColor Gray
+    Expand-Archive -Path $tempZipPath -DestinationPath $stagingDir -Force
+
+    $payloadExe = Get-ChildItem -Path $stagingDir -Filter "NovaSonics.exe" -Recurse | Select-Object -First 1
+    if (-not $payloadExe) {
+        throw "NovaSonics.exe was not found inside the downloaded archive."
+    }
+    $sourcePayloadDir = $payloadExe.DirectoryName
+
+    # 6. Copy to Target Directory & Prune Obsolete Binaries
+    Write-Host "Applying update to $TargetDir..." -ForegroundColor Green
+    Copy-Item -Path "$sourcePayloadDir\*" -Destination $TargetDir -Recurse -Force
+
+    $newNames = @{}
+    Get-ChildItem -Path $sourcePayloadDir -File | ForEach-Object { $newNames[$_.Name.ToLowerInvariant()] = $true }
+    Get-ChildItem -Path $TargetDir -File | Where-Object {
+        ($_.Extension -eq '.dll' -or $_.Extension -eq '.pdb' -or $_.Name -ieq 'update.ps1') -and
+        (-not $newNames.ContainsKey($_.Name.ToLowerInvariant()))
+    } | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+finally {
+    try { Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+}
 
 Write-Host "`nUpdate completed successfully to v$($remoteVersion.ToString(3))!" -ForegroundColor Green
 
-# 8. Restart NovaSonics
+# 7. Restart NovaSonics
 $runExe = Join-Path $TargetDir "NovaSonics.exe"
 if (Test-Path $runExe) {
     Write-Host "Launching NovaSonics..." -ForegroundColor Cyan

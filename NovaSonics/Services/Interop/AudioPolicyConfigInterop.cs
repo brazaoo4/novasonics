@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using NAudio.CoreAudioApi;
 
 namespace NovaSonics.Services.Interop
@@ -10,7 +11,7 @@ namespace NovaSonics.Services.Interop
     /// Pure native C# WinRT / COM interop for Windows per-process audio endpoint routing
     /// via the undocumented Windows.Media.Internal.AudioPolicyConfig runtime class.
     /// </summary>
-    public static class AudioPolicyConfigInterop
+    public static partial class AudioPolicyConfigInterop
     {
         private const string AudioPolicyConfigClassId = "Windows.Media.Internal.AudioPolicyConfig";
 
@@ -31,23 +32,23 @@ namespace NovaSonics.Services.Interop
 
         #region P/Invoke combase.dll
 
-        [DllImport("combase.dll", PreserveSig = true)]
-        private static extern int RoInitialize(int initType);
+        [LibraryImport("combase.dll")]
+        private static partial int RoInitialize(int initType);
 
-        [DllImport("combase.dll", PreserveSig = true)]
-        private static extern int RoGetActivationFactory(
+        [LibraryImport("combase.dll")]
+        private static partial int RoGetActivationFactory(
             IntPtr activatableClassId,
-            [In] ref Guid iid,
+            in Guid iid,
             out IntPtr factory);
 
-        [DllImport("combase.dll", PreserveSig = true)]
-        private static extern int WindowsCreateString(
-            [MarshalAs(UnmanagedType.LPWStr)] string sourceString,
+        [LibraryImport("combase.dll", StringMarshalling = StringMarshalling.Utf16)]
+        private static partial int WindowsCreateString(
+            string sourceString,
             uint length,
             out IntPtr hstring);
 
-        [DllImport("combase.dll", PreserveSig = true)]
-        private static extern int WindowsDeleteString(IntPtr hstring);
+        [LibraryImport("combase.dll")]
+        private static partial int WindowsDeleteString(IntPtr hstring);
 
         #endregion
 
@@ -69,7 +70,7 @@ namespace NovaSonics.Services.Interop
 
         #endregion
 
-        private static readonly object _syncLock = new();
+        private static readonly Lock _syncLock = new();
         private static IntPtr _factoryPtr = IntPtr.Zero;
         private static SetPersistedApplicationAudioEndpointDelegate? _setEndpoint;
         private static ClearAllPersistedApplicationEndpointsDelegate? _clearAllEndpoints;
@@ -93,12 +94,12 @@ namespace NovaSonics.Services.Interop
                 foreach (var iid in KnownFactoryIids)
                 {
                     Guid currentIid = iid;
-                    int hr = RoGetActivationFactory(classHString, ref currentIid, out IntPtr factory);
+                    int hr = RoGetActivationFactory(classHString, in currentIid, out IntPtr factory);
 
                     if (hr == CO_E_NOTINITIALIZED)
                     {
-                        try { RoInitialize(RO_INIT_MULTITHREADED); } catch { }
-                        hr = RoGetActivationFactory(classHString, ref currentIid, out factory);
+                        try { _ = RoInitialize(RO_INIT_MULTITHREADED); } catch { }
+                        hr = RoGetActivationFactory(classHString, in currentIid, out factory);
                     }
 
                     if (hr == 0 && factory != IntPtr.Zero)
@@ -128,7 +129,7 @@ namespace NovaSonics.Services.Interop
             {
                 if (classHString != IntPtr.Zero)
                 {
-                    WindowsDeleteString(classHString);
+                    _ = WindowsDeleteString(classHString);
                 }
             }
 
@@ -207,7 +208,7 @@ namespace NovaSonics.Services.Interop
                 {
                     if (hstring != IntPtr.Zero)
                     {
-                        WindowsDeleteString(hstring);
+                        _ = WindowsDeleteString(hstring);
                     }
                 }
             }

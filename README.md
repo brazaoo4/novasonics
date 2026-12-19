@@ -64,9 +64,9 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
   One-click cleanup of Windows Volume Mixer ghost sliders, legacy Sonar keys, and persisted per-app routing (`HKCU\...\PropertyStore` + `ClearAllPersistedApplicationEndpoints`).
 - **🔋 Live Dynamic Battery Tray Icon**:
   Pixel-perfect GDI battery gauge rendered live in the system tray with distinct charging colors and configurable Windows toast notifications (default `30%`, range `10%–50%`).
-- **🔄 One-Click In-App Updates**:
-  Built-in GitHub Release updater in the Settings tab supporting both Installed (Inno Setup) and Portable (ZIP) editions with zero disruptive command windows, plus a standalone `update-portable.ps1` fallback script.
-- **⌨️ Global Hotkeys**:
+- **🔄 One-Click Verified In-App Updates**:
+  Built-in GitHub Release updater in the Settings tab supporting both Installed (Inno Setup) and Portable (ZIP) editions with SHA-256 (`SHA256SUMS.txt`) verification, automatic obsolete-file cleanup, Settings update indicator badge, and a standalone `update-portable.ps1` CLI script.
+- **⌨️ Global Hotkeys** *(toggleable in Settings with live conflict detection)*:
   - `Ctrl + Alt + Up`: Switch to Previous Playback Device
   - `Ctrl + Alt + Down`: Switch to Next Playback Device
   - `Ctrl + Alt + Plus (+)`: Master Volume +5%
@@ -101,7 +101,7 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 ## 🚀 Installation
 
 ### Option 1: Inno Setup Installer (Recommended)
-1. Download the latest installer `NovaSonics-Setup-v1.2.0.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
+1. Download the latest installer `NovaSonics-Setup-v1.2.1.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
 2. Run the setup wizard.
    - Choose whether to create a desktop shortcut.
    - Choose whether to launch automatically with Windows (minimized to system tray).
@@ -111,7 +111,7 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 > **Windows SmartScreen Note**: Because NovaSonics is a freshly built community open-source application without an expensive commercial EV code-signing certificate, Windows SmartScreen may display an alert. Click **"More info"** and then **"Run anyway"**. You can inspect 100% of the source code in this repository.
 
 ### Option 2: Portable Archive (.zip)
-1. Download `NovaSonics-v1.2.0-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
+1. Download `NovaSonics-v1.2.1-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
 2. Extract the archive into any folder (e.g. `C:\Tools\NovaSonics`).
 3. Run `NovaSonics.exe`. Settings are saved to `%APPDATA%\NovaSonics\config.json`.
 
@@ -132,8 +132,9 @@ Clone the repository and compile using standard .NET CLI commands:
 git clone https://github.com/brazaoo4/novasonics.git
 cd novasonics
 
-# Build Debug configuration
+# Build Debug configuration & run unit tests
 dotnet build
+dotnet test
 
 # Run application
 dotnet run --project NovaSonics/NovaSonics.csproj

@@ -172,6 +172,7 @@ namespace NovaSonics.Services
         {
             _disposed = true;
             while (_workQueue.TryDequeue(out _)) { }
+            GC.SuppressFinalize(this);
         }
     }
 }

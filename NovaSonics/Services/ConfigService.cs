@@ -1,37 +1,55 @@
 using System;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
 using NovaSonics.Models;
 
 namespace NovaSonics.Services
 {
+    [JsonSourceGenerationOptions(WriteIndented = true)]
+    [JsonSerializable(typeof(NovaSonicsConfig))]
+    internal sealed partial class NovaSonicsJsonContext : JsonSerializerContext
+    {
+    }
+
     public class ConfigService : IConfigService
     {
-        private readonly object _fileLock = new();
-        private readonly object _saveTimerLock = new();
-        private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+        private readonly Lock _fileLock = new();
+        private readonly Lock _saveTimerLock = new();
         private readonly string _configDirectory;
         private readonly string _configFilePath;
         private readonly string _backupFilePath;
         private System.Threading.Timer? _saveDebounceTimer;
         private bool _disposed;
 
-        public object SyncRoot => _fileLock;
+        public Lock SyncRoot => _fileLock;
         public NovaSonicsConfig Config { get; private set; } = new();
         public event EventHandler? ConfigImported;
         public event EventHandler<bool>? UseSameDeviceOnAllChannelsChanged;
+        public event EventHandler<bool>? GlobalHotkeysEnabledChanged;
 
         public void NotifyUseSameDeviceChanged(bool value)
         {
             UseSameDeviceOnAllChannelsChanged?.Invoke(this, value);
         }
 
-        public ConfigService()
+        public void NotifyGlobalHotkeysEnabledChanged(bool value)
         {
-            _configDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NovaSonics");
+            GlobalHotkeysEnabledChanged?.Invoke(this, value);
+        }
+
+        public ConfigService()
+            : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NovaSonics"))
+        {
+        }
+
+        internal ConfigService(string configDirectory)
+        {
+            _configDirectory = configDirectory;
             _configFilePath = Path.Combine(_configDirectory, "config.json");
             _backupFilePath = Path.Combine(_configDirectory, "config.bak.json");
-            _saveDebounceTimer = new System.Threading.Timer(_ => SaveImmediate(), null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+            _saveDebounceTimer = new System.Threading.Timer(_ => SaveImmediate(), null, Timeout.Infinite, Timeout.Infinite);
             Load();
         }
 
@@ -46,7 +64,7 @@ namespace NovaSonics.Services
                         string json = File.ReadAllText(_configFilePath);
                         if (!string.IsNullOrWhiteSpace(json))
                         {
-                            var loaded = JsonSerializer.Deserialize<NovaSonicsConfig>(json, JsonOptions);
+                            var loaded = JsonSerializer.Deserialize(json, NovaSonicsJsonContext.Default.NovaSonicsConfig);
                             if (loaded != null)
                             {
                                 loaded.ValidateAndSanitize();
@@ -63,7 +81,7 @@ namespace NovaSonics.Services
                         string tmpJson = File.ReadAllText(tmpFile);
                         if (!string.IsNullOrWhiteSpace(tmpJson))
                         {
-                            var loaded = JsonSerializer.Deserialize<NovaSonicsConfig>(tmpJson, JsonOptions);
+                            var loaded = JsonSerializer.Deserialize(tmpJson, NovaSonicsJsonContext.Default.NovaSonicsConfig);
                             if (loaded != null)
                             {
                                 loaded.ValidateAndSanitize();
@@ -80,7 +98,7 @@ namespace NovaSonics.Services
                         string bakJson = File.ReadAllText(_backupFilePath);
                         if (!string.IsNullOrWhiteSpace(bakJson))
                         {
-                            var loaded = JsonSerializer.Deserialize<NovaSonicsConfig>(bakJson, JsonOptions);
+                            var loaded = JsonSerializer.Deserialize(bakJson, NovaSonicsJsonContext.Default.NovaSonicsConfig);
                             if (loaded != null)
                             {
                                 loaded.ValidateAndSanitize();
@@ -110,7 +128,7 @@ namespace NovaSonics.Services
                         if (File.Exists(_backupFilePath))
                         {
                             string bakJson = File.ReadAllText(_backupFilePath);
-                            var loaded = JsonSerializer.Deserialize<NovaSonicsConfig>(bakJson, JsonOptions);
+                            var loaded = JsonSerializer.Deserialize(bakJson, NovaSonicsJsonContext.Default.NovaSonicsConfig);
                             if (loaded != null)
                             {
                                 loaded.ValidateAndSanitize();
@@ -163,7 +181,7 @@ namespace NovaSonics.Services
                     }
 
                     Config.ValidateAndSanitize();
-                    string json = JsonSerializer.Serialize(Config, JsonOptions);
+                    string json = JsonSerializer.Serialize(Config, NovaSonicsJsonContext.Default.NovaSonicsConfig);
                     string tmpFile = _configFilePath + ".tmp";
 
                     using (var fs = new FileStream(tmpFile, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -197,6 +215,7 @@ namespace NovaSonics.Services
                 try { _saveDebounceTimer?.Dispose(); } catch { }
                 _saveDebounceTimer = null;
             }
+            GC.SuppressFinalize(this);
         }
 
         public bool ExportConfig(string filePath)
@@ -206,7 +225,7 @@ namespace NovaSonics.Services
                 try
                 {
                     Config.ValidateAndSanitize();
-                    string json = JsonSerializer.Serialize(Config, JsonOptions);
+                    string json = JsonSerializer.Serialize(Config, NovaSonicsJsonContext.Default.NovaSonicsConfig);
                     File.WriteAllText(filePath, json);
                     return true;
                 }
@@ -231,7 +250,7 @@ namespace NovaSonics.Services
 
                         string json = File.ReadAllText(filePath);
                         if (string.IsNullOrWhiteSpace(json)) return false;
-                        var imported = JsonSerializer.Deserialize<NovaSonicsConfig>(json, JsonOptions);
+                        var imported = JsonSerializer.Deserialize(json, NovaSonicsJsonContext.Default.NovaSonicsConfig);
                         if (imported != null)
                         {
                             imported.ValidateAndSanitize();

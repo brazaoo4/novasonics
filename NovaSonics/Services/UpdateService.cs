@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -6,6 +7,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,8 +18,11 @@ namespace NovaSonics.Services
     public class UpdateService : IUpdateService
     {
         private const string GitHubApiLatestReleaseUrl = "https://api.github.com/repos/brazaoo4/novasonics/releases/latest";
+        private const string AllowedRepoDownloadPrefix = "/brazaoo4/novasonics/releases/download/";
+        private const string ChecksumsAssetName = "SHA256SUMS.txt";
         private const string UserAgent = "NovaSonics-Updater";
         private const int BufferSize = 81920;
+        private static readonly SearchValues<char> WhitespaceSeparators = SearchValues.Create(' ', '\t');
 
         private static readonly HttpClient ApiHttpClient = CreateClient(TimeSpan.FromSeconds(10));
         private static readonly HttpClient DownloadHttpClient = CreateClient(TimeSpan.FromMinutes(10));
@@ -31,6 +36,68 @@ namespace NovaSonics.Services
 
         private static Version NormalizeVersion(Version v) =>
             new(v.Major, v.Minor, Math.Max(0, v.Build), Math.Max(0, v.Revision));
+
+        internal static bool IsAllowedDownloadUrl(string? url)
+        {
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            {
+                return false;
+            }
+
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return uri.AbsolutePath.StartsWith(AllowedRepoDownloadPrefix, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return string.Equals(uri.Host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(uri.Host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string? TryFindExpectedSha256(string sha256SumsContent, string assetFileName)
+        {
+            if (string.IsNullOrWhiteSpace(sha256SumsContent) || string.IsNullOrWhiteSpace(assetFileName))
+            {
+                return null;
+            }
+
+            string targetName = Path.GetFileName(assetFileName);
+            using var reader = new StringReader(sha256SumsContent);
+            string? line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                string trimmed = line.Trim();
+                if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#')) continue;
+
+                int sepIdx = trimmed.AsSpan().IndexOfAny(WhitespaceSeparators);
+                if (sepIdx != 64) continue;
+
+                string hashPart = trimmed.Substring(0, 64);
+                bool validHex = true;
+                for (int i = 0; i < hashPart.Length; i++)
+                {
+                    if (!Uri.IsHexDigit(hashPart[i]))
+                    {
+                        validHex = false;
+                        break;
+                    }
+                }
+                if (!validHex) continue;
+
+                string filePart = trimmed.Substring(sepIdx).TrimStart(' ', '\t', '*');
+                string candidateName = Path.GetFileName(filePart);
+                if (string.Equals(candidateName, targetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return hashPart.ToLowerInvariant();
+                }
+            }
+
+            return null;
+        }
 
         public Version CurrentVersion { get; } = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 0, 0);
 
@@ -69,6 +136,7 @@ namespace NovaSonics.Services
 
                 string? selectedDownloadUrl = null;
                 string? selectedAssetName = null;
+                string? checksumUrl = null;
 
                 if (root.TryGetProperty("assets", out var assetsElem) && assetsElem.ValueKind == JsonValueKind.Array)
                 {
@@ -82,6 +150,10 @@ namespace NovaSonics.Services
                             assets.Add((name, url));
                         }
                     }
+
+                    checksumUrl = assets
+                        .FirstOrDefault(a => string.Equals(a.Name, ChecksumsAssetName, StringComparison.OrdinalIgnoreCase))
+                        .Url;
 
                     if (IsInstalledVersion)
                     {
@@ -107,10 +179,11 @@ namespace NovaSonics.Services
 
                 return new UpdateInfoModel
                 {
-                    IsUpdateAvailable = isNewer && !string.IsNullOrEmpty(selectedDownloadUrl),
+                    IsUpdateAvailable = isNewer && IsAllowedDownloadUrl(selectedDownloadUrl),
                     LatestVersion = remoteVersion.ToString(3),
                     ReleaseUrl = htmlUrl,
-                    DownloadUrl = selectedDownloadUrl ?? string.Empty,
+                    DownloadUrl = IsAllowedDownloadUrl(selectedDownloadUrl) ? selectedDownloadUrl! : string.Empty,
+                    ChecksumUrl = IsAllowedDownloadUrl(checksumUrl) ? checksumUrl! : string.Empty,
                     AssetName = selectedAssetName ?? string.Empty,
                     ReleaseNotes = body
                 };
@@ -124,9 +197,14 @@ namespace NovaSonics.Services
 
         public async Task DownloadAndApplyUpdateAsync(UpdateInfoModel updateInfo, IProgress<double>? progress = null, CancellationToken cancellationToken = default)
         {
-            if (string.IsNullOrWhiteSpace(updateInfo.DownloadUrl))
+            if (!IsAllowedDownloadUrl(updateInfo.DownloadUrl))
             {
-                throw new InvalidOperationException("Download URL is not specified.");
+                throw new InvalidOperationException("Untrusted or missing update download URL.");
+            }
+
+            if (!IsAllowedDownloadUrl(updateInfo.ChecksumUrl))
+            {
+                throw new InvalidOperationException("Release is missing a valid SHA256SUMS.txt checksum asset.");
             }
 
             string rawAssetName = !string.IsNullOrWhiteSpace(updateInfo.AssetName)
@@ -137,74 +215,107 @@ namespace NovaSonics.Services
                 ? rawAssetName
                 : (IsInstalledVersion ? "NovaSonics-Setup.exe" : "NovaSonics-Portable.zip");
 
-            string tempDir = Path.GetTempPath();
-            string downloadPath = Path.Combine(tempDir, assetName);
+            // Use a dedicated randomized temp workspace rather than predictable global %TEMP% paths
+            string workDir = Path.Combine(Path.GetTempPath(), "NovaSonics_Update_" + Path.GetRandomFileName());
+            Directory.CreateDirectory(workDir);
+            string downloadPath = Path.Combine(workDir, assetName);
 
-            if (File.Exists(downloadPath))
-            {
-                try { File.Delete(downloadPath); } catch { }
-            }
-
-            // 1. Stream asset with progress reporting
-            using (var response = await DownloadHttpClient.GetAsync(updateInfo.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
-            {
-                response.EnsureSuccessStatusCode();
-
-                long? totalBytes = response.Content.Headers.ContentLength;
-                await using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-                await using var fileStream = new FileStream(downloadPath, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, true);
-
-                var buffer = new byte[BufferSize];
-                long totalRead = 0;
-                int bytesRead;
-
-                while ((bytesRead = await contentStream.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
-                {
-                    await fileStream.WriteAsync(buffer, 0, bytesRead, cancellationToken);
-                    totalRead += bytesRead;
-                    if (totalBytes.HasValue && totalBytes.Value > 0)
-                    {
-                        double percent = Math.Min(100.0, (double)totalRead / totalBytes.Value * 100.0);
-                        progress?.Report(percent);
-                    }
-                }
-            }
-
-            progress?.Report(100.0);
-
-            // 2. Remove Zone.Identifier alternate data stream to avoid Windows SmartScreen block
             try
             {
-                File.Delete(downloadPath + ":Zone.Identifier");
-            }
-            catch { }
+                // 1. Fetch release SHA256SUMS.txt before trusting the payload
+                string sumsContent;
+                using (var sumsResp = await ApiHttpClient.GetAsync(updateInfo.ChecksumUrl, cancellationToken))
+                {
+                    sumsResp.EnsureSuccessStatusCode();
+                    sumsContent = await sumsResp.Content.ReadAsStringAsync(cancellationToken);
+                }
 
-            int currentPid = Environment.ProcessId;
-            string appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
+                string? expectedSha256 = TryFindExpectedSha256(sumsContent, assetName);
+                if (string.IsNullOrEmpty(expectedSha256))
+                {
+                    throw new InvalidDataException($"No SHA-256 checksum entry found for {assetName} in {ChecksumsAssetName}.");
+                }
 
-            // 3. Dual-Mode Update Dispatch
-            if (IsInstalledVersion)
-            {
-                ApplyInstalledUpdate(downloadPath, appDir, currentPid);
+                // 2. Stream asset with progress reporting using Memory<byte> overloads
+                using (var response = await DownloadHttpClient.GetAsync(updateInfo.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
+                {
+                    response.EnsureSuccessStatusCode();
+
+                    long? totalBytes = response.Content.Headers.ContentLength;
+                    await using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken);
+                    await using var fileStream = new FileStream(downloadPath, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, useAsync: true);
+
+                    var buffer = new byte[BufferSize];
+                    long totalRead = 0;
+                    int bytesRead;
+
+                    while ((bytesRead = await contentStream.ReadAsync(buffer.AsMemory(), cancellationToken)) > 0)
+                    {
+                        await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
+                        totalRead += bytesRead;
+                        if (totalBytes.HasValue && totalBytes.Value > 0)
+                        {
+                            double percent = Math.Min(100.0, (double)totalRead / totalBytes.Value * 100.0);
+                            progress?.Report(percent);
+                        }
+                    }
+                }
+
+                progress?.Report(100.0);
+
+                // 3. Verify SHA-256 digest before stripping Zone.Identifier or launching installer/extractor
+                string actualSha256;
+                await using (var verifyStream = new FileStream(downloadPath, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, useAsync: true))
+                {
+                    byte[] hashBytes = await SHA256.HashDataAsync(verifyStream, cancellationToken);
+                    actualSha256 = Convert.ToHexStringLower(hashBytes);
+                }
+
+                if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException($"SHA-256 verification failed for {assetName} (expected {expectedSha256}, got {actualSha256}).");
+                }
+
+                // 4. Remove Zone.Identifier alternate data stream only after cryptographic verification succeeds
+                try
+                {
+                    File.Delete(downloadPath + ":Zone.Identifier");
+                }
+                catch { }
+
+                int currentPid = Environment.ProcessId;
+                string appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
+
+                // 5. Dual-Mode Update Dispatch
+                if (IsInstalledVersion)
+                {
+                    ApplyInstalledUpdate(downloadPath, appDir, currentPid, workDir);
+                }
+                else
+                {
+                    ApplyPortableUpdate(downloadPath, appDir, currentPid, workDir);
+                }
             }
-            else
+            catch
             {
-                ApplyPortableUpdate(downloadPath, appDir, currentPid, tempDir);
+                try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
+                throw;
             }
         }
 
-        private static void ApplyInstalledUpdate(string installerPath, string appDir, int currentPid)
+        private static void ApplyInstalledUpdate(string installerPath, string appDir, int currentPid, string workDir)
         {
-            string tempDir = Path.GetTempPath();
-            string scriptPath = Path.Combine(tempDir, "novasonics_update_installed.ps1");
+            string scriptPath = Path.Combine(workDir, "update_installed.ps1");
 
             string escapedInstallerPath = installerPath.Replace("'", "''");
             string escapedAppDir = appDir.Replace("'", "''");
+            string escapedWorkDir = workDir.Replace("'", "''");
 
             string script = $@"
 $pidToWait = {currentPid}
 $installerPath = '{escapedInstallerPath}'
 $appDir = '{escapedAppDir}'
+$workDir = '{escapedWorkDir}'
 $exePath = Join-Path $appDir 'NovaSonics.exe'
 
 # Wait up to 15 seconds for current process to exit cleanly
@@ -225,29 +336,21 @@ if (![string]::IsNullOrEmpty($pfX86) -and $appDir.StartsWith($pfX86, [StringComp
 }}
 
 $setupArgs = '/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS'
-$installSucceeded = $false
 try {{
     if ($isProgramFiles) {{
-        $proc = Start-Process -FilePath $installerPath -ArgumentList $setupArgs -Verb RunAs -Wait -PassThru
+        $null = Start-Process -FilePath $installerPath -ArgumentList $setupArgs -Verb RunAs -Wait -PassThru
     }} else {{
-        $proc = Start-Process -FilePath $installerPath -ArgumentList $setupArgs -Wait -PassThru
-    }}
-    if ($proc -and $proc.ExitCode -eq 0) {{
-        $installSucceeded = $true
+        $null = Start-Process -FilePath $installerPath -ArgumentList $setupArgs -Wait -PassThru
     }}
 }} catch {{}}
-
-if ($installSucceeded) {{
-    try {{ Remove-Item -Path $installerPath -Force -ErrorAction SilentlyContinue }} catch {{}}
-}}
 
 # Relaunch NovaSonics.exe
 if (Test-Path $exePath) {{
     Start-Process -FilePath $exePath -WorkingDirectory $appDir
 }}
 
-# Self-delete script
-try {{ Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}
+# Clean up isolated temp workspace
+try {{ Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue }} catch {{}}
 ";
 
             File.WriteAllText(scriptPath, script);
@@ -264,39 +367,31 @@ try {{ Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue }} 
             App.ExitApplication();
         }
 
-        private static void ApplyPortableUpdate(string zipPath, string appDir, int currentPid, string tempDir)
+        private static void ApplyPortableUpdate(string zipPath, string appDir, int currentPid, string workDir)
         {
-            string stagingDir = Path.Combine(tempDir, "NovaSonics_Portable_Staging");
-            try
+            string stagingDir = Path.Combine(workDir, "staging");
+            Directory.CreateDirectory(stagingDir);
+
+            ZipFile.ExtractToDirectory(zipPath, stagingDir);
+
+            var matches = Directory.GetFiles(stagingDir, "NovaSonics.exe", SearchOption.AllDirectories);
+            if (matches.Length == 0)
             {
-                if (Directory.Exists(stagingDir))
-                {
-                    try { Directory.Delete(stagingDir, true); } catch { }
-                }
-                Directory.CreateDirectory(stagingDir);
+                throw new FileNotFoundException("NovaSonics.exe was not found inside the downloaded portable package.");
+            }
+            string sourcePayloadDir = Path.GetDirectoryName(matches[0])!;
 
-                ZipFile.ExtractToDirectory(zipPath, stagingDir);
+            string scriptPath = Path.Combine(workDir, "update_portable.ps1");
+            string escapedSourcePayloadDir = sourcePayloadDir.Replace("'", "''");
+            string escapedAppDir = appDir.Replace("'", "''");
+            string escapedWorkDir = workDir.Replace("'", "''");
 
-                var matches = Directory.GetFiles(stagingDir, "NovaSonics.exe", SearchOption.AllDirectories);
-                if (matches.Length == 0)
-                {
-                    throw new FileNotFoundException("NovaSonics.exe was not found inside the downloaded portable package.");
-                }
-                string sourcePayloadDir = Path.GetDirectoryName(matches[0])!;
-
-                string scriptPath = Path.Combine(tempDir, "novasonics_update_portable.ps1");
-                string escapedSourcePayloadDir = sourcePayloadDir.Replace("'", "''");
-                string escapedAppDir = appDir.Replace("'", "''");
-                string escapedStagingDir = stagingDir.Replace("'", "''");
-                string escapedZipPath = zipPath.Replace("'", "''");
-
-                string script = $@"
+            string script = $@"
 $ErrorActionPreference = 'Stop'
 $pidToWait = {currentPid}
 $sourcePayloadDir = '{escapedSourcePayloadDir}'
 $targetAppDir = '{escapedAppDir}'
-$stagingDir = '{escapedStagingDir}'
-$zipPath = '{escapedZipPath}'
+$workDir = '{escapedWorkDir}'
 $exePath = Join-Path $targetAppDir 'NovaSonics.exe'
 
 # Wait up to 15 seconds for current process to exit cleanly
@@ -312,9 +407,11 @@ if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{
 }}
 
 # Retry copy up to 3 times in case AV scanner momentarily locks files
+$copied = $false
 for ($attempt = 1; $attempt -le 3; $attempt++) {{
     try {{
         Copy-Item -Path ""$sourcePayloadDir\*"" -Destination ""$targetAppDir"" -Recurse -Force
+        $copied = $true
         break
     }} catch {{
         if ($attempt -eq 3) {{ break }}
@@ -322,38 +419,39 @@ for ($attempt = 1; $attempt -le 3; $attempt++) {{
     }}
 }}
 
-# Clean up staging and downloaded zip
-try {{ Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue }} catch {{}}
-try {{ Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue }} catch {{}}
+# Prune obsolete binaries/scripts left over from previous major releases (e.g. v1.1.x NAudio/WinRT DLLs)
+if ($copied) {{
+    try {{
+        $newNames = @{{}}
+        Get-ChildItem -Path $sourcePayloadDir -File | ForEach-Object {{ $newNames[$_.Name.ToLowerInvariant()] = $true }}
+        Get-ChildItem -Path $targetAppDir -File | Where-Object {{
+            ($_.Extension -eq '.dll' -or $_.Extension -eq '.pdb' -or $_.Name -ieq 'update.ps1') -and
+            (-not $newNames.ContainsKey($_.Name.ToLowerInvariant()))
+        }} | Remove-Item -Force -ErrorAction SilentlyContinue
+    }} catch {{}}
+}}
 
 # Relaunch NovaSonics.exe
 if (Test-Path $exePath) {{
     Start-Process -FilePath $exePath -WorkingDirectory $targetAppDir
 }}
 
-# Self-delete script
-try {{ Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}
+# Clean up isolated temp workspace
+try {{ Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue }} catch {{}}
 ";
 
-                File.WriteAllText(scriptPath, script);
+            File.WriteAllText(scriptPath, script);
 
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "powershell.exe",
-                    Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                Process.Start(psi);
-
-                App.ExitApplication();
-            }
-            catch
+            var psi = new ProcessStartInfo
             {
-                try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true); } catch { }
-                try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
-                throw;
-            }
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            Process.Start(psi);
+
+            App.ExitApplication();
         }
     }
 }

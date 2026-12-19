@@ -146,9 +146,16 @@
                         <RadioButton Content="🎛️ Equalizer" Width="105"
                                      Style="{StaticResource NavTabRadioButtonStyle}"
                                      Command="{Binding SelectTabCommand}" CommandParameter="2" />
-                        <RadioButton Content="⚙️ Settings" Width="100"
+                        <RadioButton Width="105"
                                      Style="{StaticResource NavTabRadioButtonStyle}"
-                                     Command="{Binding SelectTabCommand}" CommandParameter="3" />
+                                     Command="{Binding SelectTabCommand}" CommandParameter="3">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="⚙️ Settings" VerticalAlignment="Center"/>
+                                <Ellipse Width="7" Height="7" Fill="#F59E0B" Margin="5,0,0,0" VerticalAlignment="Center"
+                                         Visibility="{Binding HardwareVM.IsUpdateAvailable, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                         ToolTip="New version available"/>
+                            </StackPanel>
+                        </RadioButton>
                     </StackPanel>
                 </StackPanel>
 

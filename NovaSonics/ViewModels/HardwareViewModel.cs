@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
 using System.Threading.Tasks;
@@ -39,6 +40,18 @@ namespace NovaSonics.ViewModels
 
         [ObservableProperty]
         private bool _startMinimizedToTray;
+
+        [ObservableProperty]
+        private bool _launchAtStartup;
+
+        [ObservableProperty]
+        private bool _globalHotkeysEnabled;
+
+        [ObservableProperty]
+        private string _hotkeyStatusText = "Global hotkeys active (Ctrl+Alt+Up/Down/+/-/M)";
+
+        [ObservableProperty]
+        private bool _hasHotkeyConflict;
 
         [ObservableProperty]
         private string _updateStatusText = "Up to date";
@@ -93,6 +106,12 @@ namespace NovaSonics.ViewModels
                 _hardwareMicVolume = cfg.HardwareMicVolume;
                 _volumeLimiterEnabled = cfg.VolumeLimiterEnabled;
                 _startMinimizedToTray = cfg.StartMinimizedToTray;
+                _launchAtStartup = cfg.LaunchAtStartup ?? StartupHelper.IsEnabled();
+                _globalHotkeysEnabled = cfg.GlobalHotkeysEnabled;
+                if (!_globalHotkeysEnabled)
+                {
+                    _hotkeyStatusText = "Global hotkeys disabled";
+                }
             }
 
             _headsetService.SettingsSyncedFromDevice += (s, e) =>
@@ -133,11 +152,30 @@ namespace NovaSonics.ViewModels
             _isSyncingFromDevice = true;
             try
             {
-                HardwareMicVolume = Math.Clamp(level, 0, 7);
+                HardwareMicVolume = Math.Clamp(level, 1, 7);
             }
             finally
             {
                 _isSyncingFromDevice = false;
+            }
+        }
+
+        public void SetHotkeyRegistrationStatus(bool enabled, IReadOnlyList<string> failedHotkeys)
+        {
+            if (!enabled)
+            {
+                HasHotkeyConflict = false;
+                HotkeyStatusText = "Global hotkeys disabled";
+            }
+            else if (failedHotkeys.Count > 0)
+            {
+                HasHotkeyConflict = true;
+                HotkeyStatusText = $"Hotkey conflict (in use by another app): {string.Join(", ", failedHotkeys)}";
+            }
+            else
+            {
+                HasHotkeyConflict = false;
+                HotkeyStatusText = "All 5 global hotkeys active (Ctrl+Alt+Up/Down/+/-/M)";
             }
         }
 
@@ -205,7 +243,20 @@ namespace NovaSonics.ViewModels
         {
             lock (_configService.SyncRoot) { _configService.Config.StartMinimizedToTray = value; }
             _configService.Save();
+        }
+
+        partial void OnLaunchAtStartupChanged(bool value)
+        {
+            lock (_configService.SyncRoot) { _configService.Config.LaunchAtStartup = value; }
+            _configService.Save();
             StartupHelper.SetEnabled(value);
+        }
+
+        partial void OnGlobalHotkeysEnabledChanged(bool value)
+        {
+            lock (_configService.SyncRoot) { _configService.Config.GlobalHotkeysEnabled = value; }
+            _configService.Save();
+            _configService.NotifyGlobalHotkeysEnabledChanged(value);
         }
 
         [RelayCommand]
@@ -249,7 +300,8 @@ namespace NovaSonics.ViewModels
                 if (_configService.ImportConfig(ofd.FileName))
                 {
                     int batt, sidetone, inactive, led, micVol;
-                    bool limiter, tray;
+                    bool limiter, tray, hotkeys;
+                    bool? startup;
                     lock (_configService.SyncRoot)
                     {
                         var cfg = _configService.Config;
@@ -260,6 +312,8 @@ namespace NovaSonics.ViewModels
                         micVol = cfg.HardwareMicVolume;
                         limiter = cfg.VolumeLimiterEnabled;
                         tray = cfg.StartMinimizedToTray;
+                        startup = cfg.LaunchAtStartup;
+                        hotkeys = cfg.GlobalHotkeysEnabled;
                     }
 
                     EnsureSleepTimerOptionExists(inactive);
@@ -270,6 +324,8 @@ namespace NovaSonics.ViewModels
                     HardwareMicVolume = micVol;
                     VolumeLimiterEnabled = limiter;
                     StartMinimizedToTray = tray;
+                    if (startup.HasValue) LaunchAtStartup = startup.Value;
+                    GlobalHotkeysEnabled = hotkeys;
 
                     _notificationService.ShowCustomToast("NovaSonics", "Settings successfully imported!");
                 }
@@ -294,6 +350,9 @@ namespace NovaSonics.ViewModels
                         IsUpdateAvailable = true;
                         UpdateStatusText = $"Update available: v{info.LatestVersion}";
                     });
+                    _notificationService.ShowCustomToast(
+                        "NovaSonics Update Available",
+                        $"Version v{info.LatestVersion} is ready to install in Settings.");
                 }
             }
             catch { }

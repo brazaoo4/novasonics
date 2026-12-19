@@ -5,6 +5,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -68,7 +69,9 @@ namespace NovaSonics.Services
                     try { Session.UnRegisterEventClient(EventClient); } catch { }
                 }
                 try { Session.Dispose(); } catch { }
+#pragma warning disable CA1816 // Suppress NAudio AudioSessionControl finalizer COM crash on disposed RCW
                 try { GC.SuppressFinalize(Session); } catch { }
+#pragma warning restore CA1816
             }
         }
 
@@ -109,7 +112,7 @@ namespace NovaSonics.Services
         private const int ApplyFlagCapture = 2;
         private const int ApplyFlagSessions = 4;
 
-        private readonly object _sessionLock = new();
+        private readonly Lock _sessionLock = new();
         private readonly List<TrackedSession> _trackedSessions = new();
         private readonly ConcurrentDictionary<string, ProcessMetadata> _processMetadataCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _inactiveSinceTracker = new(StringComparer.OrdinalIgnoreCase);
@@ -576,6 +579,37 @@ namespace NovaSonics.Services
             try { RefreshSessions(); } catch { }
         }
 
+        private void RebindCaptureEndpoint()
+        {
+            if (_disposed) return;
+            var enumerator = _enumerator;
+            if (enumerator == null) return;
+
+            MMDevice? oldCapture = null;
+            lock (_sessionLock)
+            {
+                if (_disposed) return;
+                oldCapture = _defaultCaptureDevice;
+                _defaultCaptureDevice = CoreAudioHelper.GetDefaultCaptureEndpoint(enumerator);
+                try { _defaultCaptureDeviceId = _defaultCaptureDevice?.ID ?? string.Empty; } catch { _defaultCaptureDeviceId = string.Empty; }
+
+                if (_defaultCaptureDevice != null)
+                {
+                    try
+                    {
+                        _defaultCaptureDevice.AudioEndpointVolume.MasterVolumeLevelScalar = Math.Clamp(_micVolume, 0f, 1f);
+                        _defaultCaptureDevice.AudioEndpointVolume.Mute = _micMuted;
+                    }
+                    catch { }
+                }
+            }
+
+            if (oldCapture != null)
+            {
+                Task.Run(() => { try { oldCapture.Dispose(); } catch { } });
+            }
+        }
+
         private void UpdateCachedRenderDevicesLocked(List<MMDevice>? outDevicesToDispose = null)
         {
             try
@@ -743,8 +777,7 @@ namespace NovaSonics.Services
                     if (!string.IsNullOrEmpty(liveCapId) &&
                         !string.Equals(liveCapId, boundCaptureId, StringComparison.OrdinalIgnoreCase))
                     {
-                        RebindEndpoint(force: true);
-                        return;
+                        RebindCaptureEndpoint();
                     }
                 }
                 catch { }
@@ -802,7 +835,9 @@ namespace NovaSonics.Services
                                     if (!keep && s != null)
                                     {
                                         try { s.Dispose(); } catch { }
+#pragma warning disable CA1816 // Suppress NAudio AudioSessionControl finalizer COM crash on disposed RCW
                                         try { GC.SuppressFinalize(s); } catch { }
+#pragma warning restore CA1816
                                     }
                                 }
                             }
@@ -1021,7 +1056,9 @@ namespace NovaSonics.Services
                         if (!ownershipTransferred)
                         {
                             try { s.Dispose(); } catch { }
+#pragma warning disable CA1816 // Suppress NAudio AudioSessionControl finalizer COM crash on disposed RCW
                             try { GC.SuppressFinalize(s); } catch { }
+#pragma warning restore CA1816
                         }
                     }
                 }
@@ -1134,7 +1171,7 @@ namespace NovaSonics.Services
             catch { }
         }
 
-        private string ResolveProcessDisplayName(Process proc, string procName)
+        private static string ResolveProcessDisplayName(Process proc, string procName)
         {
             if (_friendlyProcessNames.TryGetValue(procName, out var friendly))
             {
@@ -1167,7 +1204,7 @@ namespace NovaSonics.Services
                     !title.Contains('\\') &&
                     !title.Contains('/') &&
                     !title.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                    !title.StartsWith("@"))
+                    !title.StartsWith('@'))
                 {
                     return title.Trim();
                 }
@@ -1176,7 +1213,7 @@ namespace NovaSonics.Services
 
             if (procName.Length > 0)
             {
-                return char.ToUpper(procName[0]) + (procName.Length > 1 ? procName.Substring(1) : string.Empty);
+                return char.ToUpper(procName[0], CultureInfo.InvariantCulture) + (procName.Length > 1 ? procName.Substring(1) : string.Empty);
             }
 
             return procName;
@@ -1205,9 +1242,9 @@ namespace NovaSonics.Services
             return AppChannel.Game;
         }
 
-        public void SetAppChannel(AppSessionModel session, AppChannel channel)
+        public void SetAppChannel(AppSessionModel app, AppChannel channel)
         {
-            session.Channel = channel;
+            app.Channel = channel;
 
             bool useSameDevice;
             string? targetDeviceId = null;
@@ -1215,7 +1252,7 @@ namespace NovaSonics.Services
             lock (_configService.SyncRoot)
             {
                 var cfg = _configService.Config;
-                cfg.AppChannelAssignments[session.ProcessName] = channel switch
+                cfg.AppChannelAssignments[app.ProcessName] = channel switch
                 {
                     AppChannel.Chat => "chat",
                     AppChannel.Media => "media",
@@ -1243,7 +1280,7 @@ namespace NovaSonics.Services
             {
                 for (int i = 0; i < _trackedSessions.Count; i++)
                 {
-                    if (string.Equals(_trackedSessions[i].ProcessName, session.ProcessName, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(_trackedSessions[i].ProcessName, app.ProcessName, StringComparison.OrdinalIgnoreCase))
                     {
                         _trackedSessions[i].Channel = channel;
                     }
@@ -1252,7 +1289,7 @@ namespace NovaSonics.Services
                 if (!useSameDevice && !string.IsNullOrEmpty(targetDeviceId))
                 {
                     var matchingKeys = _lastRoutedDeviceByProcess.Keys
-                        .Where(k => k.EndsWith($":{session.ProcessName}", StringComparison.OrdinalIgnoreCase))
+                        .Where(k => k.EndsWith($":{app.ProcessName}", StringComparison.OrdinalIgnoreCase))
                         .ToList();
                     foreach (var k in matchingKeys)
                     {
@@ -1263,11 +1300,11 @@ namespace NovaSonics.Services
 
             if (useSameDevice || string.IsNullOrEmpty(targetDeviceId))
             {
-                _routingService?.ResetAppToDefault(session.ProcessName);
+                _routingService?.ResetAppToDefault(app.ProcessName);
             }
             else
             {
-                _routingService?.RouteAppToDevice(session.ProcessName, targetDeviceId);
+                _routingService?.RouteAppToDevice(app.ProcessName, targetDeviceId);
             }
 
             ScheduleVolumeApply(master: false, capture: false, sessions: true);
@@ -1515,6 +1552,7 @@ namespace NovaSonics.Services
 
             try { _enumerator?.Dispose(); } catch { }
             _enumerator = null;
+            GC.SuppressFinalize(this);
         }
 
         #region MMDeviceNotificationClient Handler
@@ -1541,7 +1579,7 @@ namespace NovaSonics.Services
                     lock (_sessionLock) { currentCapId = _defaultCaptureDeviceId; }
                     if (!string.Equals(currentCapId, defaultDeviceId, StringComparison.OrdinalIgnoreCase))
                     {
-                        RebindEndpoint(force: true);
+                        RebindCaptureEndpoint();
                     }
                 });
             }

@@ -147,6 +147,10 @@ namespace NovaSonics.ViewModels
             _deviceService.DefaultDeviceChanged += OnDefaultDeviceChanged;
             _mixerService.MasterVolumeExternalChanged += OnMasterVolumeExternalChanged;
             _mixerService.SessionsRefreshed += (s, e) => RefreshCategorizedLists();
+            _configService.UseSameDeviceOnAllChannelsChanged += (s, _) =>
+            {
+                App.Current?.Dispatcher?.BeginInvoke(RebindSelectedDevices);
+            };
             RefreshCategorizedLists();
         }
 

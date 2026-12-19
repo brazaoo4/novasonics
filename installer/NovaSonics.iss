@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.2.1"
 #endif
 
 [Setup]
@@ -37,6 +37,18 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
 Name: "startupentry"; Description: "Start NovaSonics automatically with Windows (Minimized to Tray)"; GroupDescription: "Startup options:"
 
+[InstallDelete]
+; Prune obsolete v1.1.x dependencies removed in v1.2.0 (.NET 10 / NAudio.Wasapi 3.3 / native tray toasts)
+Type: files; Name: "{app}\Microsoft.Windows.SDK.NET.dll"
+Type: files; Name: "{app}\WinRT.Runtime.dll"
+Type: files; Name: "{app}\Microsoft.Toolkit.Uwp.Notifications.dll"
+Type: files; Name: "{app}\NAudio.dll"
+Type: files; Name: "{app}\NAudio.Asio.dll"
+Type: files; Name: "{app}\NAudio.Midi.dll"
+Type: files; Name: "{app}\NAudio.WinForms.dll"
+Type: files; Name: "{app}\NAudio.WinMM.dll"
+Type: files; Name: "{app}\update.ps1"
+
 [Files]
 Source: "..\publish\win-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -62,8 +74,79 @@ begin
   Sleep(250);
 end;
 
-function InitializeSetup(): Boolean;
+// Check whether .NET 10.0 Desktop Runtime (x64) is installed (system-wide or user-local .dotnet)
+function HasDotNet10DesktopInDir(const BaseDir: string): Boolean;
+var
+  FindRec: TFindRec;
 begin
+  Result := False;
+  if BaseDir = '' then Exit;
+  if FindFirst(AddBackslash(BaseDir) + 'shared\Microsoft.WindowsDesktop.App\10.*', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+        begin
+          Result := True;
+          Break;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+function IsDotNet10DesktopInstalled(): Boolean;
+var
+  Names: TArrayOfString;
+  I: Integer;
+begin
+  Result := False;
+
+  if RegGetValueNames(HKLM64, 'SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App', Names) then
+  begin
+    for I := 0 to GetArrayLength(Names) - 1 do
+    begin
+      if Pos('10.', Names[I]) = 1 then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+  end;
+
+  if HasDotNet10DesktopInDir(ExpandConstant('{commonpf64}\dotnet')) then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  if HasDotNet10DesktopInDir(GetEnv('DOTNET_ROOT')) or
+     HasDotNet10DesktopInDir(AddBackslash(GetEnv('USERPROFILE')) + '.dotnet') then
+  begin
+    Result := True;
+    Exit;
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+var
+  ErrorCode: Integer;
+begin
+  if (not WizardSilent()) and (not IsDotNet10DesktopInstalled()) then
+  begin
+    if MsgBox(
+      'NovaSonics requires the .NET 10.0 Desktop Runtime (x64), which was not detected on this PC.' + #13#10 + #13#10 +
+      'Click Yes to open the official Microsoft download page now (recommended), or No to continue installing anyway.',
+      mbConfirmation, MB_YESNO) = IDYES then
+    begin
+      ShellExec('open', 'https://dotnet.microsoft.com/en-us/download/dotnet/10.0', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+      Result := False;
+      Exit;
+    end;
+  end;
+
   StopNovaSonicsProcess();
   Result := True;
 end;

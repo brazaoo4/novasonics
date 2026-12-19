@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
@@ -12,6 +15,7 @@ using NovaSonics.ViewModels;
 
 namespace NovaSonics
 {
+    [SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "WPF Window lifecycle disposes NotifyIcon in OnClosing and PrepareForExit.")]
     public partial class MainWindow : Window
     {
         private readonly MainViewModel _viewModel;
@@ -40,20 +44,24 @@ namespace NovaSonics
         private const int HOTKEY_VOL_DOWN = 9004;
         private const int HOTKEY_MUTE = 9005;
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool DestroyIcon(IntPtr hIcon);
+        [LibraryImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DestroyIcon(IntPtr hIcon);
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [LibraryImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [LibraryImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool UnregisterHotKey(IntPtr hWnd, int id);
 
-        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        private static extern uint RegisterWindowMessage(string lpString);
+        [LibraryImport("user32.dll", EntryPoint = "RegisterWindowMessageW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        private static partial uint RegisterWindowMessage(string lpString);
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool SetForegroundWindow(IntPtr hWnd);
+        [LibraryImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool SetForegroundWindow(IntPtr hWnd);
 
         public static void TrimMemory()
         {
@@ -86,6 +94,7 @@ namespace NovaSonics
             };
 
             SourceInitialized += MainWindow_SourceInitialized;
+            _configService.GlobalHotkeysEnabledChanged += OnGlobalHotkeysEnabledChanged;
 
             IsVisibleChanged += (s, e) => UpdateUiActiveState();
             StateChanged += (s, e) =>
@@ -110,14 +119,59 @@ namespace NovaSonics
             }
             catch { }
 
+            bool hotkeysEnabled;
+            lock (_configService.SyncRoot) { hotkeysEnabled = _configService.Config.GlobalHotkeysEnabled; }
+            ApplyGlobalHotkeyRegistration(hotkeysEnabled);
+        }
+
+        private void OnGlobalHotkeysEnabledChanged(object? sender, bool enabled)
+        {
+            if (Dispatcher.CheckAccess())
+            {
+                ApplyGlobalHotkeyRegistration(enabled);
+            }
+            else
+            {
+                Dispatcher.BeginInvoke(() => ApplyGlobalHotkeyRegistration(enabled));
+            }
+        }
+
+        private void ApplyGlobalHotkeyRegistration(bool enabled)
+        {
+            if (_hwnd == IntPtr.Zero) return;
+
+            // Clear existing bindings first so re-applying is always idempotent
+            UnregisterHotkeyIdsOnly();
+
+            if (!enabled)
+            {
+                _viewModel.HardwareVM.SetHotkeyRegistrationStatus(false, Array.Empty<string>());
+                return;
+            }
+
             // Register global shortcuts: Ctrl+Alt+Up (Prev Device), Ctrl+Alt+Down (Next Device),
             // Ctrl+Alt+OemPlus (Vol+), Ctrl+Alt+OemMinus (Vol-), Ctrl+Alt+M (Mute)
             uint mod = MOD_CONTROL | MOD_ALT;
-            RegisterHotKey(_hwnd, HOTKEY_PREV_DEVICE, mod, 0x26); // VK_UP
-            RegisterHotKey(_hwnd, HOTKEY_NEXT_DEVICE, mod, 0x28); // VK_DOWN
-            RegisterHotKey(_hwnd, HOTKEY_VOL_UP, mod, 0xBB);      // VK_OEM_PLUS
-            RegisterHotKey(_hwnd, HOTKEY_VOL_DOWN, mod, 0xBD);    // VK_OEM_MINUS
-            RegisterHotKey(_hwnd, HOTKEY_MUTE, mod, 0x4D);        // 'M'
+            var bindings = new (int Id, uint Vk, string Label)[]
+            {
+                (HOTKEY_PREV_DEVICE, 0x26, "Ctrl+Alt+Up"),
+                (HOTKEY_NEXT_DEVICE, 0x28, "Ctrl+Alt+Down"),
+                (HOTKEY_VOL_UP, 0xBB, "Ctrl+Alt+Plus"),
+                (HOTKEY_VOL_DOWN, 0xBD, "Ctrl+Alt+Minus"),
+                (HOTKEY_MUTE, 0x4D, "Ctrl+Alt+M")
+            };
+
+            var conflicts = new List<string>();
+            foreach (var (id, vk, label) in bindings)
+            {
+                if (!RegisterHotKey(_hwnd, id, mod, vk))
+                {
+                    conflicts.Add(label);
+                    System.Diagnostics.Debug.WriteLine($"Global hotkey conflict: {label} is already registered by another application.");
+                }
+            }
+
+            _viewModel.HardwareVM.SetHotkeyRegistrationStatus(true, conflicts);
         }
 
         private IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -189,6 +243,8 @@ namespace NovaSonics
                     }
                 };
 
+                _notifyIcon.BalloonTipClicked += (s, e) => ShowWindow();
+
                 var contextMenu = new System.Windows.Forms.ContextMenuStrip();
                 contextMenu.Items.Add("Open NovaSonics", null, (s, e) => ShowWindow());
                 contextMenu.Items.Add("Next Audio Device", null, (s, e) => _viewModel.DeviceManagerVM.SwitchNextDevice());
@@ -255,7 +311,7 @@ namespace NovaSonics
                     using var ringPen = new Pen(ringColor, 3f);
                     g.DrawEllipse(ringPen, 2, 2, 28, 28);
 
-                    string label = !isOnline ? "--" : (batteryPercent >= 100 ? "99" : batteryPercent.ToString());
+                    string label = !isOnline ? "--" : (batteryPercent >= 100 ? "99" : batteryPercent.ToString(CultureInfo.InvariantCulture));
                     using var font = new Font("Segoe UI", 11f, System.Drawing.FontStyle.Bold, GraphicsUnit.Pixel);
                     using var textBrush = new SolidBrush(ringColor);
                     using var sf = new StringFormat
@@ -365,14 +421,8 @@ namespace NovaSonics
             }
         }
 
-        private void UnregisterHotkeys()
+        private void UnregisterHotkeyIdsOnly()
         {
-            if (_hwndSource != null)
-            {
-                try { _hwndSource.RemoveHook(HwndHook); } catch { }
-                _hwndSource = null;
-            }
-
             if (_hwnd != IntPtr.Zero)
             {
                 UnregisterHotKey(_hwnd, HOTKEY_PREV_DEVICE);
@@ -380,8 +430,21 @@ namespace NovaSonics
                 UnregisterHotKey(_hwnd, HOTKEY_VOL_UP);
                 UnregisterHotKey(_hwnd, HOTKEY_VOL_DOWN);
                 UnregisterHotKey(_hwnd, HOTKEY_MUTE);
-                _hwnd = IntPtr.Zero;
             }
+        }
+
+        private void UnregisterHotkeys()
+        {
+            _configService.GlobalHotkeysEnabledChanged -= OnGlobalHotkeysEnabledChanged;
+
+            if (_hwndSource != null)
+            {
+                try { _hwndSource.RemoveHook(HwndHook); } catch { }
+                _hwndSource = null;
+            }
+
+            UnregisterHotkeyIdsOnly();
+            _hwnd = IntPtr.Zero;
         }
 
         private void ExitApplication()

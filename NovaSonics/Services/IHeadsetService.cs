@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Threading.Tasks;
 using NovaSonics.Models;
 
@@ -14,6 +15,7 @@ namespace NovaSonics.Services
         event EventHandler? SettingsSyncedFromDevice;
 
         void Start();
+        [SuppressMessage("Naming", "CA1716:Identifiers should not match keywords", Justification = "C#-only desktop application; no cross-language VB consumers.")]
         void Stop();
         void NotifyDeviceTopologyChanged();
 

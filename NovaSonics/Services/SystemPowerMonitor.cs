@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Win32;
 
 namespace NovaSonics.Services
@@ -8,7 +9,7 @@ namespace NovaSonics.Services
     /// Monitors both legacy S3 Sleep/Resume (SystemEvents.PowerModeChanged) and
     /// Modern Standby S0ix Suspend/Resume (PowrProf.dll PowerRegisterSuspendResumeNotification).
     /// </summary>
-    public sealed class SystemPowerMonitor : IDisposable
+    public sealed partial class SystemPowerMonitor : IDisposable
     {
         private const uint DEVICE_NOTIFY_CALLBACK = 2;
         private const uint PBT_APMSUSPEND = 0x0004;
@@ -25,16 +26,16 @@ namespace NovaSonics.Services
             public IntPtr Context;
         }
 
-        [DllImport("powrprof.dll", SetLastError = false)]
-        private static extern uint PowerRegisterSuspendResumeNotification(
+        [LibraryImport("powrprof.dll")]
+        private static partial uint PowerRegisterSuspendResumeNotification(
             uint flags,
             ref DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS recipient,
             out IntPtr registrationHandle);
 
-        [DllImport("powrprof.dll", SetLastError = false)]
-        private static extern uint PowerUnregisterSuspendResumeNotification(IntPtr registrationHandle);
+        [LibraryImport("powrprof.dll")]
+        private static partial uint PowerUnregisterSuspendResumeNotification(IntPtr registrationHandle);
 
-        private readonly object _stateLock = new();
+        private readonly Lock _stateLock = new();
         private readonly DeviceNotifyCallbackRoutine _callbackDelegate;
         private IntPtr _registrationHandle = IntPtr.Zero;
         private bool _isSuspended;
@@ -148,7 +149,7 @@ namespace NovaSonics.Services
 
             if (_registrationHandle != IntPtr.Zero)
             {
-                try { PowerUnregisterSuspendResumeNotification(_registrationHandle); } catch { }
+                try { _ = PowerUnregisterSuspendResumeNotification(_registrationHandle); } catch { }
                 _registrationHandle = IntPtr.Zero;
             }
         }

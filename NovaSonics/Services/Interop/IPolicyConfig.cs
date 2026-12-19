@@ -7,8 +7,7 @@ namespace NovaSonics.Services.Interop
     {
         eConsole = 0,
         eMultimedia = 1,
-        eCommunications = 2,
-        ERole_enum_count = 3
+        eCommunications = 2
     }
 
     [ComImport]

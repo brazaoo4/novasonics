@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -49,7 +50,7 @@ namespace NovaSonics.ViewModels
             _headsetStatus = _headsetService.Status;
 
             MixerVM = new MixerViewModel(_mixerService, _deviceService, _configService, routingService);
-            DeviceManagerVM = new DeviceManagerViewModel(_deviceService, _configService, _notificationService);
+            DeviceManagerVM = new DeviceManagerViewModel(_deviceService, _configService, _notificationService, routingService);
             EqualizerVM = new EqualizerViewModel(_headsetService, _configService, _notificationService);
             HardwareVM = new HardwareViewModel(_headsetService, _configService, _notificationService, updateService);
 
@@ -195,7 +196,7 @@ namespace NovaSonics.ViewModels
         public void SelectTab(object? parameter)
         {
             if (parameter == null) return;
-            int index = Convert.ToInt32(parameter);
+            int index = Convert.ToInt32(parameter, CultureInfo.InvariantCulture);
             SelectedTabIndex = index;
             if (index == 0)
             {

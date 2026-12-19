@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,6 +10,7 @@ using NovaSonics.ViewModels;
 
 namespace NovaSonics
 {
+    [SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "WPF Application lifecycle disposes all owned services in OnExit.")]
     public partial class App : Application
     {
         public const string WindowMessageShowApp = "NovaSonics_ShowMainWindow";
@@ -16,11 +18,12 @@ namespace NovaSonics
         public const string SingleInstanceEventName = @"Local\NovaSonics_ShowWindow_Event";
         private const int HWND_BROADCAST = 0xFFFF;
 
-        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        private static extern uint RegisterWindowMessage(string lpString);
+        [LibraryImport("user32.dll", EntryPoint = "RegisterWindowMessageW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        private static partial uint RegisterWindowMessage(string lpString);
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+        [LibraryImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
         private static Mutex? _singleInstanceMutex;
         private static EventWaitHandle? _showWindowEvent;
@@ -135,8 +138,18 @@ namespace NovaSonics
             _mixerService = new WasapiSessionMixer(_configService, _routingService);
             _deviceService = new DeviceSwitchService(_configService, _headsetService, _notificationService, _powerMonitor);
 
-            // Sync Windows autostart registry entry with config
-            StartupHelper.SetEnabled(_configService.Config.StartMinimizedToTray);
+            // Respect installer/existing Run key on first launch; only enforce StartupHelper when explicitly configured
+            lock (_configService.SyncRoot)
+            {
+                if (!_configService.Config.LaunchAtStartup.HasValue)
+                {
+                    _configService.Config.LaunchAtStartup = StartupHelper.IsEnabled();
+                }
+                else
+                {
+                    StartupHelper.SetEnabled(_configService.Config.LaunchAtStartup.Value);
+                }
+            }
 
             var mainVm = new MainViewModel(
                 _headsetService,

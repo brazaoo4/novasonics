@@ -1,16 +1,19 @@
 using System;
+using System.Threading;
 using NovaSonics.Models;
 
 namespace NovaSonics.Services
 {
     public interface IConfigService : IDisposable
     {
-        object SyncRoot { get; }
+        Lock SyncRoot { get; }
         NovaSonicsConfig Config { get; }
         event EventHandler? ConfigImported;
         event EventHandler<bool>? UseSameDeviceOnAllChannelsChanged;
+        event EventHandler<bool>? GlobalHotkeysEnabledChanged;
 
         void NotifyUseSameDeviceChanged(bool value);
+        void NotifyGlobalHotkeysEnabledChanged(bool value);
         void Load();
         void Save();
         void SaveImmediate();

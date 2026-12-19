@@ -1,0 +1,259 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using NovaSonics.Models;
+using NovaSonics.Services;
+using NovaSonics.ViewModels;
+using Xunit;
+
+namespace NovaSonics.Tests;
+
+public sealed class ViewModelTests
+{
+    private sealed class FakeConfigService : IConfigService
+    {
+        public Lock SyncRoot { get; } = new();
+        public NovaSonicsConfig Config { get; } = new();
+        public int SaveCount { get; private set; }
+        public bool? LastNotifiedUseSameDevice { get; private set; }
+        public bool? LastNotifiedHotkeysEnabled { get; private set; }
+
+        public event EventHandler? ConfigImported;
+        public event EventHandler<bool>? UseSameDeviceOnAllChannelsChanged;
+        public event EventHandler<bool>? GlobalHotkeysEnabledChanged;
+
+        public void NotifyUseSameDeviceChanged(bool value)
+        {
+            LastNotifiedUseSameDevice = value;
+            UseSameDeviceOnAllChannelsChanged?.Invoke(this, value);
+        }
+
+        public void NotifyGlobalHotkeysEnabledChanged(bool value)
+        {
+            LastNotifiedHotkeysEnabled = value;
+            GlobalHotkeysEnabledChanged?.Invoke(this, value);
+        }
+
+        public void RaiseConfigImported() => ConfigImported?.Invoke(this, EventArgs.Empty);
+        public void Load() { }
+        public void Save() => SaveCount++;
+        public void SaveImmediate() => SaveCount++;
+        public bool ExportConfig(string filePath) => true;
+        public bool ImportConfig(string filePath) => true;
+        public void Dispose() { }
+    }
+
+    private sealed class FakeHeadsetService : IHeadsetService
+    {
+        public HeadsetStatusModel Status { get; } = new();
+        public float[]? LastEqBands { get; private set; }
+        public int CommitCalls { get; private set; }
+        public int MicResetCalls { get; private set; }
+        public bool CommitResult { get; set; } = true;
+
+        public event EventHandler<HeadsetStatusModel>? StatusUpdated { add { } remove { } }
+        public event EventHandler<float>? ChatMixChanged { add { } remove { } }
+        public event EventHandler<bool>? PowerStateChanged { add { } remove { } }
+        public event EventHandler? SettingsSyncedFromDevice { add { } remove { } }
+
+        public void Start() { }
+        public void Stop() { }
+        public void NotifyDeviceTopologyChanged() { }
+        public Task SetSidetoneAsync(int level) => Task.CompletedTask;
+        public Task SetInactiveTimerAsync(int minutes) => Task.CompletedTask;
+        public Task SetMicMuteBrightnessAsync(int level) => Task.CompletedTask;
+        public Task SetMicVolumeLevelAsync(int level) => Task.CompletedTask;
+        public Task SetVolumeLimiterAsync(bool enabled) => Task.CompletedTask;
+
+        public Task SetEqualizerBandsAsync(float[] bands)
+        {
+            LastEqBands = bands.ToArray();
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> CommitToFlashAsync()
+        {
+            CommitCalls++;
+            return Task.FromResult(CommitResult);
+        }
+
+        public Task ResetMicrophoneDspAndGainAsync()
+        {
+            MicResetCalls++;
+            return Task.CompletedTask;
+        }
+
+        public void Dispose() { }
+    }
+
+    private sealed class FakeNotificationService : INotificationService
+    {
+        public List<(string Title, string Message)> CustomToasts { get; } = new();
+        public void AttachNotifyIcon(NotifyIcon? notifyIcon) { }
+        public void ShowLowBatteryToast(int batteryPercent) { }
+        public void ShowCustomToast(string title, string message) => CustomToasts.Add((title, message));
+    }
+
+    private sealed class FakeRoutingService : IAudioRoutingService
+    {
+        public int ClearAllCount { get; private set; }
+        public int FlushCount { get; private set; }
+
+        public void RouteAppToDevice(string processName, string? targetDeviceIdOrName) { }
+        public void RouteAppsToDevice(IEnumerable<string> processNames, string? targetDeviceIdOrName) { }
+        public void ResetAppToDefault(string processName) { }
+        public void ClearAllPersistedEndpoints() => ClearAllCount++;
+        public Task FlushAsync()
+        {
+            FlushCount++;
+            return Task.CompletedTask;
+        }
+        public void Dispose() { }
+    }
+
+    private sealed class FakeDeviceSwitchService : IDeviceSwitchService
+    {
+        public ObservableCollection<AudioDeviceModel> PlaybackDevices { get; } = new();
+        public ObservableCollection<AudioDeviceModel> ActivePlaybackDevices { get; } = new();
+        public ObservableCollection<AudioDeviceModel> CaptureDevices { get; } = new();
+        public AudioDeviceModel? CurrentDefaultDevice { get; set; }
+        public AudioDeviceModel? CurrentDefaultCaptureDevice { get; set; }
+        public List<string> SwitchedDeviceIds { get; } = new();
+
+        public event EventHandler<AudioDeviceModel>? DefaultDeviceChanged { add { } remove { } }
+        public event EventHandler? DevicesRefreshed { add { } remove { } }
+
+        public List<AudioDeviceModel> RefreshDevices() => PlaybackDevices.ToList();
+        public bool SwitchToDevice(string deviceId)
+        {
+            SwitchedDeviceIds.Add(deviceId);
+            return true;
+        }
+        public bool SwitchCaptureDevice(string deviceId) => true;
+        public bool SwitchNextDevice() => true;
+        public bool SwitchPreviousDevice() => true;
+        public void HandleHeadsetPowerStateChanged(bool isOnline) { }
+        public void EnforcePriorityDevice(bool isHeadsetOnline = false) { }
+        public void TriggerTopologyCheck(bool forceEvaluatePriority = false) { }
+        public int PurgeStalePropertyStoreKeys() => 2;
+        public void Dispose() { }
+    }
+
+    private sealed class FakeUpdateService : IUpdateService
+    {
+        public Version CurrentVersion { get; } = new(1, 2, 0);
+        public bool IsInstalledVersion => true;
+        public string CurrentVersionDisplay => "v1.2.0 (Installed)";
+        public Task<UpdateInfoModel?> CheckForUpdateAsync(CancellationToken cancellationToken = default) => Task.FromResult<UpdateInfoModel?>(null);
+        public Task DownloadAndApplyUpdateAsync(UpdateInfoModel updateInfo, IProgress<double>? progress = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task EqualizerViewModel_ApplyOfflineVsOnline_And_ResetFlat()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        var notif = new FakeNotificationService();
+
+        var vm = new EqualizerViewModel(headset, cfg, notif);
+
+        // Tweaking a band switches preset to Custom
+        vm.Bands[0].GainDb = 3.5f;
+        Assert.Equal("Custom", vm.SelectedPreset);
+        Assert.NotNull(headset.LastEqBands);
+        Assert.Equal(3.5f, headset.LastEqBands![0]);
+
+        // Offline apply saves locally without committing flash
+        headset.Status.IsHeadsetOnline = false;
+        await vm.ApplyToHeadsetAsync();
+        Assert.Equal(0, headset.CommitCalls);
+        Assert.Contains("offline", vm.StatusMessage, StringComparison.OrdinalIgnoreCase);
+
+        // Online apply commits to flash
+        headset.Status.IsHeadsetOnline = true;
+        await vm.ApplyToHeadsetAsync();
+        Assert.Equal(1, headset.CommitCalls);
+        Assert.Contains("Committed", vm.StatusMessage, StringComparison.OrdinalIgnoreCase);
+
+        // ResetFlat zeroes bands, restores HardwareMicVolume to 7, and fires MicGainReset
+        bool micResetFired = false;
+        vm.MicGainReset += () => micResetFired = true;
+        vm.ResetFlat();
+
+        Assert.True(micResetFired);
+        Assert.Equal(1, headset.MicResetCalls);
+        Assert.Equal(7, cfg.Config.HardwareMicVolume);
+        Assert.All(vm.Bands, b => Assert.Equal(0f, b.GainDb));
+    }
+
+    [Fact]
+    public void DeviceManagerViewModel_ReloadDoesNotClobberPriority_And_UsesRoutingService()
+    {
+        using var cfg = new FakeConfigService();
+        using var deviceSvc = new FakeDeviceSwitchService();
+        var notif = new FakeNotificationService();
+        using var routing = new FakeRoutingService();
+
+        var devA = new AudioDeviceModel { Id = "a", Name = "Headset", IsOnline = true, IsDefault = true, PriorityOrder = 0 };
+        var devB = new AudioDeviceModel { Id = "b", Name = "Speakers", IsOnline = true, IsDefault = false, PriorityOrder = 1 };
+        deviceSvc.PlaybackDevices.Add(devA);
+        deviceSvc.PlaybackDevices.Add(devB);
+        deviceSvc.CurrentDefaultDevice = devA;
+
+        cfg.Config.AutoSwitchEnabled = false;
+        cfg.Config.UseSameDeviceOnAllChannels = false;
+        cfg.Config.PriorityDevices = new List<string> { "Speakers", "Headset" };
+
+        var vm = new DeviceManagerViewModel(deviceSvc, cfg, notif, routing);
+
+        // Reloading config must not trigger SavePriorityList and overwrite imported PriorityDevices
+        cfg.Config.AutoSwitchEnabled = true;
+        vm.ReloadFromConfig();
+        Assert.Equal(new[] { "Speakers", "Headset" }, cfg.Config.PriorityDevices);
+
+        // Toggling UseSameDeviceOnAllChannels routes through IAudioRoutingService and notifies MixerViewModel
+        vm.UseSameDeviceOnAllChannels = true;
+        Assert.Equal(1, routing.ClearAllCount);
+        Assert.Equal(true, cfg.LastNotifiedUseSameDevice);
+    }
+
+    [Fact]
+    public void HardwareViewModel_DecouplesTrayFromStartup_And_ReportsHotkeyConflicts()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        var notif = new FakeNotificationService();
+        var updater = new FakeUpdateService();
+
+        cfg.Config.LaunchAtStartup = false;
+        cfg.Config.StartMinimizedToTray = true;
+        cfg.Config.GlobalHotkeysEnabled = true;
+
+        var vm = new HardwareViewModel(headset, cfg, notif, updater);
+
+        // Toggling minimize-to-tray must not change LaunchAtStartup
+        vm.StartMinimizedToTray = false;
+        Assert.False(vm.LaunchAtStartup);
+        Assert.False(cfg.Config.LaunchAtStartup);
+
+        // Toggling global hotkeys notifies MainWindow via IConfigService
+        vm.GlobalHotkeysEnabled = false;
+        Assert.Equal(false, cfg.LastNotifiedHotkeysEnabled);
+
+        // Hotkey conflict tracking
+        vm.SetHotkeyRegistrationStatus(true, new[] { "Ctrl+Alt+M" });
+        Assert.True(vm.HasHotkeyConflict);
+        Assert.Contains("Ctrl+Alt+M", vm.HotkeyStatusText);
+
+        vm.SetHotkeyRegistrationStatus(true, Array.Empty<string>());
+        Assert.False(vm.HasHotkeyConflict);
+
+        // SyncHardwareMicVolumeFromReset clamps 0 -> 1
+        vm.SyncHardwareMicVolumeFromReset(0);
+        Assert.Equal(1, vm.HardwareMicVolume);
+    }
+}

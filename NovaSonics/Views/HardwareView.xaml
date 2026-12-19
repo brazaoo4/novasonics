@@ -219,7 +219,7 @@
 
                                         <StackPanel Grid.Column="0">
                                             <TextBlock Text="On-Headset Hardware Mic Gain" FontWeight="Bold" FontSize="12" Foreground="#E2E8F0"/>
-                                            <TextBlock Text="Onboard analog capsule preamplification (0-7)" FontSize="10" Foreground="#64748B" Margin="0,2,0,0"/>
+                                            <TextBlock Text="Onboard analog capsule preamplification (1-7)" FontSize="10" Foreground="#64748B" Margin="0,2,0,0"/>
                                         </StackPanel>
 
                                         <Border Grid.Column="1" Background="#1E293B" CornerRadius="4" Padding="6,2" BorderBrush="#00E5FF" BorderThickness="1">
@@ -228,7 +228,7 @@
                                         </Border>
                                     </Grid>
 
-                                    <Slider Minimum="0" Maximum="7" Value="{Binding HardwareMicVolume, Mode=TwoWay}"
+                                    <Slider Minimum="1" Maximum="7" Value="{Binding HardwareMicVolume, Mode=TwoWay}"
                                             TickPlacement="BottomRight" TickFrequency="1" IsSnapToTickEnabled="True"
                                             VerticalAlignment="Center" Height="26"/>
                                 </StackPanel>
@@ -285,29 +285,70 @@
                 </StackPanel>
             </Border>
 
-            <!-- 4. Windows Startup & System Integration -->
+            <!-- 4. Windows Startup, Tray & Global Hotkeys -->
             <Border Background="#181A20" CornerRadius="8" Padding="18" Margin="0,0,0,16" BorderBrush="#262A34" BorderThickness="1">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-
-                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                        <TextBlock Text="🚀 WINDOWS STARTUP &amp; SYSTEM INTEGRATION" FontSize="13" FontWeight="Black" Foreground="#00E5FF"/>
-                        <TextBlock Text="Launch NovaSonics silently in the background when Windows boots, residing in the system notification tray."
+                <StackPanel>
+                    <StackPanel Margin="0,0,0,14">
+                        <TextBlock Text="🚀 WINDOWS STARTUP, TRAY &amp; HOTKEYS" FontSize="13" FontWeight="Black" Foreground="#00E5FF"/>
+                        <TextBlock Text="Control Windows boot launch, tray minimization on close, and system-wide audio shortcuts independently."
                                    FontSize="11" Foreground="#94A3B8" Margin="0,3,0,0"/>
                     </StackPanel>
 
-                    <Border Grid.Column="1" Background="#14161C" CornerRadius="6" Padding="14,10" BorderBrush="#252A36" BorderThickness="1" VerticalAlignment="Center">
-                        <CheckBox Style="{StaticResource SonarToggleSwitch}" IsChecked="{Binding StartMinimizedToTray, Mode=TwoWay}">
-                            <StackPanel Margin="6,0,0,0">
-                                <TextBlock Text="Start Minimized to System Tray" FontWeight="SemiBold" FontSize="11" Foreground="#E2E8F0"/>
-                                <TextBlock Text="Run on Windows startup" FontSize="9" Foreground="#64748B"/>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Border Grid.Column="0" Background="#14161C" CornerRadius="6" Padding="14,10" BorderBrush="#252A36" BorderThickness="1">
+                            <CheckBox Style="{StaticResource SonarToggleSwitch}" IsChecked="{Binding LaunchAtStartup, Mode=TwoWay}">
+                                <StackPanel Margin="6,0,0,0">
+                                    <TextBlock Text="Launch on Windows Startup" FontWeight="SemiBold" FontSize="11" Foreground="#E2E8F0"/>
+                                    <TextBlock Text="Register in per-user Windows Run key" FontSize="9" Foreground="#64748B"/>
+                                </StackPanel>
+                            </CheckBox>
+                        </Border>
+
+                        <Border Grid.Column="2" Background="#14161C" CornerRadius="6" Padding="14,10" BorderBrush="#252A36" BorderThickness="1">
+                            <CheckBox Style="{StaticResource SonarToggleSwitch}" IsChecked="{Binding StartMinimizedToTray, Mode=TwoWay}">
+                                <StackPanel Margin="6,0,0,0">
+                                    <TextBlock Text="Minimize to System Tray on Close" FontWeight="SemiBold" FontSize="11" Foreground="#E2E8F0"/>
+                                    <TextBlock Text="Keep daemon running silently in tray" FontSize="9" Foreground="#64748B"/>
+                                </StackPanel>
+                            </CheckBox>
+                        </Border>
+                    </Grid>
+
+                    <Border Background="#14161C" CornerRadius="6" Padding="14,10" Margin="0,10,0,0" BorderBrush="#252A36" BorderThickness="1">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <TextBlock Text="Global Keyboard Shortcuts" FontWeight="SemiBold" FontSize="11" Foreground="#E2E8F0"/>
+                                <TextBlock Text="{Binding HotkeyStatusText}" FontSize="10" Margin="0,2,0,0">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="#64748B"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding HasHotkeyConflict}" Value="True">
+                                                    <Setter Property="Foreground" Value="#F59E0B"/>
+                                                    <Setter Property="FontWeight" Value="SemiBold"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
                             </StackPanel>
-                        </CheckBox>
+
+                            <CheckBox Grid.Column="1" Style="{StaticResource SonarToggleSwitch}" IsChecked="{Binding GlobalHotkeysEnabled, Mode=TwoWay}"
+                                      VerticalAlignment="Center" Margin="10,0,0,0"/>
+                        </Grid>
                     </Border>
-                </Grid>
+                </StackPanel>
             </Border>
 
             <!-- 5. About & Application Updates -->

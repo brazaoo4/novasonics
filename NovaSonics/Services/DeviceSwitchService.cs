@@ -11,9 +11,10 @@ using NovaSonics.Services.Interop;
 
 namespace NovaSonics.Services
 {
-    public class DeviceSwitchService : IDeviceSwitchService
+    public partial class DeviceSwitchService : IDeviceSwitchService
     {
-        private static readonly Regex WindowsNumericPrefixRegex = new(@"\(\s*\d+\s*-\s*", RegexOptions.Compiled);
+        [GeneratedRegex(@"\(\s*\d+\s*-\s*")]
+        private static partial Regex WindowsNumericPrefixRegex();
 
         private readonly IConfigService _configService;
         private readonly IHeadsetService? _headsetService;
@@ -23,15 +24,15 @@ namespace NovaSonics.Services
 
         private MMDeviceEnumerator? _notificationEnumerator;
         private MMDeviceNotificationClient? _notificationClient;
-        private readonly object _notificationLock = new();
+        private readonly Lock _notificationLock = new();
         private volatile bool _lastKnownHeadsetOnline;
         private readonly System.Threading.Timer _topologyDebounceTimer;
         private readonly System.Threading.Timer _watchdogTimer;
-        private readonly object _topologyLock = new();
-        private readonly object _refreshLock = new();
-        private readonly object _knownOnlineLock = new();
-        private readonly object _watchdogStateLock = new();
-        private readonly object _retryLock = new();
+        private readonly Lock _topologyLock = new();
+        private readonly Lock _refreshLock = new();
+        private readonly Lock _knownOnlineLock = new();
+        private readonly Lock _watchdogStateLock = new();
+        private readonly Lock _retryLock = new();
 
         private volatile bool _isSystemSuspended;
         private volatile bool _isSwitchingEndpoint;
@@ -92,14 +93,14 @@ namespace NovaSonics.Services
             }
         }
 
-        private static string NormalizeDeviceName(string name)
+        internal static string NormalizeDeviceName(string name)
         {
             if (string.IsNullOrWhiteSpace(name)) return string.Empty;
             // Strip Windows USB re-enumeration prefixes such as "(2- Arctis Nova 7)" -> "(Arctis Nova 7)"
-            return WindowsNumericPrefixRegex.Replace(name, "(").Trim();
+            return WindowsNumericPrefixRegex().Replace(name, "(").Trim();
         }
 
-        private static bool DeviceNameMatches(string actualFriendlyName, string savedEntry)
+        internal static bool DeviceNameMatches(string actualFriendlyName, string savedEntry)
         {
             if (string.IsNullOrWhiteSpace(actualFriendlyName) || string.IsNullOrWhiteSpace(savedEntry))
                 return false;
@@ -514,9 +515,16 @@ namespace NovaSonics.Services
             return ok;
         }
 
-        public bool SwitchToDevice(string deviceId)
+        public bool SwitchToDevice(string deviceId) => SwitchToDeviceInternal(deviceId, preserveManualOverride: false);
+
+        private bool SwitchToDeviceInternal(string deviceId, bool preserveManualOverride)
         {
             if (string.IsNullOrWhiteSpace(deviceId)) return false;
+
+            if (!preserveManualOverride)
+            {
+                _userManualOverrideDeviceId = null;
+            }
 
             string targetName = string.Empty;
             string targetDescription = string.Empty;
@@ -818,7 +826,7 @@ namespace NovaSonics.Services
             int idx = candidates.FindIndex(d => d.IsDefault);
             int nextIdx = idx >= 0 ? (idx + 1) % candidates.Count : 0;
             _userManualOverrideDeviceId = candidates[nextIdx].Id;
-            return SwitchToDevice(candidates[nextIdx].Id);
+            return SwitchToDeviceInternal(candidates[nextIdx].Id, preserveManualOverride: true);
         }
 
         public bool SwitchPreviousDevice()
@@ -829,7 +837,7 @@ namespace NovaSonics.Services
             int idx = candidates.FindIndex(d => d.IsDefault);
             int prevIdx = idx >= 0 ? (idx - 1 + candidates.Count) % candidates.Count : 0;
             _userManualOverrideDeviceId = candidates[prevIdx].Id;
-            return SwitchToDevice(candidates[prevIdx].Id);
+            return SwitchToDeviceInternal(candidates[prevIdx].Id, preserveManualOverride: true);
         }
 
         public void HandleHeadsetPowerStateChanged(bool isOnline)
@@ -1592,6 +1600,7 @@ namespace NovaSonics.Services
                     _notificationEnumerator = null;
                 }
             }
+            GC.SuppressFinalize(this);
         }
     }
 }

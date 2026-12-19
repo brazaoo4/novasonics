@@ -20,8 +20,8 @@ flowchart TD
         Mixer["WasapiSessionMixer\n• Cached App Session Categorization (Game/Media/Chat)\n• Non-Destructive ChatMix Attenuation Multiplier\n• MTA Peak Metering (33ms Active / Paused in Tray)\n• Non-Blocking Coalesced MTA Volume Writer\n• SessionEventClient OnStateChanged & OnSessionDisconnected"]
         Switch["DeviceSwitchService\n• MMDeviceNotificationClient Topology Watcher (MTA)\n• 300ms Coalescing Debounce + 5s Watchdog\n• Wireless Power-State Aware Priority Fallback\n• Shared SystemPowerMonitor Settle (2.5s) & Registry Sanitizer"]
         Router["AudioRoutingService & AudioPolicyConfigInterop\n• Ordered FIFO Routing Queue + Validated MMDevice IDs\n• Synchronized Native WinRT Interop (<1ms)\n• ClearAllPersistedEndpoints() Mixer Purge"]
-        Config["ConfigService\n• Thread-Safe SyncRoot Lock & Reused 150ms Debounce Timer\n• Atomic .tmp File Swap Persistence\n• %APPDATA%\\NovaSonics\\config.json"]
-        Updater["UpdateService\n• Dual-Mode (Installed/Portable) GitHub Release In-Place Updater\n• Zone.Identifier Stripping & Smart Inno/Zip Selection\n• Hidden Self-Terminating Process Wait Scripts"]
+        Config["ConfigService\n• System.Threading.Lock SyncRoot & Source-Gen JSON\n• Reused 150ms Debounce Timer + Atomic .tmp Swap\n• %APPDATA%\\NovaSonics\\config.json"]
+        Updater["UpdateService\n• Dual-Mode (Installed/Portable) GitHub Release Updater\n• HTTPS Origin + SHA256SUMS.txt Verification & Obsolete DLL Pruning\n• Isolated Per-Run Temp Scripts + .NET 10 Runtime Prerequisite Check"]
     end
 
     subgraph ViewModels["MVVM Presentation Layer (NovaSonics.ViewModels)"]
@@ -81,6 +81,7 @@ Manages low-level, lock-synchronized (`_ioLock`) USB HID communication with the 
   * Register modifications (Hardware Mic Volume `0x37`, Sidetone `0x39`, Volume Limiter `0x3A`, Auto-Shutoff `0xA3`, Mic Mute LED `0xAE`, 10-Band EQ `0x33`) are coalesced in a `60ms` latest-value-wins queue and sent with `35ms` firmware command spacing directly into the headset's volatile RAM.
   * Dragging sliders produces zero flash wear and cannot queue out-of-order HID backlogs. A single reused debounced timer (`_flashCommitDebounceTimer`, `2500ms`) automatically issues the `0x09` EEPROM commit once user adjustments settle, enforcing the `1500ms` post-flash lockout via `_nextAllowedCommandUtc` without holding `_ioLock` during sleep.
   * An explicit commit method `CommitToFlashAsync()` flushes any coalesced writes and returns whether the `0x09` EEPROM commit succeeded on an online headset.
+  * Clean application exit performs a bounded flush (`<= 1200ms`) of dirty coalesced writes and pending `0x09` EEPROM commits when the headset is online and not suspended, while suspend/disconnect paths cancel immediately.
 * **Sleep/Wake & USB Disconnect Resilience**:
   * Shares a singleton `SystemPowerMonitor` (Win32 `PowrProf.dll!PowerRegisterSuspendResumeNotification` + `SystemEvents.PowerModeChanged`) with `DeviceSwitchService` to detect both Modern Standby (`S0ix`) and legacy S3 sleep/resume, guarded by a resume generation counter against rapid S0ix wake/suspend bounces.
   * On Suspend: Sets `_isSuspended = true`, cancels any pending `0x09` flash commit timer, and closes all HID streams cleanly so USB hubs suspend without wedging the dongle.
@@ -94,7 +95,8 @@ Manages low-level, lock-synchronized (`_ioLock`) USB HID communication with the 
 Replaces virtual audio cables by dynamically attenuating individual Windows WASAPI audio sessions (`AudioSessionControl`) on the active default render endpoint and secondary devices.
 * **Channel Virtualization**:
   * Categorizes every active audio process into one of three logical channels: `AppChannel.Game`, `AppChannel.Chat`, or `AppChannel.Media` (plus `Master` and `Mic` endpoint controls).
-  * Default categorization heuristics assign voice clients (`discord`, `ts3client_win64`, `teamspeak`, `mumble`, `slack`, `teams`, `zoom`, `skype`, `vencord`, `vesktop`) to `Chat`, media players and browsers (`spotify`, `chrome`, `msedge`, `firefox`, `brave`, `opera`, `vlc`, `mpv`, `mpc-hc64`, `foobar2000`, `musicbee`, `tidal`, `deezer`) to `Media`, and all games / notifications to `Game`.
+  * Default categorization heuristics assign voice clients (`discord`, `ts3client_win64`, `teamspeak`, `mumble`, `slack`, `teams`, `zoom`, `skype`) to `Chat`, dedicated media players (`spotify`, `vlc`, `mpv`, `mpc-hc64`, `foobar2000`, `musicbee`, `tidal`, `deezer`, `aimp`, `plexamp`, `audacity`) to `Media`, and games, browsers, and general apps to `Game`.
+  * Capture-only default changes execute a lightweight `RebindCaptureEndpoint()` without tearing down cached render endpoints or clearing per-process routing state.
 * **Non-Destructive ChatMix Attenuation Formula**:
   * Base channel volumes (`GameVolume`, `MediaVolume`, `ChatVolume`) are preserved intact when the ChatMix wheel moves.
   * Given `ChatMixBalance` $B \in [-1.0, +1.0]$:
@@ -153,26 +155,26 @@ Routes individual mixer channels (`Game`, `Media`, `Chat`, `Mic`) to specific ph
 * **Sub-Millisecond Performance**: Redirection executes in `<1ms` in pure C# memory with zero child process overhead, zero disk writes, and zero console flashes.
 
 #### 5. `ConfigService.cs` (Thread-Safe Atomic File Persistence & Validation)
-* Persists configuration to `%APPDATA%\NovaSonics\config.json` with a `.bak` backup copy (`config.bak.json`).
-* Uses a dedicated `_fileLock` object, `FileStream.Flush(flushToDisk: true)`, and an atomic `.tmp` swap file write pattern (`File.Copy(configPath, bakPath, true); File.Move(tmpPath, configPath, overwrite: true)`), completely preventing file corruption during sudden system shutdowns.
-* Runs `NovaSonicsConfig.ValidateAndSanitize()` on `Load`, `Save`, `Export`, and `Import` to clamp all volume/balance/hardware fields, validate 10-band EQ arrays, and initialize null collections.
+* Persists configuration to `%APPDATA%\NovaSonics\config.json` with a `.bak` backup copy (`config.bak.json`) using reflection-free `System.Text.Json` source generation (`NovaSonicsJsonContext`).
+* Uses `.NET 10` `System.Threading.Lock` (`SyncRoot`), `FileStream.Flush(flushToDisk: true)`, and an atomic `.tmp` swap file write pattern (`File.Copy(configPath, bakPath, true); File.Move(tmpPath, configPath, overwrite: true)`), completely preventing file corruption during sudden system shutdowns.
+* Decouples `LaunchAtStartup` (per-user Windows Run key, preserving Inno Setup's choice on first run), `StartMinimizedToTray` (close-to-tray behavior), and `GlobalHotkeysEnabled` (live hotkey registration toggle).
+* Runs `NovaSonicsConfig.ValidateAndSanitize()` on `Load`, `Save`, `Export`, and `Import` to clamp all volume/balance/hardware fields (`HardwareMicVolume` in `1..7`), validate 10-band EQ arrays, and initialize null collections.
 
-#### 6. `UpdateService.cs` (Dual-Mode In-App GitHub Release In-Place Updater)
-Provides fully autonomous, one-click in-place application updates for both Installed (`Inno Setup`) and Portable (`ZIP`) installations directly from the Settings tab:
+#### 6. `UpdateService.cs` (Dual-Mode Verified In-App GitHub Release Updater)
+Provides autonomous, one-click in-place application updates for both Installed (`Inno Setup`) and Portable (`ZIP`) installations directly from the Settings tab:
 * **Installation Mode Detection**:
   * Detects presence of `unins000.exe` in `AppContext.BaseDirectory` to identify `IsInstalledVersion`.
-  * Exposes `CurrentVersionDisplay` (e.g. `v1.2.0 (Installed)` or `v1.2.0 (Portable)`).
-* **GitHub Releases API Query**:
+  * Exposes `CurrentVersionDisplay` (e.g. `v1.2.1 (Installed)` or `v1.2.1 (Portable)`).
+* **GitHub Releases API Query & Origin Validation**:
   * Queries `https://api.github.com/repos/brazaoo4/novasonics/releases/latest` with a 10s timeout and `User-Agent: NovaSonics-Updater`.
-  * Dynamically selects the proper release asset: `*Setup*.exe` for Installed builds or `*Portable*.zip` for Portable builds.
-  * Compares remote release tag (`vX.Y.Z`) against executing assembly version.
-* **Dual-Mode Download & Apply Architecture**:
-  * Streams payload with progress reporting (`IProgress<double>`) into `%TEMP%` using an 80 KB buffer.
-  * Automatically strips the NTFS `Zone.Identifier` alternate data stream to bypass Windows SmartScreen extraction and execution locks.
-  * **Installed Branch**: Generates a self-terminating PowerShell script (`novasonics_update_installed.ps1`) that waits up to 10 seconds for the current process PID to release mutex and file locks, executes the Inno Setup installer with `/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS` (elevating with `-Verb RunAs` if installed under Program Files), relaunches `NovaSonics.exe`, and cleans up.
-  * **Portable Branch**: Extracts archive to `%TEMP%\NovaSonics_Portable_Staging`, dynamically discovers the payload directory containing `NovaSonics.exe`, generates a hidden PowerShell script (`novasonics_update_portable.ps1`) that waits for process termination, overwrites files into the target folder via `Copy-Item -Recurse -Force`, cleans staging files, and relaunches `NovaSonics.exe`.
+  * Enforces HTTPS GitHub release URLs (`github.com/brazaoo4/novasonics/releases/download/` or GitHub release CDN hosts) for both payload and `SHA256SUMS.txt` assets.
+  * Dynamically selects `*Setup*.exe` (Installed) or `*Portable*.zip` (Portable), displays an amber badge on the Settings tab + tray notification when a newer release is detected at startup.
+* **Verified Download, Cleanup & Dual-Mode Apply Architecture**:
+  * Downloads into a randomized per-run `%TEMP%\NovaSonics_Update_<rand>` directory and verifies the payload's SHA-256 digest against `SHA256SUMS.txt` **before** stripping NTFS `Zone.Identifier` or invoking elevated setup/extraction.
+  * **Installed Branch**: Waits for PID exit, runs Inno Setup silently (`/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS`, elevating if under Program Files), prunes removed v1.1.x DLLs via `[InstallDelete]`, checks `.NET 10.0 Desktop Runtime (x64)` in interactive installs, relaunches `NovaSonics.exe`, and deletes the temp workspace.
+  * **Portable Branch**: Extracts to an isolated staging directory, overwrites binaries with AV-lock retries, prunes obsolete `.dll`/`.pdb`/`update.ps1` files not present in the new release, cleans up the workspace, and relaunches `NovaSonics.exe`.
   * Initiates clean application shutdown via `App.ExitApplication()`, disarming tray-minimize cancellation.
-* **Fallback Script**: Standalone `Scripts/update-portable.ps1` bundled inside portable releases for manual CLI-based updates.
+* **Fallback Script**: Standalone `Scripts/update-portable.ps1` bundled inside portable releases enforces `.NET 10` runtime presence, HTTPS origin + `SHA256SUMS.txt` verification, and obsolete DLL cleanup.
 
 ---
 

@@ -16,6 +16,7 @@ namespace NovaSonics.ViewModels
         private readonly IDeviceSwitchService _deviceService;
         private readonly IConfigService _configService;
         private readonly INotificationService? _notificationService;
+        private readonly IAudioRoutingService? _routingService;
         private bool _isReloadingConfig;
 
         public ObservableCollection<AudioDeviceModel> PriorityDevices { get; } = new();
@@ -33,11 +34,16 @@ namespace NovaSonics.ViewModels
         [ObservableProperty]
         private bool _useSameDeviceOnAllChannels;
 
-        public DeviceManagerViewModel(IDeviceSwitchService deviceService, IConfigService configService, INotificationService? notificationService = null)
+        public DeviceManagerViewModel(
+            IDeviceSwitchService deviceService,
+            IConfigService configService,
+            INotificationService? notificationService = null,
+            IAudioRoutingService? routingService = null)
         {
             _deviceService = deviceService;
             _configService = configService;
             _notificationService = notificationService;
+            _routingService = routingService;
 
             lock (_configService.SyncRoot)
             {
@@ -89,9 +95,18 @@ namespace NovaSonics.ViewModels
         [RelayCommand]
         public void CleanVolumeMixer()
         {
-            Task.Run(() =>
+            Task.Run(async () =>
             {
-                AudioPolicyConfigInterop.ClearAllPersistedEndpoints();
+                if (_routingService != null)
+                {
+                    _routingService.ClearAllPersistedEndpoints();
+                    await _routingService.FlushAsync();
+                }
+                else
+                {
+                    AudioPolicyConfigInterop.ClearAllPersistedEndpoints();
+                }
+
                 int purged = _deviceService.PurgeStalePropertyStoreKeys();
                 _notificationService?.ShowCustomToast("Volume Mixer Cleaned", $"Purged {purged} duplicate / ghost audio entries from Windows and reset per-app routing.");
                 _deviceService.RefreshDevices();
@@ -369,9 +384,17 @@ namespace NovaSonics.ViewModels
             }
             if (value)
             {
-                Task.Run(() => AudioPolicyConfigInterop.ClearAllPersistedEndpoints());
+                if (_routingService != null)
+                {
+                    _routingService.ClearAllPersistedEndpoints();
+                }
+                else
+                {
+                    Task.Run(() => AudioPolicyConfigInterop.ClearAllPersistedEndpoints());
+                }
             }
             _configService.Save();
+            _configService.NotifyUseSameDeviceChanged(value);
         }
     }
 }

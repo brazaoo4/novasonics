@@ -195,6 +195,15 @@ if (Test-Path $setupPath) {
     throw "Expected setup artifact $setupPath was not created."
 }
 
+# 8b. Generate SHA256SUMS.txt manifest for verified in-app & CLI updates
+$checksumsPath = Join-Path $distDir "SHA256SUMS.txt"
+$checksumLines = @(
+    "$((Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant())  $setupFilename",
+    "$((Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant())  $zipFilename"
+)
+[System.IO.File]::WriteAllLines($checksumsPath, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "  -> Checksums created: SHA256SUMS.txt" -ForegroundColor Cyan
+
 # 9. Local Installation Sync
 if ($SkipLocalUpdate) {
     Write-Host "`n[5/5] Skipping local installation update (-SkipLocalUpdate is set)." -ForegroundColor Yellow
@@ -211,6 +220,12 @@ if ($SkipLocalUpdate) {
             try {
                 Write-Host "  Attempting direct update to: $targetDir" -ForegroundColor Cyan
                 Copy-Item -Path "$publishDir\*" -Destination $targetDir -Recurse -Force -ErrorAction Stop
+                $newNames = @{}
+                Get-ChildItem -Path $publishDir -File | ForEach-Object { $newNames[$_.Name.ToLowerInvariant()] = $true }
+                Get-ChildItem -Path $targetDir -File | Where-Object {
+                    ($_.Extension -eq '.dll' -or $_.Extension -eq '.pdb' -or $_.Name -ieq 'update.ps1') -and
+                    (-not $newNames.ContainsKey($_.Name.ToLowerInvariant()))
+                } | Remove-Item -Force -ErrorAction SilentlyContinue
                 Write-Host "  -> Successfully updated local binaries in: $targetDir" -ForegroundColor Green
                 $localUpdated = $true
             } catch {
