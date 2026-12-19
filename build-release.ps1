@@ -62,7 +62,7 @@ if ([string]::IsNullOrWhiteSpace($version)) {
     }
 }
 
-Write-Host "[1/4] Target Version: v$version ($Configuration, $Runtime)" -ForegroundColor Green
+Write-Host "[1/5] Target Version: v$version ($Configuration, $Runtime)" -ForegroundColor Green
 
 # 3. Terminate running instances before publish (unless skipping local update)
 if (-not $SkipLocalUpdate) {
@@ -84,7 +84,7 @@ New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 
 # 5. Dotnet Publish
-Write-Host "[2/4] Publishing application binaries..." -ForegroundColor Green
+Write-Host "[2/5] Publishing application binaries..." -ForegroundColor Green
 $publishArgs = @(
     "publish",
     $csprojPath,
@@ -111,7 +111,7 @@ if (Test-Path $cliUpdateScript) {
 }
 
 # 6. Package Portable ZIP Archive
-Write-Host "[3/4] Creating portable ZIP archive..." -ForegroundColor Green
+Write-Host "[3/5] Creating portable ZIP archive..." -ForegroundColor Green
 $zipFilename = "NovaSonics-v$version-Portable-$Runtime.zip"
 $zipPath = Join-Path $distDir $zipFilename
 
@@ -125,7 +125,7 @@ $zipSizeMb = [math]::Round($zipItem.Length / 1MB, 2)
 Write-Host "  -> Portable ZIP created: $zipFilename ($zipSizeMb MB)" -ForegroundColor Cyan
 
 # 7. Locate or Install Inno Setup (ISCC.exe)
-Write-Host "[4/4] Locating Inno Setup 6 compiler (ISCC.exe)..." -ForegroundColor Green
+Write-Host "[4/5] Locating Inno Setup 6 compiler (ISCC.exe)..." -ForegroundColor Green
 
 function Find-Iscc {
     $candidates = @(
@@ -214,7 +214,7 @@ if ($SkipLocalUpdate) {
         "$env:LOCALAPPDATA\Programs\NovaSonics"
     )
 
-    $localUpdated = $false
+    $updatedExePath = $null
     foreach ($targetDir in $targetDirs) {
         if (Test-Path $targetDir) {
             try {
@@ -227,19 +227,19 @@ if ($SkipLocalUpdate) {
                     (-not $newNames.ContainsKey($_.Name.ToLowerInvariant()))
                 } | Remove-Item -Force -ErrorAction SilentlyContinue
                 Write-Host "  -> Successfully updated local binaries in: $targetDir" -ForegroundColor Green
-                $localUpdated = $true
+                $candidateExe = Join-Path $targetDir "NovaSonics.exe"
+                if (Test-Path $candidateExe) {
+                    $updatedExePath = $candidateExe
+                }
             } catch {
                 Write-Warning "  Direct update to $targetDir requires administrator elevation."
             }
         }
     }
 
-    if ($localUpdated) {
-        $installedExe = "C:\Program Files\NovaSonics\NovaSonics.exe"
-        if (Test-Path $installedExe) {
-            Write-Host "  Starting updated NovaSonics..." -ForegroundColor Cyan
-            Start-Process -FilePath $installedExe -WorkingDirectory (Split-Path $installedExe -Parent)
-        }
+    if ($updatedExePath) {
+        Write-Host "  Starting updated NovaSonics from: $updatedExePath" -ForegroundColor Cyan
+        Start-Process -FilePath $updatedExePath -WorkingDirectory (Split-Path $updatedExePath -Parent)
     } else {
         Write-Host "  Launching setup installer to apply updates locally..." -ForegroundColor Cyan
         cmd.exe /c start "" $setupPath

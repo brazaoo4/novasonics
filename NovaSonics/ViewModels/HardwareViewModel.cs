@@ -17,6 +17,7 @@ namespace NovaSonics.ViewModels
         private readonly IConfigService _configService;
         private readonly INotificationService _notificationService;
         private readonly IUpdateService _updateService;
+        private readonly IStartupService _startupService;
         private UpdateInfoModel? _latestUpdateInfo;
         private bool _isSyncingFromDevice;
 
@@ -86,15 +87,18 @@ namespace NovaSonics.ViewModels
             IHeadsetService headsetService,
             IConfigService configService,
             INotificationService notificationService,
-            IUpdateService updateService)
+            IUpdateService updateService,
+            IStartupService? startupService = null)
         {
             _headsetService = headsetService;
             _configService = configService;
             _notificationService = notificationService;
             _updateService = updateService;
+            _startupService = startupService ?? WindowsStartupService.Instance;
 
             _ = DelayedSilentUpdateCheckAsync();
 
+            bool? configuredStartup;
             lock (_configService.SyncRoot)
             {
                 var cfg = _configService.Config;
@@ -106,45 +110,57 @@ namespace NovaSonics.ViewModels
                 _hardwareMicVolume = cfg.HardwareMicVolume;
                 _volumeLimiterEnabled = cfg.VolumeLimiterEnabled;
                 _startMinimizedToTray = cfg.StartMinimizedToTray;
-                _launchAtStartup = cfg.LaunchAtStartup ?? StartupHelper.IsEnabled();
+                configuredStartup = cfg.LaunchAtStartup;
                 _globalHotkeysEnabled = cfg.GlobalHotkeysEnabled;
                 if (!_globalHotkeysEnabled)
                 {
                     _hotkeyStatusText = "Global hotkeys disabled";
                 }
             }
+            _launchAtStartup = configuredStartup ?? _startupService.IsEnabled();
 
             _headsetService.SettingsSyncedFromDevice += (s, e) =>
             {
-                Application.Current?.Dispatcher?.BeginInvoke(() =>
+                var disp = Application.Current?.Dispatcher;
+                if (disp != null && !disp.CheckAccess())
                 {
-                    var st = _headsetService.Status;
-                    int cfgMicVol;
-                    lock (_configService.SyncRoot) { cfgMicVol = _configService.Config.HardwareMicVolume; }
-
-                    bool needsMicHeal = st.IsHeadsetOnline && st.MicVolumeLevel == 0 && cfgMicVol > 0;
-
-                    _isSyncingFromDevice = true;
-                    try
-                    {
-                        EnsureSleepTimerOptionExists(st.InactiveTimerMinutes);
-                        SidetoneLevel = st.SidetoneLevel;
-                        InactiveTimerMinutes = st.InactiveTimerMinutes;
-                        MicMuteBrightness = st.MicMuteBrightness;
-                        HardwareMicVolume = needsMicHeal ? cfgMicVol : st.MicVolumeLevel;
-                        VolumeLimiterEnabled = st.VolumeLimiterEnabled;
-                    }
-                    finally
-                    {
-                        _isSyncingFromDevice = false;
-                    }
-
-                    if (needsMicHeal)
-                    {
-                        _ = _headsetService.SetMicVolumeLevelAsync(cfgMicVol);
-                    }
-                });
+                    disp.BeginInvoke(SyncSettingsFromHeadsetStatus);
+                }
+                else
+                {
+                    SyncSettingsFromHeadsetStatus();
+                }
             };
+        }
+
+        private void SyncSettingsFromHeadsetStatus()
+        {
+            var st = _headsetService.Status;
+            int cfgMicVol;
+            lock (_configService.SyncRoot) { cfgMicVol = _configService.Config.HardwareMicVolume; }
+
+            bool needsMicHeal = st.IsHeadsetOnline && st.MicVolumeLevel == 0 && cfgMicVol > 0;
+            int resolvedMicVol = Math.Clamp(needsMicHeal ? cfgMicVol : st.MicVolumeLevel, 1, 7);
+
+            _isSyncingFromDevice = true;
+            try
+            {
+                EnsureSleepTimerOptionExists(st.InactiveTimerMinutes);
+                SidetoneLevel = st.SidetoneLevel;
+                InactiveTimerMinutes = st.InactiveTimerMinutes;
+                MicMuteBrightness = st.MicMuteBrightness;
+                HardwareMicVolume = resolvedMicVol;
+                VolumeLimiterEnabled = st.VolumeLimiterEnabled;
+            }
+            finally
+            {
+                _isSyncingFromDevice = false;
+            }
+
+            if (needsMicHeal)
+            {
+                _ = _headsetService.SetMicVolumeLevelAsync(cfgMicVol);
+            }
         }
 
         public void SyncHardwareMicVolumeFromReset(int level)
@@ -249,7 +265,7 @@ namespace NovaSonics.ViewModels
         {
             lock (_configService.SyncRoot) { _configService.Config.LaunchAtStartup = value; }
             _configService.Save();
-            StartupHelper.SetEnabled(value);
+            _startupService.SetEnabled(value);
         }
 
         partial void OnGlobalHotkeysEnabledChanged(bool value)
@@ -346,13 +362,17 @@ namespace NovaSonics.ViewModels
                 {
                     Application.Current?.Dispatcher?.BeginInvoke(() =>
                     {
+                        if (IsBusyUpdating) return;
                         _latestUpdateInfo = info;
                         IsUpdateAvailable = true;
                         UpdateStatusText = $"Update available: v{info.LatestVersion}";
                     });
-                    _notificationService.ShowCustomToast(
-                        "NovaSonics Update Available",
-                        $"Version v{info.LatestVersion} is ready to install in Settings.");
+                    if (!IsBusyUpdating)
+                    {
+                        _notificationService.ShowCustomToast(
+                            "NovaSonics Update Available",
+                            $"Version v{info.LatestVersion} is ready to install in Settings.");
+                    }
                 }
             }
             catch { }

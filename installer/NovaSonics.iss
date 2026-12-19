@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-#define MyAppVersion "1.2.1"
+#define MyAppVersion "1.2.2"
 #endif
 
 [Setup]
@@ -97,14 +97,13 @@ begin
   end;
 end;
 
-function IsDotNet10DesktopInstalled(): Boolean;
+function HasDotNet10InRegistry(const RootKey: Integer): Boolean;
 var
   Names: TArrayOfString;
   I: Integer;
 begin
   Result := False;
-
-  if RegGetValueNames(HKLM64, 'SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App', Names) then
+  if RegGetValueNames(RootKey, 'SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App', Names) then
   begin
     for I := 0 to GetArrayLength(Names) - 1 do
     begin
@@ -114,6 +113,27 @@ begin
         Exit;
       end;
     end;
+  end;
+end;
+
+function IsDotNet10DesktopInstalled(): Boolean;
+var
+  InstallLoc: string;
+begin
+  Result := False;
+
+  // Microsoft's .NET x64 installer writes sharedfx entries under WOW6432Node (HKLM32)
+  if HasDotNet10InRegistry(HKLM32) or HasDotNet10InRegistry(HKLM64) then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  if RegQueryStringValue(HKLM32, 'SOFTWARE\dotnet\Setup\InstalledVersions\x64', 'InstallLocation', InstallLoc) and
+     HasDotNet10DesktopInDir(InstallLoc) then
+  begin
+    Result := True;
+    Exit;
   end;
 
   if HasDotNet10DesktopInDir(ExpandConstant('{commonpf64}\dotnet')) then
@@ -134,8 +154,16 @@ function InitializeSetup(): Boolean;
 var
   ErrorCode: Integer;
 begin
-  if (not WizardSilent()) and (not IsDotNet10DesktopInstalled()) then
+  if not IsDotNet10DesktopInstalled() then
   begin
+    // In silent/in-app upgrades (e.g. v1.1.x -> v1.2.x), abort cleanly before stopping the running app
+    // so a working older installation is never overwritten with an unrunnable binary.
+    if WizardSilent() then
+    begin
+      Result := False;
+      Exit;
+    end;
+
     if MsgBox(
       'NovaSonics requires the .NET 10.0 Desktop Runtime (x64), which was not detected on this PC.' + #13#10 + #13#10 +
       'Click Yes to open the official Microsoft download page now (recommended), or No to continue installing anyway.',

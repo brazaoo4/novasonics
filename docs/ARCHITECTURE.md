@@ -81,7 +81,7 @@ Manages low-level, lock-synchronized (`_ioLock`) USB HID communication with the 
   * Register modifications (Hardware Mic Volume `0x37`, Sidetone `0x39`, Volume Limiter `0x3A`, Auto-Shutoff `0xA3`, Mic Mute LED `0xAE`, 10-Band EQ `0x33`) are coalesced in a `60ms` latest-value-wins queue and sent with `35ms` firmware command spacing directly into the headset's volatile RAM.
   * Dragging sliders produces zero flash wear and cannot queue out-of-order HID backlogs. A single reused debounced timer (`_flashCommitDebounceTimer`, `2500ms`) automatically issues the `0x09` EEPROM commit once user adjustments settle, enforcing the `1500ms` post-flash lockout via `_nextAllowedCommandUtc` without holding `_ioLock` during sleep.
   * An explicit commit method `CommitToFlashAsync()` flushes any coalesced writes and returns whether the `0x09` EEPROM commit succeeded on an online headset.
-  * Clean application exit performs a bounded flush (`<= 1200ms`) of dirty coalesced writes and pending `0x09` EEPROM commits when the headset is online and not suspended, while suspend/disconnect paths cancel immediately.
+  * Clean application exit stops the coalesce timer, waits for any in-flight HID write drain (`_drainIdleEvent`), and performs a cancellation-bounded flush (`<= 1200ms` wait budget) of dirty coalesced writes and pending `0x09` EEPROM commits before `CloseStreams()`/`HidSharpLibrary.ManualShutdown()` run, while suspend/disconnect paths cancel immediately.
 * **Sleep/Wake & USB Disconnect Resilience**:
   * Shares a singleton `SystemPowerMonitor` (Win32 `PowrProf.dll!PowerRegisterSuspendResumeNotification` + `SystemEvents.PowerModeChanged`) with `DeviceSwitchService` to detect both Modern Standby (`S0ix`) and legacy S3 sleep/resume, guarded by a resume generation counter against rapid S0ix wake/suspend bounces.
   * On Suspend: Sets `_isSuspended = true`, cancels any pending `0x09` flash commit timer, and closes all HID streams cleanly so USB hubs suspend without wedging the dongle.
@@ -164,14 +164,14 @@ Routes individual mixer channels (`Game`, `Media`, `Chat`, `Mic`) to specific ph
 Provides autonomous, one-click in-place application updates for both Installed (`Inno Setup`) and Portable (`ZIP`) installations directly from the Settings tab:
 * **Installation Mode Detection**:
   * Detects presence of `unins000.exe` in `AppContext.BaseDirectory` to identify `IsInstalledVersion`.
-  * Exposes `CurrentVersionDisplay` (e.g. `v1.2.1 (Installed)` or `v1.2.1 (Portable)`).
+  * Exposes `CurrentVersionDisplay` (e.g. `v1.2.2 (Installed)` or `v1.2.2 (Portable)`).
 * **GitHub Releases API Query & Origin Validation**:
   * Queries `https://api.github.com/repos/brazaoo4/novasonics/releases/latest` with a 10s timeout and `User-Agent: NovaSonics-Updater`.
-  * Enforces HTTPS GitHub release URLs (`github.com/brazaoo4/novasonics/releases/download/` or GitHub release CDN hosts) for both payload and `SHA256SUMS.txt` assets.
+  * Enforces HTTPS GitHub release URLs (`github.com/brazaoo4/novasonics/releases/download/`) for both payload and `SHA256SUMS.txt` assets, validates every HTTP redirect hop (`AllowAutoRedirect = false`) against GitHub release CDN HTTPS hosts only, and requires both verified assets before advertising `IsUpdateAvailable`.
   * Dynamically selects `*Setup*.exe` (Installed) or `*Portable*.zip` (Portable), displays an amber badge on the Settings tab + tray notification when a newer release is detected at startup.
 * **Verified Download, Cleanup & Dual-Mode Apply Architecture**:
   * Downloads into a randomized per-run `%TEMP%\NovaSonics_Update_<rand>` directory and verifies the payload's SHA-256 digest against `SHA256SUMS.txt` **before** stripping NTFS `Zone.Identifier` or invoking elevated setup/extraction.
-  * **Installed Branch**: Waits for PID exit, runs Inno Setup silently (`/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS`, elevating if under Program Files), prunes removed v1.1.x DLLs via `[InstallDelete]`, checks `.NET 10.0 Desktop Runtime (x64)` in interactive installs, relaunches `NovaSonics.exe`, and deletes the temp workspace.
+  * **Installed Branch**: Waits for PID exit, runs Inno Setup silently (`/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS`, elevating if under Program Files), prunes removed v1.1.x DLLs via `[InstallDelete]`, verifies `.NET 10.0 Desktop Runtime (x64)` via `HKLM32` (`WOW6432Node`) / filesystem paths (aborting silent upgrades cleanly before killing the app if missing, or prompting to download in interactive installs), relaunches `NovaSonics.exe`, and deletes the temp workspace.
   * **Portable Branch**: Extracts to an isolated staging directory, overwrites binaries with AV-lock retries, prunes obsolete `.dll`/`.pdb`/`update.ps1` files not present in the new release, cleans up the workspace, and relaunches `NovaSonics.exe`.
   * Initiates clean application shutdown via `App.ExitApplication()`, disarming tray-minimize cancellation.
 * **Fallback Script**: Standalone `Scripts/update-portable.ps1` bundled inside portable releases enforces `.NET 10` runtime presence, HTTPS origin + `SHA256SUMS.txt` verification, and obsolete DLL cleanup.

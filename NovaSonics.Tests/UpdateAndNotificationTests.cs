@@ -6,17 +6,46 @@ namespace NovaSonics.Tests;
 public sealed class UpdateAndNotificationTests
 {
     [Theory]
-    [InlineData("https://github.com/brazaoo4/novasonics/releases/download/v1.2.0/NovaSonics-Setup-v1.2.0.exe", true)]
-    [InlineData("https://objects.githubusercontent.com/github-production-release-asset/12345", true)]
-    [InlineData("https://release-assets.githubusercontent.com/github-production-release-asset/12345", true)]
-    [InlineData("http://github.com/brazaoo4/novasonics/releases/download/v1.2.0/NovaSonics-Setup-v1.2.0.exe", false)]
-    [InlineData("https://github.com/attacker/novasonics/releases/download/v1.2.0/evil.exe", false)]
-    [InlineData("https://evil.example.com/NovaSonics-Setup-v1.2.0.exe", false)]
+    [InlineData("https://github.com/brazaoo4/novasonics/releases/download/v1.2.1/NovaSonics-Setup-v1.2.1.exe", true)]
+    [InlineData("https://github.com/brazaoo4/novasonics/releases/download/v1.2.1/SHA256SUMS.txt", true)]
+    [InlineData("https://objects.githubusercontent.com/github-production-release-asset/12345", false)]
+    [InlineData("https://release-assets.githubusercontent.com/github-production-release-asset/12345", false)]
+    [InlineData("https://github.com/brazaoo4/novasonics/releases/download/../../attacker/repo/evil.exe", false)]
+    [InlineData("http://github.com/brazaoo4/novasonics/releases/download/v1.2.1/NovaSonics-Setup-v1.2.1.exe", false)]
+    [InlineData("https://github.com/attacker/novasonics/releases/download/v1.2.1/evil.exe", false)]
+    [InlineData("https://evil.example.com/NovaSonics-Setup-v1.2.1.exe", false)]
     [InlineData("", false)]
     [InlineData(null, false)]
-    public void UpdateService_IsAllowedDownloadUrl_EnforcesTrustedHttpsOrigins(string? url, bool expected)
+    public void UpdateService_IsAllowedDownloadUrl_EnforcesRepoReleasePrefix(string? url, bool expected)
     {
         Assert.Equal(expected, UpdateService.IsAllowedDownloadUrl(url));
+    }
+
+    [Theory]
+    [InlineData("https://github.com/brazaoo4/novasonics/releases/download/v1.2.1/NovaSonics-Setup-v1.2.1.exe", true)]
+    [InlineData("https://objects.githubusercontent.com/github-production-release-asset/12345", true)]
+    [InlineData("https://release-assets.githubusercontent.com/github-production-release-asset/12345", true)]
+    [InlineData("http://objects.githubusercontent.com/github-production-release-asset/12345", false)]
+    [InlineData("http://release-assets.githubusercontent.com/github-production-release-asset/12345", false)]
+    [InlineData("https://evil.example.com/NovaSonics-Setup-v1.2.1.exe", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void UpdateService_IsAllowedRedirectUrl_AllowsGitHubCdnHttpsOnly(string? url, bool expected)
+    {
+        Assert.Equal(expected, UpdateService.IsAllowedRedirectUrl(url));
+    }
+
+    [Fact]
+    public void UpdateService_HasVerifiedReleaseAssets_RequiresBothDownloadAndChecksumUrls()
+    {
+        const string validAsset = "https://github.com/brazaoo4/novasonics/releases/download/v1.2.1/NovaSonics-Setup-v1.2.1.exe";
+        const string validSums = "https://github.com/brazaoo4/novasonics/releases/download/v1.2.1/SHA256SUMS.txt";
+
+        Assert.True(UpdateService.HasVerifiedReleaseAssets(validAsset, validSums));
+        Assert.False(UpdateService.HasVerifiedReleaseAssets(validAsset, null));
+        Assert.False(UpdateService.HasVerifiedReleaseAssets(validAsset, string.Empty));
+        Assert.False(UpdateService.HasVerifiedReleaseAssets(validAsset, "https://evil.example.com/SHA256SUMS.txt"));
+        Assert.False(UpdateService.HasVerifiedReleaseAssets("https://evil.example.com/setup.exe", validSums));
     }
 
     [Fact]

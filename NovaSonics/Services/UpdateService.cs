@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -22,14 +23,21 @@ namespace NovaSonics.Services
         private const string ChecksumsAssetName = "SHA256SUMS.txt";
         private const string UserAgent = "NovaSonics-Updater";
         private const int BufferSize = 81920;
+        private const int MaxRedirects = 5;
         private static readonly SearchValues<char> WhitespaceSeparators = SearchValues.Create(' ', '\t');
 
-        private static readonly HttpClient ApiHttpClient = CreateClient(TimeSpan.FromSeconds(10));
-        private static readonly HttpClient DownloadHttpClient = CreateClient(TimeSpan.FromMinutes(10));
+        private static readonly HttpClient ApiHttpClient = CreateClient(TimeSpan.FromSeconds(10), allowAutoRedirect: true);
+        private static readonly HttpClient ChecksumHttpClient = CreateClient(TimeSpan.FromSeconds(15), allowAutoRedirect: false);
+        private static readonly HttpClient DownloadHttpClient = CreateClient(TimeSpan.FromMinutes(10), allowAutoRedirect: false);
 
-        private static HttpClient CreateClient(TimeSpan timeout)
+        private static HttpClient CreateClient(TimeSpan timeout, bool allowAutoRedirect)
         {
-            var client = new HttpClient { Timeout = timeout };
+            var handler = new SocketsHttpHandler
+            {
+                AllowAutoRedirect = allowAutoRedirect,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+            };
+            var client = new HttpClient(handler, disposeHandler: true) { Timeout = timeout };
             client.DefaultRequestHeaders.Add("User-Agent", UserAgent);
             return client;
         }
@@ -49,13 +57,80 @@ namespace NovaSonics.Services
                 return false;
             }
 
-            if (string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+            return string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
+                   uri.AbsolutePath.StartsWith(AllowedRepoDownloadPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsAllowedRedirectUrl(string? url)
+        {
+            if (IsAllowedDownloadUrl(url))
             {
-                return uri.AbsolutePath.StartsWith(AllowedRepoDownloadPrefix, StringComparison.OrdinalIgnoreCase);
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            {
+                return false;
+            }
+
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
             }
 
             return string.Equals(uri.Host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(uri.Host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool HasVerifiedReleaseAssets(string? downloadUrl, string? checksumUrl) =>
+            IsAllowedDownloadUrl(downloadUrl) && IsAllowedDownloadUrl(checksumUrl);
+
+        private static bool IsRedirectStatusCode(HttpStatusCode statusCode) =>
+            statusCode is HttpStatusCode.MovedPermanently
+                or HttpStatusCode.Found
+                or HttpStatusCode.SeeOther
+                or HttpStatusCode.TemporaryRedirect
+                or HttpStatusCode.PermanentRedirect;
+
+        private static async Task<HttpResponseMessage> GetWithValidatedRedirectsAsync(
+            HttpClient client,
+            string initialUrl,
+            HttpCompletionOption completionOption,
+            CancellationToken cancellationToken)
+        {
+            if (!IsAllowedDownloadUrl(initialUrl) || !Uri.TryCreate(initialUrl, UriKind.Absolute, out var currentUri))
+            {
+                throw new InvalidOperationException("Untrusted or missing update download URL.");
+            }
+
+            for (int hop = 0; hop <= MaxRedirects; hop++)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
+                var response = await client.SendAsync(request, completionOption, cancellationToken);
+
+                if (!IsRedirectStatusCode(response.StatusCode))
+                {
+                    return response;
+                }
+
+                var location = response.Headers.Location;
+                response.Dispose();
+
+                if (location == null)
+                {
+                    throw new InvalidOperationException("Update redirect response is missing a Location header.");
+                }
+
+                var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                if (!IsAllowedRedirectUrl(nextUri.AbsoluteUri))
+                {
+                    throw new InvalidOperationException("Untrusted or insecure update redirect target.");
+                }
+
+                currentUri = nextUri;
+            }
+
+            throw new InvalidOperationException("Too many redirects while downloading update.");
         }
 
         internal static string? TryFindExpectedSha256(string sha256SumsContent, string assetFileName)
@@ -177,13 +252,16 @@ namespace NovaSonics.Services
                     }
                 }
 
+                bool hasTrustedDownload = IsAllowedDownloadUrl(selectedDownloadUrl);
+                bool hasTrustedChecksum = IsAllowedDownloadUrl(checksumUrl);
+
                 return new UpdateInfoModel
                 {
-                    IsUpdateAvailable = isNewer && IsAllowedDownloadUrl(selectedDownloadUrl),
+                    IsUpdateAvailable = isNewer && HasVerifiedReleaseAssets(selectedDownloadUrl, checksumUrl),
                     LatestVersion = remoteVersion.ToString(3),
                     ReleaseUrl = htmlUrl,
-                    DownloadUrl = IsAllowedDownloadUrl(selectedDownloadUrl) ? selectedDownloadUrl! : string.Empty,
-                    ChecksumUrl = IsAllowedDownloadUrl(checksumUrl) ? checksumUrl! : string.Empty,
+                    DownloadUrl = hasTrustedDownload ? selectedDownloadUrl! : string.Empty,
+                    ChecksumUrl = hasTrustedChecksum ? checksumUrl! : string.Empty,
                     AssetName = selectedAssetName ?? string.Empty,
                     ReleaseNotes = body
                 };
@@ -222,9 +300,9 @@ namespace NovaSonics.Services
 
             try
             {
-                // 1. Fetch release SHA256SUMS.txt before trusting the payload
+                // 1. Fetch release SHA256SUMS.txt before trusting the payload (with strict redirect validation)
                 string sumsContent;
-                using (var sumsResp = await ApiHttpClient.GetAsync(updateInfo.ChecksumUrl, cancellationToken))
+                using (var sumsResp = await GetWithValidatedRedirectsAsync(ChecksumHttpClient, updateInfo.ChecksumUrl, HttpCompletionOption.ResponseContentRead, cancellationToken))
                 {
                     sumsResp.EnsureSuccessStatusCode();
                     sumsContent = await sumsResp.Content.ReadAsStringAsync(cancellationToken);
@@ -236,8 +314,8 @@ namespace NovaSonics.Services
                     throw new InvalidDataException($"No SHA-256 checksum entry found for {assetName} in {ChecksumsAssetName}.");
                 }
 
-                // 2. Stream asset with progress reporting using Memory<byte> overloads
-                using (var response = await DownloadHttpClient.GetAsync(updateInfo.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
+                // 2. Stream asset with progress reporting using Memory<byte> overloads (with strict redirect validation)
+                using (var response = await GetWithValidatedRedirectsAsync(DownloadHttpClient, updateInfo.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
                 {
                     response.EnsureSuccessStatusCode();
 

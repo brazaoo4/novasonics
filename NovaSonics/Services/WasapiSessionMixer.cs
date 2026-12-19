@@ -585,28 +585,42 @@ namespace NovaSonics.Services
             var enumerator = _enumerator;
             if (enumerator == null) return;
 
-            MMDevice? oldCapture = null;
+            MMDevice? deviceToDispose = null;
             lock (_sessionLock)
             {
                 if (_disposed) return;
-                oldCapture = _defaultCaptureDevice;
-                _defaultCaptureDevice = CoreAudioHelper.GetDefaultCaptureEndpoint(enumerator);
-                try { _defaultCaptureDeviceId = _defaultCaptureDevice?.ID ?? string.Empty; } catch { _defaultCaptureDeviceId = string.Empty; }
+                var newCapture = CoreAudioHelper.GetDefaultCaptureEndpoint(enumerator);
+                string newCapId;
+                try { newCapId = newCapture?.ID ?? string.Empty; } catch { newCapId = string.Empty; }
 
-                if (_defaultCaptureDevice != null)
+                // Skip tearing down and overwriting volume when the resolved default Multimedia/Console mic did not change
+                // (e.g. only Role.Communications changed to a different capture device).
+                if (newCapture != null && _defaultCaptureDevice != null &&
+                    string.Equals(newCapId, _defaultCaptureDeviceId, StringComparison.OrdinalIgnoreCase))
                 {
-                    try
+                    deviceToDispose = newCapture;
+                }
+                else
+                {
+                    deviceToDispose = _defaultCaptureDevice;
+                    _defaultCaptureDevice = newCapture;
+                    _defaultCaptureDeviceId = newCapId;
+
+                    if (_defaultCaptureDevice != null)
                     {
-                        _defaultCaptureDevice.AudioEndpointVolume.MasterVolumeLevelScalar = Math.Clamp(_micVolume, 0f, 1f);
-                        _defaultCaptureDevice.AudioEndpointVolume.Mute = _micMuted;
+                        try
+                        {
+                            _defaultCaptureDevice.AudioEndpointVolume.MasterVolumeLevelScalar = Math.Clamp(_micVolume, 0f, 1f);
+                            _defaultCaptureDevice.AudioEndpointVolume.Mute = _micMuted;
+                        }
+                        catch { }
                     }
-                    catch { }
                 }
             }
 
-            if (oldCapture != null)
+            if (deviceToDispose != null)
             {
-                Task.Run(() => { try { oldCapture.Dispose(); } catch { } });
+                Task.Run(() => { try { deviceToDispose.Dispose(); } catch { } });
             }
         }
 

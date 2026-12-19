@@ -82,24 +82,51 @@ function Test-AllowedDownloadUrl {
     try {
         $uri = [Uri]$Url
         if ($uri.Scheme -ne 'https') { return $false }
-        if ($uri.Host -ieq 'github.com') {
-            return $uri.AbsolutePath.StartsWith('/brazaoo4/novasonics/releases/download/', [StringComparison]::OrdinalIgnoreCase)
-        }
-        return ($uri.Host -ieq 'objects.githubusercontent.com' -or $uri.Host -ieq 'release-assets.githubusercontent.com')
+        return ($uri.Host -ieq 'github.com') -and
+               $uri.AbsolutePath.StartsWith('/brazaoo4/novasonics/releases/download/', [StringComparison]::OrdinalIgnoreCase)
     } catch {
         return $false
     }
 }
 
 function Test-DotNet10DesktopRuntime {
-    $dirs = @(
-        "$env:ProgramFiles\dotnet\shared\Microsoft.WindowsDesktop.App",
-        "$env:USERPROFILE\.dotnet\shared\Microsoft.WindowsDesktop.App"
+    $regPaths = @(
+        "HKLM:\SOFTWARE\WOW6432Node\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App",
+        "HKLM:\SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App"
     )
+    foreach ($regPath in $regPaths) {
+        if (Test-Path $regPath) {
+            try {
+                $props = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
+                if ($props) {
+                    foreach ($p in $props.PSObject.Properties) {
+                        if ($p.Name -like '10.*') { return $true }
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    $dirs = @()
+    try {
+        $installLoc = (Get-ItemProperty -Path "HKLM:\SOFTWARE\WOW6432Node\dotnet\Setup\InstalledVersions\x64" -Name "InstallLocation" -ErrorAction SilentlyContinue).InstallLocation
+        if (-not [string]::IsNullOrWhiteSpace($installLoc)) {
+            $dirs += (Join-Path $installLoc "shared\Microsoft.WindowsDesktop.App")
+        }
+    } catch {}
+
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramW6432)) {
+        $dirs += "$env:ProgramW6432\dotnet\shared\Microsoft.WindowsDesktop.App"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $dirs += "$env:ProgramFiles\dotnet\shared\Microsoft.WindowsDesktop.App"
+    }
+    $dirs += "$env:USERPROFILE\.dotnet\shared\Microsoft.WindowsDesktop.App"
     if (-not [string]::IsNullOrWhiteSpace($env:DOTNET_ROOT)) {
         $dirs += (Join-Path $env:DOTNET_ROOT "shared\Microsoft.WindowsDesktop.App")
     }
-    foreach ($dir in $dirs) {
+
+    foreach ($dir in ($dirs | Select-Object -Unique)) {
         if ((Test-Path $dir) -and (Get-ChildItem -Path $dir -Directory -Filter "10.*" -ErrorAction SilentlyContinue)) {
             return $true
         }
@@ -146,7 +173,7 @@ $tempSumsPath = Join-Path $workDir "SHA256SUMS.txt"
 
 try {
     Write-Host "`nFetching SHA256SUMS.txt..." -ForegroundColor Gray
-    Invoke-WebRequest -Uri $sumsUrl -OutFile $tempSumsPath -UserAgent "NovaSonics-Updater"
+    Invoke-WebRequest -Uri $sumsUrl -OutFile $tempSumsPath -UserAgent "NovaSonics-Updater" -UseBasicParsing
 
     $expectedHash = $null
     foreach ($line in (Get-Content -Path $tempSumsPath)) {
@@ -165,7 +192,7 @@ try {
 
     Write-Host "Downloading: $zipFileName" -ForegroundColor Cyan
     Write-Host "URL: $downloadUrl" -ForegroundColor Gray
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZipPath -UserAgent "NovaSonics-Updater"
+    Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZipPath -UserAgent "NovaSonics-Updater" -UseBasicParsing
 
     $actualHash = (Get-FileHash -Path $tempZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualHash -ne $expectedHash) {
@@ -175,13 +202,21 @@ try {
 
     # Remove Zone.Identifier only after SHA-256 verification succeeds
     try {
-        Remove-Item -Path "$tempZipPath:Zone.Identifier" -Force -ErrorAction SilentlyContinue
+        Unblock-File -Path $tempZipPath -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath "${tempZipPath}:Zone.Identifier" -Force -ErrorAction SilentlyContinue
     } catch {}
 
-    # 4. Stop running NovaSonics process
+    # 4. Stop running NovaSonics process (try graceful close first so config/EEPROM can flush)
     Get-Process -Name NovaSonics -ErrorAction SilentlyContinue | ForEach-Object {
         Write-Host "Stopping running NovaSonics process (PID: $($_.Id))..." -ForegroundColor Yellow
-        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        try {
+            if ($_.CloseMainWindow()) {
+                $_.WaitForExit(2000) | Out-Null
+            }
+        } catch {}
+        if (-not $_.HasExited) {
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        }
     }
     Start-Sleep -Milliseconds 500
 

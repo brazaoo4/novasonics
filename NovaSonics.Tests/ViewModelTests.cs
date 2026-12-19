@@ -51,6 +51,7 @@ public sealed class ViewModelTests
     {
         public HeadsetStatusModel Status { get; } = new();
         public float[]? LastEqBands { get; private set; }
+        public int? LastMicVolumeLevel { get; private set; }
         public int CommitCalls { get; private set; }
         public int MicResetCalls { get; private set; }
         public bool CommitResult { get; set; } = true;
@@ -58,7 +59,9 @@ public sealed class ViewModelTests
         public event EventHandler<HeadsetStatusModel>? StatusUpdated { add { } remove { } }
         public event EventHandler<float>? ChatMixChanged { add { } remove { } }
         public event EventHandler<bool>? PowerStateChanged { add { } remove { } }
-        public event EventHandler? SettingsSyncedFromDevice { add { } remove { } }
+        public event EventHandler? SettingsSyncedFromDevice;
+
+        public void RaiseSettingsSynced() => SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
 
         public void Start() { }
         public void Stop() { }
@@ -66,7 +69,11 @@ public sealed class ViewModelTests
         public Task SetSidetoneAsync(int level) => Task.CompletedTask;
         public Task SetInactiveTimerAsync(int minutes) => Task.CompletedTask;
         public Task SetMicMuteBrightnessAsync(int level) => Task.CompletedTask;
-        public Task SetMicVolumeLevelAsync(int level) => Task.CompletedTask;
+        public Task SetMicVolumeLevelAsync(int level)
+        {
+            LastMicVolumeLevel = level;
+            return Task.CompletedTask;
+        }
         public Task SetVolumeLimiterAsync(bool enabled) => Task.CompletedTask;
 
         public Task SetEqualizerBandsAsync(float[] bands)
@@ -143,11 +150,24 @@ public sealed class ViewModelTests
         public void Dispose() { }
     }
 
+    private sealed class FakeStartupService : IStartupService
+    {
+        public bool Enabled { get; set; }
+        public int SetCalls { get; private set; }
+
+        public bool IsEnabled() => Enabled;
+        public void SetEnabled(bool enabled)
+        {
+            Enabled = enabled;
+            SetCalls++;
+        }
+    }
+
     private sealed class FakeUpdateService : IUpdateService
     {
-        public Version CurrentVersion { get; } = new(1, 2, 0);
+        public Version CurrentVersion { get; } = new(1, 2, 2);
         public bool IsInstalledVersion => true;
-        public string CurrentVersionDisplay => "v1.2.0 (Installed)";
+        public string CurrentVersionDisplay => "v1.2.2 (Installed)";
         public Task<UpdateInfoModel?> CheckForUpdateAsync(CancellationToken cancellationToken = default) => Task.FromResult<UpdateInfoModel?>(null);
         public Task DownloadAndApplyUpdateAsync(UpdateInfoModel updateInfo, IProgress<double>? progress = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
@@ -222,23 +242,77 @@ public sealed class ViewModelTests
     }
 
     [Fact]
+    public async Task DeviceManagerViewModel_CleanVolumeMixer_FlushesRoutingAndPurgesStaleEntries()
+    {
+        using var cfg = new FakeConfigService();
+        using var deviceSvc = new FakeDeviceSwitchService();
+        var notif = new FakeNotificationService();
+        using var routing = new FakeRoutingService();
+
+        var vm = new DeviceManagerViewModel(deviceSvc, cfg, notif, routing);
+        await vm.CleanVolumeMixerAsync();
+
+        Assert.Equal(1, routing.ClearAllCount);
+        Assert.Equal(1, routing.FlushCount);
+        Assert.Single(notif.CustomToasts);
+        Assert.Contains("2", notif.CustomToasts[0].Message);
+    }
+
+    [Fact]
+    public async Task DeviceManagerViewModel_SetDefault_PromotesPriorityAndSwitchesDevice()
+    {
+        using var cfg = new FakeConfigService();
+        using var deviceSvc = new FakeDeviceSwitchService();
+        var notif = new FakeNotificationService();
+        using var routing = new FakeRoutingService();
+
+        var devA = new AudioDeviceModel { Id = "a", Name = "Headset", IsOnline = true, IsDefault = true, PriorityOrder = 0 };
+        var devB = new AudioDeviceModel { Id = "b", Name = "Speakers", IsOnline = true, IsDefault = false, PriorityOrder = 1 };
+        deviceSvc.PlaybackDevices.Add(devA);
+        deviceSvc.PlaybackDevices.Add(devB);
+        deviceSvc.CurrentDefaultDevice = devA;
+
+        var vm = new DeviceManagerViewModel(deviceSvc, cfg, notif, routing);
+        vm.SetDefault(devB);
+
+        Assert.Equal("Speakers", vm.PriorityDevices[0].Name);
+        Assert.Equal("Speakers", cfg.Config.PriorityDevices[0]);
+
+        // SetDefault dispatches SwitchToDevice on a background task; wait briefly for completion
+        for (int i = 0; i < 40 && deviceSvc.SwitchedDeviceIds.Count == 0; i++)
+        {
+            await Task.Delay(25);
+        }
+        Assert.Contains("b", deviceSvc.SwitchedDeviceIds);
+    }
+
+    [Fact]
     public void HardwareViewModel_DecouplesTrayFromStartup_And_ReportsHotkeyConflicts()
     {
         using var cfg = new FakeConfigService();
         using var headset = new FakeHeadsetService();
         var notif = new FakeNotificationService();
         var updater = new FakeUpdateService();
+        var startup = new FakeStartupService { Enabled = false };
 
         cfg.Config.LaunchAtStartup = false;
         cfg.Config.StartMinimizedToTray = true;
         cfg.Config.GlobalHotkeysEnabled = true;
 
-        var vm = new HardwareViewModel(headset, cfg, notif, updater);
+        var vm = new HardwareViewModel(headset, cfg, notif, updater, startup);
 
-        // Toggling minimize-to-tray must not change LaunchAtStartup
+        // Toggling minimize-to-tray must not change LaunchAtStartup or touch startup registry service
         vm.StartMinimizedToTray = false;
         Assert.False(vm.LaunchAtStartup);
         Assert.False(cfg.Config.LaunchAtStartup);
+        Assert.Equal(0, startup.SetCalls);
+
+        // Toggling LaunchAtStartup independently updates startup service and config
+        vm.LaunchAtStartup = true;
+        Assert.True(startup.Enabled);
+        Assert.Equal(1, startup.SetCalls);
+        Assert.True(cfg.Config.LaunchAtStartup);
+        Assert.False(vm.StartMinimizedToTray);
 
         // Toggling global hotkeys notifies MainWindow via IConfigService
         vm.GlobalHotkeysEnabled = false;
@@ -255,5 +329,33 @@ public sealed class ViewModelTests
         // SyncHardwareMicVolumeFromReset clamps 0 -> 1
         vm.SyncHardwareMicVolumeFromReset(0);
         Assert.Equal(1, vm.HardwareMicVolume);
+    }
+
+    [Fact]
+    public void HardwareViewModel_SettingsSyncedFromDevice_ClampsOfflineZeroAndHealsOnlineZero()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        var notif = new FakeNotificationService();
+        var updater = new FakeUpdateService();
+        var startup = new FakeStartupService();
+
+        cfg.Config.HardwareMicVolume = 6;
+        var vm = new HardwareViewModel(headset, cfg, notif, updater, startup);
+
+        // Offline headset reporting 0 must clamp to 1 (matching Slider Minimum="1") without issuing HID writes
+        headset.Status.IsHeadsetOnline = false;
+        headset.Status.MicVolumeLevel = 0;
+        headset.RaiseSettingsSynced();
+        Assert.Equal(1, vm.HardwareMicVolume);
+        Assert.Null(headset.LastMicVolumeLevel);
+
+        // Online headset reporting 0 heals back to saved config value and writes it to HID
+        cfg.Config.HardwareMicVolume = 6;
+        headset.Status.IsHeadsetOnline = true;
+        headset.Status.MicVolumeLevel = 0;
+        headset.RaiseSettingsSynced();
+        Assert.Equal(6, vm.HardwareMicVolume);
+        Assert.Equal(6, headset.LastMicVolumeLevel);
     }
 }

@@ -95,22 +95,34 @@ namespace NovaSonics.ViewModels
         [RelayCommand]
         public void CleanVolumeMixer()
         {
-            Task.Run(async () =>
-            {
-                if (_routingService != null)
-                {
-                    _routingService.ClearAllPersistedEndpoints();
-                    await _routingService.FlushAsync();
-                }
-                else
-                {
-                    AudioPolicyConfigInterop.ClearAllPersistedEndpoints();
-                }
+            _ = CleanVolumeMixerAsync();
+        }
 
-                int purged = _deviceService.PurgeStalePropertyStoreKeys();
-                _notificationService?.ShowCustomToast("Volume Mixer Cleaned", $"Purged {purged} duplicate / ghost audio entries from Windows and reset per-app routing.");
-                _deviceService.RefreshDevices();
-            });
+        internal async Task CleanVolumeMixerAsync()
+        {
+            try
+            {
+                await Task.Run(async () =>
+                {
+                    if (_routingService != null)
+                    {
+                        _routingService.ClearAllPersistedEndpoints();
+                        await _routingService.FlushAsync();
+                    }
+                    else
+                    {
+                        AudioPolicyConfigInterop.ClearAllPersistedEndpoints();
+                    }
+
+                    int purged = _deviceService.PurgeStalePropertyStoreKeys();
+                    _notificationService?.ShowCustomToast("Volume Mixer Cleaned", $"Purged {purged} duplicate / ghost audio entries from Windows and reset per-app routing.");
+                    _deviceService.RefreshDevices();
+                });
+            }
+            catch (Exception ex)
+            {
+                App.LogCrash("CleanVolumeMixer", ex);
+            }
         }
 
         public void RefreshLists()

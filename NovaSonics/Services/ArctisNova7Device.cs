@@ -74,6 +74,8 @@ namespace NovaSonics.Services
         private TaskCompletionSource<bool>? _pendingWriteFlushTcs;
         private System.Threading.Timer? _writeCoalesceTimer;
         private int _isDrainingWrites;
+        private readonly ManualResetEventSlim _drainIdleEvent = new(initialState: true);
+        private volatile bool _isStopping;
 
         // Cached SteelSeriesEngine process presence check (avoids full OS process snapshots on rapid calls)
         private DateTime _lastGgCheckUtc = DateTime.MinValue;
@@ -108,6 +110,7 @@ namespace NovaSonics.Services
         public void Start()
         {
             if (_cts != null) return;
+            _isStopping = false;
             _cts = new CancellationTokenSource();
             _pollWakeEvent = new AutoResetEvent(false);
 
@@ -283,37 +286,67 @@ namespace NovaSonics.Services
 
         private void FlushPendingWritesAndCommitOnExit()
         {
-            if (_isSuspended || !Status.IsHeadsetOnline || _commandStream == null || IsSteelSeriesEngineRunning())
+            _isStopping = true;
+
+            // Stop coalesce timer so no new background drains race with exit teardown
+            lock (_writeQueueLock)
+            {
+                try { _writeCoalesceTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+            }
+
+            if (_isSuspended || !Status.IsHeadsetOnline || IsSteelSeriesEngineRunning())
             {
                 return;
             }
 
+            bool hasStream;
+            lock (_ioLock)
+            {
+                hasStream = _commandStream != null;
+            }
+            if (!hasStream)
+            {
+                return;
+            }
+
+            bool isDrainActive = Volatile.Read(ref _isDrainingWrites) != 0;
             bool hasPendingWrites;
             lock (_writeQueueLock)
             {
                 hasPendingWrites = _pendingRegisterWrites.Count > 0 || _pendingEqBands != null;
             }
 
-            if (!hasPendingWrites && !_hasPendingFlashCommit)
+            if (!isDrainActive && !hasPendingWrites && !_hasPendingFlashCommit)
             {
                 return;
             }
 
             try
             {
+                using var flushCts = new CancellationTokenSource(1200);
+                var token = flushCts.Token;
+
                 var flushTask = Task.Run(() =>
                 {
-                    if (hasPendingWrites)
-                    {
-                        DrainPendingWrites();
-                    }
-                    if (_hasPendingFlashCommit)
+                    // Wait for any already in-flight drain before inspecting queues or flash dirty state
+                    try { _drainIdleEvent.Wait(token); }
+                    catch (OperationCanceledException) { return; }
+
+                    DrainPendingWrites(token);
+
+                    if (_hasPendingFlashCommit && !token.IsCancellationRequested)
                     {
                         CancelPendingFlashCommit(disposeTimer: false);
-                        _ = CommitToFlashInternalAsync().GetAwaiter().GetResult();
+                        _ = CommitToFlashCore(token);
                     }
                 });
-                _ = flushTask.Wait(1200);
+
+                // Wait for bounded flush + any in-flight HID write to complete before CloseStreams/ManualShutdown
+                if (!flushTask.Wait(1800))
+                {
+                    flushCts.Cancel();
+                    _ = flushTask.Wait(600);
+                }
             }
             catch { }
         }
@@ -435,25 +468,34 @@ namespace NovaSonics.Services
             }
         }
 
-        private void WaitCommandSpacingLocked()
+        private bool WaitCommandSpacingLocked(CancellationToken cancelToken = default)
         {
+            if (cancelToken.IsCancellationRequested) return false;
             var now = DateTime.UtcNow;
             if (now < _nextAllowedCommandUtc)
             {
                 int waitMs = Math.Min((int)Math.Ceiling((_nextAllowedCommandUtc - now).TotalMilliseconds), FlashSaveBlockMs + 250);
                 if (waitMs > 0)
                 {
-                    var cts = _cts;
-                    if (cts != null)
+                    if (cancelToken.CanBeCanceled)
                     {
-                        try { cts.Token.WaitHandle.WaitOne(waitMs); } catch { }
+                        try { cancelToken.WaitHandle.WaitOne(waitMs); } catch { }
                     }
                     else
                     {
-                        Thread.Sleep(waitMs);
+                        var cts = _cts;
+                        if (cts != null)
+                        {
+                            try { cts.Token.WaitHandle.WaitOne(waitMs); } catch { }
+                        }
+                        else
+                        {
+                            Thread.Sleep(waitMs);
+                        }
                     }
                 }
             }
+            return !cancelToken.IsCancellationRequested;
         }
 
         private static string GetProductNameSafe(HidDevice dev)
@@ -1036,7 +1078,7 @@ namespace NovaSonics.Services
             }
         }
 
-        private bool SendWriteRegister(byte commandId, params byte[] args)
+        private bool SendWriteRegister(byte commandId, byte arg, CancellationToken cancelToken = default)
         {
             bool fatalError = false;
             try
@@ -1044,20 +1086,17 @@ namespace NovaSonics.Services
                 lock (_ioLock)
                 {
                     var cmdStream = _commandStream;
-                    if (_isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return false;
+                    if (cancelToken.IsCancellationRequested || _isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return false;
 
                     try
                     {
-                        WaitCommandSpacingLocked();
+                        if (!WaitCommandSpacingLocked(cancelToken)) return false;
                         if (_isSuspended || _commandStream == null || !Status.IsHeadsetOnline) return false;
 
                         byte[] packet = new byte[65];
                         packet[0] = 0x00;
                         packet[1] = commandId;
-                        for (int i = 0; i < args.Length && (i + 2) < 65; i++)
-                        {
-                            packet[i + 2] = args[i];
-                        }
+                        packet[2] = arg;
 
                         cmdStream.Write(packet, 0, packet.Length);
                         _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
@@ -1116,13 +1155,16 @@ namespace NovaSonics.Services
             return tcs.Task;
         }
 
-        private void DrainPendingWrites()
+        private void DrainPendingWrites() => DrainPendingWrites(CancellationToken.None);
+
+        private void DrainPendingWrites(CancellationToken cancelToken)
         {
             if (Interlocked.CompareExchange(ref _isDrainingWrites, 1, 0) != 0) return;
+            _drainIdleEvent.Reset();
 
             try
             {
-                while (true)
+                while (!cancelToken.IsCancellationRequested)
                 {
                     List<KeyValuePair<byte, byte>> regBatch;
                     float[]? eqBatch;
@@ -1149,15 +1191,16 @@ namespace NovaSonics.Services
                     bool anyWritten = false;
                     foreach (var kv in regBatch)
                     {
-                        if (SendWriteRegister(kv.Key, kv.Value))
+                        if (cancelToken.IsCancellationRequested) break;
+                        if (SendWriteRegister(kv.Key, kv.Value, cancelToken))
                         {
                             anyWritten = true;
                         }
                     }
 
-                    if (eqBatch != null)
+                    if (eqBatch != null && !cancelToken.IsCancellationRequested)
                     {
-                        if (WriteEqualizerBandsInternal(eqBatch))
+                        if (WriteEqualizerBandsInternal(eqBatch, cancelToken))
                         {
                             anyWritten = true;
                         }
@@ -1174,16 +1217,20 @@ namespace NovaSonics.Services
             finally
             {
                 Interlocked.Exchange(ref _isDrainingWrites, 0);
+                _drainIdleEvent.Set();
 
                 // Check if new writes arrived right as we released the drain gate
-                bool hasMore;
-                lock (_writeQueueLock)
+                if (!_isStopping && !cancelToken.IsCancellationRequested)
                 {
-                    hasMore = _pendingRegisterWrites.Count > 0 || _pendingEqBands != null;
-                }
-                if (hasMore)
-                {
-                    try { _writeCoalesceTimer?.Change(0, Timeout.Infinite); } catch { }
+                    bool hasMore;
+                    lock (_writeQueueLock)
+                    {
+                        hasMore = _pendingRegisterWrites.Count > 0 || _pendingEqBands != null;
+                    }
+                    if (hasMore)
+                    {
+                        try { _writeCoalesceTimer?.Change(0, Timeout.Infinite); } catch { }
+                    }
                 }
             }
         }
@@ -1192,6 +1239,7 @@ namespace NovaSonics.Services
         {
             if (_isSuspended || !Status.IsHeadsetOnline) return;
             _hasPendingFlashCommit = true;
+            if (_isStopping) return;
             lock (_flashTimerLock)
             {
                 try { _flashCommitDebounceTimer?.Change(FlashCommitDebounceMs, Timeout.Infinite); } catch { }
@@ -1201,56 +1249,59 @@ namespace NovaSonics.Services
         public async Task<bool> CommitToFlashAsync()
         {
             CancelPendingFlashCommit(disposeTimer: false);
-            // Flush any coalesced EQ/register writes immediately before committing EEPROM
-            await Task.Run(DrainPendingWrites);
+            // Wait for any in-flight drain and flush coalesced EQ/register writes immediately before committing EEPROM
+            await Task.Run(() =>
+            {
+                try { _drainIdleEvent.Wait(1500); } catch { }
+                DrainPendingWrites();
+            });
             return await CommitToFlashInternalAsync();
         }
 
-        private Task<bool> CommitToFlashInternalAsync()
+        private Task<bool> CommitToFlashInternalAsync() => Task.Run(() => CommitToFlashCore(CancellationToken.None));
+
+        private bool CommitToFlashCore(CancellationToken cancelToken)
         {
             _hasPendingFlashCommit = false;
-            return Task.Run(() =>
+            bool fatalError = false;
+            bool committed = false;
+            try
             {
-                bool fatalError = false;
-                bool committed = false;
-                try
+                if (cancelToken.IsCancellationRequested || _isSuspended || !Status.IsHeadsetOnline || IsSteelSeriesEngineRunning()) return false;
+
+                lock (_ioLock)
                 {
-                    if (_isSuspended || !Status.IsHeadsetOnline || IsSteelSeriesEngineRunning()) return false;
+                    var cmdStream = _commandStream;
+                    if (cancelToken.IsCancellationRequested || _isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return false;
 
-                    lock (_ioLock)
+                    try
                     {
-                        var cmdStream = _commandStream;
-                        if (_isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return false;
+                        if (!WaitCommandSpacingLocked(cancelToken)) return false;
+                        if (_isSuspended || _commandStream == null || !Status.IsHeadsetOnline) return false;
 
-                        try
-                        {
-                            WaitCommandSpacingLocked();
-                            if (_isSuspended || _commandStream == null || !Status.IsHeadsetOnline) return false;
-
-                            byte[] savePacket = new byte[65];
-                            savePacket[0] = 0x00;
-                            savePacket[1] = 0x09;
-                            cmdStream.Write(savePacket, 0, savePacket.Length);
-                            // Enforce 1600ms firmware lockout via _nextAllowedCommandUtc without holding _ioLock during sleep
-                            _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(FlashSaveBlockMs + 100);
-                            committed = true;
-                        }
-                        catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is UnauthorizedAccessException)
-                        {
-                            fatalError = true;
-                        }
-                        catch { }
+                        byte[] savePacket = new byte[65];
+                        savePacket[0] = 0x00;
+                        savePacket[1] = 0x09;
+                        cmdStream.Write(savePacket, 0, savePacket.Length);
+                        // Enforce 1600ms firmware lockout via _nextAllowedCommandUtc without holding _ioLock during sleep
+                        _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(FlashSaveBlockMs + 100);
+                        committed = true;
                     }
+                    catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is UnauthorizedAccessException)
+                    {
+                        fatalError = true;
+                    }
+                    catch { }
                 }
-                finally
+            }
+            finally
+            {
+                if (fatalError)
                 {
-                    if (fatalError)
-                    {
-                        HandleFatalStreamError();
-                    }
+                    HandleFatalStreamError();
                 }
-                return committed;
-            });
+            }
+            return committed;
         }
 
         public Task SetSidetoneAsync(int level)
@@ -1350,37 +1401,39 @@ namespace NovaSonics.Services
             return bandPkt;
         }
 
-        private void WriteGen2PeqLocked(
+        private bool WriteGen2PeqLocked(
             HidStream cmdStream,
             byte connectionType,
             byte presetSlot,
             string presetName,
             ushort[] freqs,
             byte[] filterTypes,
-            float[] gainsDb)
+            float[] gainsDb,
+            CancellationToken cancelToken = default)
         {
             // Packet 1: 0xA7 preset name
-            WaitCommandSpacingLocked();
+            if (!WaitCommandSpacingLocked(cancelToken)) return false;
             byte[] namePkt = BuildGen2PresetNamePacket(connectionType, presetSlot, presetName);
             cmdStream.Write(namePkt, 0, namePkt.Length);
             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
 
             // Packet 2: 0x33 PEQ 10 bands (60 bytes payload: uint16 freq LE, uint8 type, int8 gain*10, uint16 Q=1414 LE)
-            WaitCommandSpacingLocked();
+            if (!WaitCommandSpacingLocked(cancelToken)) return false;
             byte[] bandPkt = BuildGen2PeqPacket(connectionType, freqs, filterTypes, gainsDb);
             cmdStream.Write(bandPkt, 0, bandPkt.Length);
             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
 
             // Packet 3: 0x27 update_complete trigger (DSP reconfiguration)
-            WaitCommandSpacingLocked();
+            if (!WaitCommandSpacingLocked(cancelToken)) return false;
             byte[] updatePkt = new byte[65];
             updatePkt[0] = 0x00;
             updatePkt[1] = 0x27;
             cmdStream.Write(updatePkt, 0, updatePkt.Length);
             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
+            return true;
         }
 
-        private bool WriteEqualizerBandsInternal(float[] bands)
+        private bool WriteEqualizerBandsInternal(float[] bands, CancellationToken cancelToken = default)
         {
             bool fatalError = false;
             try
@@ -1388,14 +1441,14 @@ namespace NovaSonics.Services
                 lock (_ioLock)
                 {
                     var cmdStream = _commandStream;
-                    if (_isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return false;
+                    if (cancelToken.IsCancellationRequested || _isSuspended || cmdStream == null || !Status.IsHeadsetOnline) return false;
 
                     try
                     {
                         if (LegacyBatteryScalePids.Contains(_activePid))
                         {
                             // Gen 1 (0x2202, 0x2206, 0x220A, etc.): 10-byte Graphic EQ (-10..+10 dB -> 0..40)
-                            WaitCommandSpacingLocked();
+                            if (!WaitCommandSpacingLocked(cancelToken)) return false;
                             byte[] packet = BuildGen1EqPacket(bands);
                             cmdStream.Write(packet, 0, packet.Length);
                             _nextAllowedCommandUtc = DateTime.UtcNow.AddMilliseconds(CommandSpacingMs);
@@ -1404,8 +1457,7 @@ namespace NovaSonics.Services
 
                         ushort[] freqs = { 32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
                         byte[] filterTypes = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
-                        WriteGen2PeqLocked(cmdStream, 0x00, 0x01, "Custom", freqs, filterTypes, bands);
-                        return true;
+                        return WriteGen2PeqLocked(cmdStream, 0x00, 0x01, "Custom", freqs, filterTypes, bands, cancelToken);
                     }
                     catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is UnauthorizedAccessException)
                     {
@@ -1481,6 +1533,7 @@ namespace NovaSonics.Services
         public void Dispose()
         {
             Stop();
+            try { _drainIdleEvent.Dispose(); } catch { }
             GC.SuppressFinalize(this);
         }
     }

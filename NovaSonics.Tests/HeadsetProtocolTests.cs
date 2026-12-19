@@ -97,4 +97,15 @@ public sealed class HeadsetProtocolTests
         Assert.Equal((byte)'t', pkt[7]);
         Assert.Equal(0x00, pkt[8]);
     }
+
+    [Fact]
+    public void StopAndDispose_AreIdempotentWhenOfflineAndIdle()
+    {
+        using var powerMonitor = new SystemPowerMonitor();
+        using var device = new ArctisNova7Device(powerMonitor);
+
+        device.Stop();
+        device.Stop();
+        Assert.False(device.Status.IsHeadsetOnline);
+    }
 }

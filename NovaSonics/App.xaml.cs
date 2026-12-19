@@ -139,16 +139,23 @@ namespace NovaSonics
             _deviceService = new DeviceSwitchService(_configService, _headsetService, _notificationService, _powerMonitor);
 
             // Respect installer/existing Run key on first launch; only enforce StartupHelper when explicitly configured
+            bool? configuredLaunchAtStartup;
             lock (_configService.SyncRoot)
             {
-                if (!_configService.Config.LaunchAtStartup.HasValue)
+                configuredLaunchAtStartup = _configService.Config.LaunchAtStartup;
+            }
+
+            if (!configuredLaunchAtStartup.HasValue)
+            {
+                bool detected = StartupHelper.IsEnabled();
+                lock (_configService.SyncRoot)
                 {
-                    _configService.Config.LaunchAtStartup = StartupHelper.IsEnabled();
+                    _configService.Config.LaunchAtStartup = detected;
                 }
-                else
-                {
-                    StartupHelper.SetEnabled(_configService.Config.LaunchAtStartup.Value);
-                }
+            }
+            else
+            {
+                StartupHelper.SetEnabled(configuredLaunchAtStartup.Value);
             }
 
             var mainVm = new MainViewModel(
@@ -163,7 +170,7 @@ namespace NovaSonics
             _mainWindow = new MainWindow(mainVm, _configService, _notificationService);
 
             bool launchedMinimized = e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
-            if (launchedMinimized && _configService.Config.StartMinimizedToTray)
+            if (launchedMinimized)
             {
                 _mainWindow.WindowState = WindowState.Minimized;
                 _mainWindow.Hide();
