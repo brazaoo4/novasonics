@@ -1,6 +1,6 @@
 # NovaSonics Technical Architecture
 
-**NovaSonics** is a high-performance, native Windows (.NET 8.0 WPF) system tray daemon and desktop audio control center designed to completely replace SteelSeries GG / Sonar for the **SteelSeries Arctis Nova 7** wireless headset family. Unlike SteelSeries Sonar—which installs multiple kernel-mode virtual audio drivers (VADs) and high-overhead background telemetry—NovaSonics operates directly on top of native Windows Core Audio APIs (**WASAPI** / **MMDevice** / **IPolicyConfig** / **AudioPolicyConfig** WinRT) and direct **USB HID** hardware communication (`HidSharp`).
+**NovaSonics** is a high-performance, native Windows (.NET 10.0 LTS WPF) system tray daemon and desktop audio control center designed to completely replace SteelSeries GG / Sonar for the **SteelSeries Arctis Nova 7** wireless headset family. Unlike SteelSeries Sonar—which installs multiple kernel-mode virtual audio drivers (VADs) and high-overhead background telemetry—NovaSonics operates directly on top of native Windows Core Audio APIs (**WASAPI** via `NAudio.Wasapi 3.3` source-generated COM / **MMDevice** / **IPolicyConfig** / **AudioPolicyConfig** WinRT) and direct **USB HID** hardware communication (`HidSharp 2.6`).
 
 ---
 
@@ -18,7 +18,7 @@ flowchart TD
     subgraph Services["Core Services Layer (NovaSonics.Services)"]
         HID["ArctisNova7Device\n• Command Stream (MI_03 / 0xFFC0)\n• Interrupt Stream (MI_05 / 0xFF00)\n• Coalesced Volatile Writes (60ms / 35ms spacing) + Debounced 0x09 Commit\n• Shared SystemPowerMonitor S3/S0ix Settle (2.5s)"]
         Mixer["WasapiSessionMixer\n• Cached App Session Categorization (Game/Media/Chat)\n• Non-Destructive ChatMix Attenuation Multiplier\n• MTA Peak Metering (33ms Active / Paused in Tray)\n• Non-Blocking Coalesced MTA Volume Writer\n• SessionEventClient OnStateChanged & OnSessionDisconnected"]
-        Switch["DeviceSwitchService\n• IMMNotificationClient Topology Watcher (MTA)\n• 300ms Coalescing Debounce + 5s Watchdog\n• Wireless Power-State Aware Priority Fallback\n• Shared SystemPowerMonitor Settle (2.5s) & Registry Sanitizer"]
+        Switch["DeviceSwitchService\n• MMDeviceNotificationClient Topology Watcher (MTA)\n• 300ms Coalescing Debounce + 5s Watchdog\n• Wireless Power-State Aware Priority Fallback\n• Shared SystemPowerMonitor Settle (2.5s) & Registry Sanitizer"]
         Router["AudioRoutingService & AudioPolicyConfigInterop\n• Ordered FIFO Routing Queue + Validated MMDevice IDs\n• Synchronized Native WinRT Interop (<1ms)\n• ClearAllPersistedEndpoints() Mixer Purge"]
         Config["ConfigService\n• Thread-Safe SyncRoot Lock & Reused 150ms Debounce Timer\n• Atomic .tmp File Swap Persistence\n• %APPDATA%\\NovaSonics\\config.json"]
         Updater["UpdateService\n• Dual-Mode (Installed/Portable) GitHub Release In-Place Updater\n• Zone.Identifier Stripping & Smart Inno/Zip Selection\n• Hidden Self-Terminating Process Wait Scripts"]
@@ -40,7 +40,7 @@ flowchart TD
 
     Dongle <-->|"65-byte HID Reports\nOpcodes 0xB0, 0x20, 0xA0, 0x33..0xAE, 0x09"| HID
     WASAPI <-->|"IAudioSessionControl2\nISimpleAudioVolume\nIAudioMeterInformation"| Mixer
-    WASAPI -->|"IMMNotificationClient (300ms Debounce)\nOnDeviceStateChanged / Added / Removed"| Switch
+    WASAPI -->|"MMDeviceNotificationClient (300ms Debounce)\nDeviceStateChanged / Added / Removed"| Switch
     Switch -->|"SetDefaultEndpoint(id, eRole)"| Policy
     Router -->|"SetPersistedApplicationAudioEndpoint (vtable slot 25)"| WinRT
 
@@ -115,7 +115,7 @@ Replaces virtual audio cables by dynamically attenuating individual Windows WASA
   * Friendly name resolution strips raw executable paths and Win32 DLL resource strings (`@%SystemRoot%...`), resolving clean process titles (e.g., `cmd` $\rightarrow$ `"Command Prompt"`, `explorer` $\rightarrow$ `"Windows Explorer"`).
 
 #### 3. `DeviceSwitchService.cs` (Endpoint Priority & Topology Engine)
-Implements `IMMNotificationClient` to monitor Windows audio endpoint topology changes and enforce user-defined priority lists.
+Uses NAudio 3's `MMDeviceNotificationClient` (source-generated COM via `ComWrappers`) to monitor Windows audio endpoint topology changes and enforce user-defined priority lists.
 * **Synchronous `RefreshDevices()` Architecture**:
   * Returns `List<AudioDeviceModel>` directly and synchronously so background threads (e.g. `HandleHeadsetPowerStateChanged`, `OnTopologyChangedDebounced`, and `EnforcePriorityDevice`) can evaluate online devices immediately without awaiting or racing UI thread `Dispatcher.BeginInvoke` dispatches.
 * **300ms Coalescing Debounce Timer**:
@@ -161,7 +161,7 @@ Routes individual mixer channels (`Game`, `Media`, `Chat`, `Mic`) to specific ph
 Provides fully autonomous, one-click in-place application updates for both Installed (`Inno Setup`) and Portable (`ZIP`) installations directly from the Settings tab:
 * **Installation Mode Detection**:
   * Detects presence of `unins000.exe` in `AppContext.BaseDirectory` to identify `IsInstalledVersion`.
-  * Exposes `CurrentVersionDisplay` (e.g. `v1.1.5 (Installed)` or `v1.1.5 (Portable)`).
+  * Exposes `CurrentVersionDisplay` (e.g. `v1.2.0 (Installed)` or `v1.2.0 (Portable)`).
 * **GitHub Releases API Query**:
   * Queries `https://api.github.com/repos/brazaoo4/novasonics/releases/latest` with a 10s timeout and `User-Agent: NovaSonics-Updater`.
   * Dynamically selects the proper release asset: `*Setup*.exe` for Installed builds or `*Portable*.zip` for Portable builds.
@@ -184,7 +184,7 @@ Provides fully autonomous, one-click in-place application updates for both Insta
 | **HID Polling & Coalesced Write Threads** | `ArctisNova7Device.PollingLoop` + `60ms` write coalescer | Event-driven via `DeviceList.Local.Changed` / `WM_DEVICECHANGE` with gentle `0xB0` safety-net heartbeat, `35ms` inter-command pacing, `1500ms` post-connect `0x20`/`0xA0` sync, latest-value-wins register/EQ writes, and yield when `SteelSeriesEngine` runs. | Synchronized via `lock (_ioLock)` around `_commandStream`. Suspends via shared `SystemPowerMonitor` with resume generation guard. |
 | **HID Interrupt Thread** | `ArctisNova7Device.AsyncEventReaderLoop` (Background task, blocking read) | Reads asynchronous 65-byte interrupt packets from `_syncStream` (`0x45` ChatMix dial, `0xB7` battery, `0xB9` power, `0xBB` charging, passive setting syncs). | Dedicated `volatile` handle (`_syncStream`); updates `Status` and dispatches events via `Dispatcher.BeginInvoke`. |
 | **WASAPI Session Timers & Volume Worker (MTA)** | `System.Threading.Timer` (`_peakTimer` @ 33ms, `_sessionRefreshTimer` @ 1000ms active / 5000ms tray) + coalesced MTA volume apply worker | Reads endpoint & session peaks under `_sessionLock`; extracts process metadata/icons outside `_sessionLock`; applies Master/Capture/Session volumes asynchronously on MTA threads so UI sliders never block. | Pure MTA COM apartment (`MMDeviceEnumerator` created on ThreadPool); `_peakTimer` paused when app is minimized, hidden, or off Mixer tab. |
-| **CoreAudio COM Callbacks (MTA)** | OS-managed `IMMNotificationClient` & `IAudioSessionEventsHandler` | Intercepts `OnDeviceStateChanged`, `OnDeviceAdded`, `OnDeviceRemoved`, `OnDefaultDeviceChanged`, and `OnStateChanged`. | Coalesced via 300ms `_topologyDebounceTimer` and protected by `_isSwitchingEndpoint` / `_switchCooldownExpiry` guards. Dispatches updates to UI STA thread via non-blocking `BeginInvoke`. |
+| **CoreAudio COM Callbacks (MTA)** | OS-managed `MMDeviceNotificationClient` (`useSynchronizationContext: false`) & `IAudioSessionEventsHandler` | Intercepts `DeviceStateChanged`, `DeviceAdded`, `DeviceRemoved`, `DefaultDeviceChanged`, and `OnStateChanged`/`OnSessionDisconnected`. | Coalesced via 300ms `_topologyDebounceTimer` and protected by `_isSwitchingEndpoint` / `_switchCooldownExpiryTicks` guards. Dispatches updates to UI STA thread via non-blocking `BeginInvoke`. |
 | **Flash Commit Timer** | `System.Threading.Timer` (`2500ms` debounce) | Issues `0x09` EEPROM flash commit only after slider adjustments settle. | Synchronized via `lock (_flashTimerLock)` and `lock (_ioLock)`. |
 
 ---

@@ -4,7 +4,7 @@
 [![Build & Release](https://img.shields.io/github/actions/workflow/status/brazaoo4/novasonics/release.yml?logo=github&label=build)](https://github.com/brazaoo4/novasonics/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6.svg)](https://microsoft.com)
-[![Framework](https://img.shields.io/badge/.NET-8.0%20WPF-512BD4.svg)](https://dotnet.microsoft.com/)
+[![Framework](https://img.shields.io/badge/.NET-10.0%20WPF-512BD4.svg)](https://dotnet.microsoft.com/)
 [![Interop](https://img.shields.io/badge/Audio%20Routing-100%25%20Native%20WinRT%20COM-00E5FF.svg)](docs/ARCHITECTURE.md)
 
 **NovaSonics** is a lightweight, high-performance, native Windows audio mixer, routing engine, and hardware controller designed specifically for the **SteelSeries Arctis Nova 7** wireless headset family.
@@ -29,7 +29,7 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
 | **Audio Latency** | Introduces virtual cable buffer latency (~10–30ms) | **0ms Added Latency** (Direct hardware path) |
 | **Per-App Routing** | Proprietary virtual cable rerouting | **Pure Native WinRT Interop** (`IAudioPolicyConfig`) |
 | **External Binaries** | Multiple `.exe` processes and helper services | **100% Pure C#** (Zero external `.exe` binaries) |
-| **Installation Size** | ~500 MB – 1 GB | **~30 MB** (Installer: ~15 MB) |
+| **Installation Size** | ~500 MB – 1 GB | **~2 MB** (Installer: ~1.5 MB, framework-dependent .NET 10) |
 | **Telemetry & Cloud** | Mandatory accounts, analytics, cloud syncing | **100% Offline & Open Source** (No analytics) |
 
 ---
@@ -101,7 +101,7 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 ## 🚀 Installation
 
 ### Option 1: Inno Setup Installer (Recommended)
-1. Download the latest installer `NovaSonics-Setup-v1.1.5.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
+1. Download the latest installer `NovaSonics-Setup-v1.2.0.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
 2. Run the setup wizard.
    - Choose whether to create a desktop shortcut.
    - Choose whether to launch automatically with Windows (minimized to system tray).
@@ -111,7 +111,7 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 > **Windows SmartScreen Note**: Because NovaSonics is a freshly built community open-source application without an expensive commercial EV code-signing certificate, Windows SmartScreen may display an alert. Click **"More info"** and then **"Run anyway"**. You can inspect 100% of the source code in this repository.
 
 ### Option 2: Portable Archive (.zip)
-1. Download `NovaSonics-v1.1.5-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
+1. Download `NovaSonics-v1.2.0-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
 2. Extract the archive into any folder (e.g. `C:\Tools\NovaSonics`).
 3. Run `NovaSonics.exe`. Settings are saved to `%APPDATA%\NovaSonics\config.json`.
 
@@ -121,7 +121,7 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 
 ### Prerequisites
 - Windows 10 (Version 20H1+) or Windows 11 (64-bit)
-- [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 10.0 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (LTS)
 - [Inno Setup 6](https://jrsoftware.org/isinfo.php) (optional, required only for building the installer)
 
 ### Quick Build

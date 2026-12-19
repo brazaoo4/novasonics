@@ -26,20 +26,23 @@ Write-Host "         NovaSonics Release Build Pipeline           " -ForegroundCo
 Write-Host "=====================================================" -ForegroundColor Cyan
 
 # 1. Environment & SDK Discovery
-if (Test-Path "$env:USERPROFILE\.dotnet\dotnet.exe") {
+$dotnetCmd = "dotnet"
+$hasDotnet10 = $false
+try {
+    $sdks = & $dotnetCmd --list-sdks 2>$null
+    if ($sdks -match '^10\.') { $hasDotnet10 = $true }
+} catch {}
+
+if (-not $hasDotnet10 -and (Test-Path "$env:USERPROFILE\.dotnet\dotnet.exe")) {
     $env:DOTNET_ROOT = "$env:USERPROFILE\.dotnet"
     $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
+    $dotnetCmd = "$env:USERPROFILE\.dotnet\dotnet.exe"
 }
 
-$dotnetCmd = "dotnet"
 try {
     & $dotnetCmd --version | Out-Null
 } catch {
-    if (Test-Path "$env:USERPROFILE\.dotnet\dotnet.exe") {
-        $dotnetCmd = "$env:USERPROFILE\.dotnet\dotnet.exe"
-    } else {
-        throw "Could not locate .NET SDK. Please install .NET 8 SDK or ensure it is in PATH."
-    }
+    throw "Could not locate .NET 10 SDK. Please install .NET 10 SDK or ensure it is in PATH."
 }
 
 # 2. Read Version Metadata

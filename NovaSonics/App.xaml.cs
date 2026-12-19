@@ -147,7 +147,7 @@ namespace NovaSonics
                 _routingService,
                 _updateService);
 
-            _mainWindow = new MainWindow(mainVm, _configService);
+            _mainWindow = new MainWindow(mainVm, _configService, _notificationService);
 
             bool launchedMinimized = e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
             if (launchedMinimized && _configService.Config.StartMinimizedToTray)
@@ -186,6 +186,7 @@ namespace NovaSonics
             _showWindowEvent = null;
             try { _configService?.SaveImmediate(); } catch { }
             _headsetService?.Dispose();
+            try { HidSharp.Utility.HidSharpLibrary.ManualShutdown(); } catch { }
             _mixerService?.Dispose();
             _deviceService?.Dispose();
             _routingService?.Dispose();

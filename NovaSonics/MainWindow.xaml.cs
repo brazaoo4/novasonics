@@ -16,6 +16,7 @@ namespace NovaSonics
     {
         private readonly MainViewModel _viewModel;
         private readonly IConfigService _configService;
+        private readonly INotificationService _notificationService;
         private System.Windows.Forms.NotifyIcon? _notifyIcon;
         private bool _isExplicitExit;
         private int _lastTrayBattery = -2;
@@ -65,11 +66,12 @@ namespace NovaSonics
 
         private uint _wmShowApp;
 
-        public MainWindow(MainViewModel viewModel, IConfigService configService)
+        public MainWindow(MainViewModel viewModel, IConfigService configService, INotificationService notificationService)
         {
             InitializeComponent();
             _viewModel = viewModel;
             _configService = configService;
+            _notificationService = notificationService;
             DataContext = _viewModel;
 
             InitializeTrayIcon();
@@ -194,6 +196,7 @@ namespace NovaSonics
                 contextMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
                 contextMenu.Items.Add("Exit", null, (s, e) => ExitApplication());
                 _notifyIcon.ContextMenuStrip = contextMenu;
+                _notificationService.AttachNotifyIcon(_notifyIcon);
             }
             catch (Exception ex)
             {
@@ -333,6 +336,7 @@ namespace NovaSonics
         {
             _isExplicitExit = true;
             UnregisterHotkeys();
+            _notificationService.AttachNotifyIcon(null);
             _notifyIcon?.Dispose();
             _notifyIcon = null;
         }
@@ -397,6 +401,7 @@ namespace NovaSonics
             else
             {
                 UnregisterHotkeys();
+                _notificationService.AttachNotifyIcon(null);
                 _notifyIcon?.Dispose();
                 _notifyIcon = null;
                 base.OnClosing(e);

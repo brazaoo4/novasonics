@@ -19,7 +19,7 @@ using NovaSonics.Models;
 
 namespace NovaSonics.Services
 {
-    public class WasapiSessionMixer : IAudioMixerService, IMMNotificationClient, IDisposable
+    public class WasapiSessionMixer : IAudioMixerService, IDisposable
     {
         private sealed class SessionEventClient : IAudioSessionEventsHandler
         {
@@ -86,7 +86,9 @@ namespace NovaSonics.Services
 
         private readonly IConfigService _configService;
         private readonly IAudioRoutingService? _routingService;
+        private readonly AudioSessionManager.SessionCreatedDelegate _onSessionCreatedHandler;
         private MMDeviceEnumerator? _enumerator;
+        private MMDeviceNotificationClient? _notificationClient;
         private volatile bool _isActive = true;
         private volatile bool _disposed;
 
@@ -238,6 +240,7 @@ namespace NovaSonics.Services
         {
             _configService = configService;
             _routingService = routingService;
+            _onSessionCreatedHandler = (_, _) => ScheduleSessionRefresh();
 
             lock (_configService.SyncRoot)
             {
@@ -305,7 +308,8 @@ namespace NovaSonics.Services
             {
                 // Construct MMDeviceEnumerator on the calling MTA thread so all timer/COM operations share one apartment
                 _enumerator ??= new MMDeviceEnumerator();
-                _enumerator.RegisterEndpointNotificationCallback(this);
+                _notificationClient = _enumerator.CreateNotificationClient(useSynchronizationContext: false);
+                _notificationClient.DefaultDeviceChanged += OnDefaultDeviceChanged;
             }
             catch (Exception ex)
             {
@@ -521,7 +525,7 @@ namespace NovaSonics.Services
 
                     if (_defaultRenderDevice != null)
                     {
-                        try { _defaultRenderDevice.AudioSessionManager.OnSessionCreated += AudioSessionManager_OnSessionCreated; } catch { }
+                        try { _defaultRenderDevice.AudioSessionManager.OnSessionCreated += _onSessionCreatedHandler; } catch { }
                         try { _defaultRenderDevice.AudioEndpointVolume.OnVolumeNotification += AudioEndpointVolume_OnVolumeNotification; } catch { }
 
                         try
@@ -562,7 +566,7 @@ namespace NovaSonics.Services
                 {
                     foreach (var dev in devicesToDispose)
                     {
-                        try { dev.AudioSessionManager.OnSessionCreated -= AudioSessionManager_OnSessionCreated; } catch { }
+                        try { dev.AudioSessionManager.OnSessionCreated -= _onSessionCreatedHandler; } catch { }
                         try { dev.AudioEndpointVolume.OnVolumeNotification -= AudioEndpointVolume_OnVolumeNotification; } catch { }
                         try { dev.Dispose(); } catch { }
                     }
@@ -593,7 +597,7 @@ namespace NovaSonics.Services
                             {
                                 Task.Run(() =>
                                 {
-                                    try { dev.AudioSessionManager.OnSessionCreated -= AudioSessionManager_OnSessionCreated; } catch { }
+                                    try { dev.AudioSessionManager.OnSessionCreated -= _onSessionCreatedHandler; } catch { }
                                     try { dev.Dispose(); } catch { }
                                 });
                             }
@@ -619,7 +623,7 @@ namespace NovaSonics.Services
                                 var dev = _enumerator?.GetDevice(id);
                                 if (dev != null && dev.State == DeviceState.Active)
                                 {
-                                    dev.AudioSessionManager.OnSessionCreated += AudioSessionManager_OnSessionCreated;
+                                    dev.AudioSessionManager.OnSessionCreated += _onSessionCreatedHandler;
                                     _cachedRenderDevices[id] = dev;
                                 }
                                 else
@@ -657,11 +661,6 @@ namespace NovaSonics.Services
 
                 MasterVolumeExternalChanged?.Invoke(this, (newVol, newMute));
             }
-        }
-
-        private void AudioSessionManager_OnSessionCreated(object sender, IAudioSessionControl newSession)
-        {
-            ScheduleSessionRefresh();
         }
 
         private ProcessMetadata GetOrCreateProcessMetadata(Process proc, string procName)
@@ -825,7 +824,7 @@ namespace NovaSonics.Services
                     {
                         foreach (var dev in invalidatedDevices)
                         {
-                            try { dev.AudioSessionManager.OnSessionCreated -= AudioSessionManager_OnSessionCreated; } catch { }
+                            try { dev.AudioSessionManager.OnSessionCreated -= _onSessionCreatedHandler; } catch { }
                             try { dev.Dispose(); } catch { }
                         }
                     });
@@ -1461,7 +1460,12 @@ namespace NovaSonics.Services
         public void Dispose()
         {
             _disposed = true;
-            try { _enumerator?.UnregisterEndpointNotificationCallback(this); } catch { }
+            if (_notificationClient != null)
+            {
+                try { _notificationClient.DefaultDeviceChanged -= OnDefaultDeviceChanged; } catch { }
+                try { _notificationClient.Dispose(); } catch { }
+                _notificationClient = null;
+            }
             try { _peakTimer?.Dispose(); } catch { }
             try { _sessionRefreshTimer?.Dispose(); } catch { }
             try { _sessionEventDebounceTimer?.Dispose(); } catch { }
@@ -1504,7 +1508,7 @@ namespace NovaSonics.Services
 
             foreach (var dev in devicesToDispose)
             {
-                try { dev.AudioSessionManager.OnSessionCreated -= AudioSessionManager_OnSessionCreated; } catch { }
+                try { dev.AudioSessionManager.OnSessionCreated -= _onSessionCreatedHandler; } catch { }
                 try { dev.AudioEndpointVolume.OnVolumeNotification -= AudioEndpointVolume_OnVolumeNotification; } catch { }
                 try { dev.Dispose(); } catch { }
             }
@@ -1513,13 +1517,11 @@ namespace NovaSonics.Services
             _enumerator = null;
         }
 
-        #region IMMNotificationClient Implementation
-        public void OnDeviceStateChanged(string deviceId, DeviceState newState) { }
-        public void OnDeviceAdded(string pwstrDeviceId) { }
-        public void OnDeviceRemoved(string deviceId) { }
-        public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+        #region MMDeviceNotificationClient Handler
+        private void OnDefaultDeviceChanged(object? sender, DefaultDeviceChangedEventArgs e)
         {
-            if (flow == DataFlow.Render && (role == Role.Multimedia || role == Role.Console))
+            string defaultDeviceId = e.DeviceId ?? string.Empty;
+            if (e.Flow == DataFlow.Render && (e.Role == Role.Multimedia || e.Role == Role.Console))
             {
                 Task.Run(() =>
                 {
@@ -1527,11 +1529,11 @@ namespace NovaSonics.Services
                     lock (_sessionLock) { currentId = _defaultRenderDeviceId; }
                     if (!string.Equals(currentId, defaultDeviceId, StringComparison.OrdinalIgnoreCase))
                     {
-                        RebindEndpoint(defaultDeviceId, force: true);
+                        RebindEndpoint(string.IsNullOrEmpty(defaultDeviceId) ? null : defaultDeviceId, force: true);
                     }
                 });
             }
-            else if (flow == DataFlow.Capture && (role == Role.Multimedia || role == Role.Console || role == Role.Communications))
+            else if (e.Flow == DataFlow.Capture && (e.Role == Role.Multimedia || e.Role == Role.Console || e.Role == Role.Communications))
             {
                 Task.Run(() =>
                 {
@@ -1544,7 +1546,6 @@ namespace NovaSonics.Services
                 });
             }
         }
-        public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
         #endregion
     }
 }

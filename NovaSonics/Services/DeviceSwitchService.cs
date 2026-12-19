@@ -6,13 +6,12 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using NAudio.CoreAudioApi;
-using NAudio.CoreAudioApi.Interfaces;
 using NovaSonics.Models;
 using NovaSonics.Services.Interop;
 
 namespace NovaSonics.Services
 {
-    public class DeviceSwitchService : IDeviceSwitchService, IMMNotificationClient
+    public class DeviceSwitchService : IDeviceSwitchService
     {
         private static readonly Regex WindowsNumericPrefixRegex = new(@"\(\s*\d+\s*-\s*", RegexOptions.Compiled);
 
@@ -23,6 +22,7 @@ namespace NovaSonics.Services
         private readonly bool _ownsPowerMonitor;
 
         private MMDeviceEnumerator? _notificationEnumerator;
+        private MMDeviceNotificationClient? _notificationClient;
         private readonly object _notificationLock = new();
         private volatile bool _lastKnownHeadsetOnline;
         private readonly System.Threading.Timer _topologyDebounceTimer;
@@ -171,9 +171,18 @@ namespace NovaSonics.Services
             {
                 if (_disposed) return;
 
+                if (_notificationClient != null)
+                {
+                    try { _notificationClient.DeviceStateChanged -= OnDeviceStateChanged; } catch { }
+                    try { _notificationClient.DeviceAdded -= OnDeviceAdded; } catch { }
+                    try { _notificationClient.DeviceRemoved -= OnDeviceRemoved; } catch { }
+                    try { _notificationClient.DefaultDeviceChanged -= OnDefaultDeviceChanged; } catch { }
+                    try { _notificationClient.Dispose(); } catch { }
+                    _notificationClient = null;
+                }
+
                 if (_notificationEnumerator != null)
                 {
-                    try { _notificationEnumerator.UnregisterEndpointNotificationCallback(this); } catch { }
                     try { _notificationEnumerator.Dispose(); } catch { }
                     _notificationEnumerator = null;
                 }
@@ -181,8 +190,13 @@ namespace NovaSonics.Services
                 try
                 {
                     var enumerator = new MMDeviceEnumerator();
-                    enumerator.RegisterEndpointNotificationCallback(this);
+                    var client = enumerator.CreateNotificationClient(useSynchronizationContext: false);
+                    client.DeviceStateChanged += OnDeviceStateChanged;
+                    client.DeviceAdded += OnDeviceAdded;
+                    client.DeviceRemoved += OnDeviceRemoved;
+                    client.DefaultDeviceChanged += OnDefaultDeviceChanged;
                     _notificationEnumerator = enumerator;
+                    _notificationClient = client;
                 }
                 catch (Exception ex)
                 {
@@ -1334,30 +1348,40 @@ namespace NovaSonics.Services
             }
         }
 
-        #region IMMNotificationClient Implementation
+        #region MMDeviceNotificationClient Event Handlers
 
-        public void OnDeviceStateChanged(string deviceId, DeviceState newState)
+        private void OnDeviceStateChanged(object? sender, DeviceStateChangedEventArgs e)
         {
             Interlocked.Exchange(ref _lastNotificationTicks, DateTime.UtcNow.Ticks);
             TriggerTopologyDebounce();
         }
 
-        public void OnDeviceAdded(string pwstrDeviceId)
+        private void OnDeviceAdded(object? sender, DeviceNotificationEventArgs e)
         {
             Interlocked.Exchange(ref _lastNotificationTicks, DateTime.UtcNow.Ticks);
             TriggerTopologyDebounce();
         }
 
-        public void OnDeviceRemoved(string deviceId)
+        private void OnDeviceRemoved(object? sender, DeviceNotificationEventArgs e)
         {
             Interlocked.Exchange(ref _lastNotificationTicks, DateTime.UtcNow.Ticks);
             TriggerTopologyDebounce();
         }
 
-        public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+        private void OnDefaultDeviceChanged(object? sender, DefaultDeviceChangedEventArgs e)
         {
+            DataFlow flow = e.Flow;
+            Role role = e.Role;
+            string defaultDeviceId = e.DeviceId ?? string.Empty;
+
             long nowTicks = DateTime.UtcNow.Ticks;
             Interlocked.Exchange(ref _lastNotificationTicks, nowTicks);
+
+            if (string.IsNullOrEmpty(defaultDeviceId))
+            {
+                TriggerTopologyDebounce();
+                return;
+            }
 
             if (_isSwitchingEndpoint)
             {
@@ -1528,8 +1552,6 @@ namespace NovaSonics.Services
             }
         }
 
-        public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
-
         #endregion
 
         public void Dispose()
@@ -1555,9 +1577,17 @@ namespace NovaSonics.Services
             }
             lock (_notificationLock)
             {
+                if (_notificationClient != null)
+                {
+                    try { _notificationClient.DeviceStateChanged -= OnDeviceStateChanged; } catch { }
+                    try { _notificationClient.DeviceAdded -= OnDeviceAdded; } catch { }
+                    try { _notificationClient.DeviceRemoved -= OnDeviceRemoved; } catch { }
+                    try { _notificationClient.DefaultDeviceChanged -= OnDefaultDeviceChanged; } catch { }
+                    try { _notificationClient.Dispose(); } catch { }
+                    _notificationClient = null;
+                }
                 if (_notificationEnumerator != null)
                 {
-                    try { _notificationEnumerator.UnregisterEndpointNotificationCallback(this); } catch { }
                     try { _notificationEnumerator.Dispose(); } catch { }
                     _notificationEnumerator = null;
                 }
