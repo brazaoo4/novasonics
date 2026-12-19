@@ -15,6 +15,7 @@ namespace NovaSonics.Services
 
         void Start();
         void Stop();
+        void NotifyDeviceTopologyChanged();
 
         Task SetSidetoneAsync(int level);
         Task SetInactiveTimerAsync(int minutes);

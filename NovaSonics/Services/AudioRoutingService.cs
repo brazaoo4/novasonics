@@ -10,13 +10,10 @@ namespace NovaSonics.Services
 {
     public class AudioRoutingService : IAudioRoutingService, IDisposable
     {
-        private readonly MMDeviceEnumerator _enumerator;
-        private readonly object _enumeratorLock = new();
         private bool _disposed;
 
         public AudioRoutingService()
         {
-            _enumerator = new MMDeviceEnumerator();
         }
 
         private string? ResolveTargetDeviceId(string? deviceIdOrName)
@@ -35,37 +32,36 @@ namespace NovaSonics.Services
             }
 
             // If a friendly name was passed instead of an MMDevice.ID, resolve its exact MMDevice.ID
-            lock (_enumeratorLock)
+            // using a short-lived apartment-local enumerator on the calling MTA worker thread.
+            if (_disposed) return deviceIdOrName;
+            try
             {
-                if (_disposed) return deviceIdOrName;
-                try
+                using var enumerator = new MMDeviceEnumerator();
+                var endpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+                string? matchedId = null;
+                foreach (var ep in endpoints)
                 {
-                    var endpoints = _enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                    string? matchedId = null;
-                    foreach (var ep in endpoints)
+                    try
                     {
-                        try
+                        if (matchedId == null &&
+                            (string.Equals(ep.FriendlyName, deviceIdOrName, StringComparison.OrdinalIgnoreCase) ||
+                             ep.FriendlyName.Contains(deviceIdOrName, StringComparison.OrdinalIgnoreCase)))
                         {
-                            if (matchedId == null &&
-                                (string.Equals(ep.FriendlyName, deviceIdOrName, StringComparison.OrdinalIgnoreCase) ||
-                                 ep.FriendlyName.Contains(deviceIdOrName, StringComparison.OrdinalIgnoreCase)))
-                            {
-                                matchedId = ep.ID;
-                            }
-                        }
-                        catch { }
-                        finally
-                        {
-                            ep.Dispose();
+                            matchedId = ep.ID;
                         }
                     }
-                    if (!string.IsNullOrEmpty(matchedId))
+                    catch { }
+                    finally
                     {
-                        return matchedId;
+                        try { ep.Dispose(); } catch { }
                     }
                 }
-                catch { }
+                if (!string.IsNullOrEmpty(matchedId))
+                {
+                    return matchedId;
+                }
             }
+            catch { }
 
             return deviceIdOrName;
         }
@@ -126,12 +122,7 @@ namespace NovaSonics.Services
 
         public void Dispose()
         {
-            lock (_enumeratorLock)
-            {
-                if (_disposed) return;
-                _disposed = true;
-                try { _enumerator?.Dispose(); } catch { }
-            }
+            _disposed = true;
         }
     }
 }

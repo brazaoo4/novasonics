@@ -68,6 +68,7 @@ namespace NovaSonics.Services
                     try { Session.UnRegisterEventClient(EventClient); } catch { }
                 }
                 try { Session.Dispose(); } catch { }
+                try { GC.SuppressFinalize(Session); } catch { }
             }
         }
 
@@ -85,7 +86,9 @@ namespace NovaSonics.Services
 
         private readonly IConfigService _configService;
         private readonly IAudioRoutingService? _routingService;
-        private readonly MMDeviceEnumerator _enumerator;
+        private MMDeviceEnumerator? _enumerator;
+        private volatile bool _isActive = true;
+        private volatile bool _disposed;
         private MMDevice? _defaultRenderDevice;
         private string _defaultRenderDeviceId = string.Empty;
         private MMDevice? _defaultCaptureDevice;
@@ -227,7 +230,6 @@ namespace NovaSonics.Services
         {
             _configService = configService;
             _routingService = routingService;
-            _enumerator = new MMDeviceEnumerator();
 
             // Filter out audiodg system DSP isolation process from saved configuration
             _configService.Config.AppChannelAssignments.Remove("audiodg");
@@ -282,16 +284,29 @@ namespace NovaSonics.Services
 
         public void Initialize()
         {
+            if (_disposed) return;
+
             try
             {
+                // Construct MMDeviceEnumerator on the calling MTA thread so all timer/COM operations share one apartment
+                _enumerator ??= new MMDeviceEnumerator();
                 _enumerator.RegisterEndpointNotificationCallback(this);
             }
             catch { }
 
             RebindEndpoint();
 
-            _peakTimer = new System.Threading.Timer(OnPeakTimer, null, 0, 33); // ~30 FPS peak metering
-            _sessionRefreshTimer = new System.Threading.Timer(OnSessionRefreshTimer, null, 1000, 1000);
+            bool active = _isActive;
+            _peakTimer = new System.Threading.Timer(
+                OnPeakTimer,
+                null,
+                active ? 0 : Timeout.Infinite,
+                active ? 33 : Timeout.Infinite); // ~30 FPS peak metering when active, paused in tray
+            _sessionRefreshTimer = new System.Threading.Timer(
+                OnSessionRefreshTimer,
+                null,
+                active ? 1000 : 5000,
+                active ? 1000 : 5000);
         }
 
         private void OnPeakTimer(object? state)
@@ -322,6 +337,10 @@ namespace NovaSonics.Services
 
         public void RebindEndpoint(string? targetDeviceId = null)
         {
+            if (_disposed) return;
+            var enumerator = _enumerator;
+            if (enumerator == null) return;
+
             List<MMDevice> devicesToDispose = new();
 
             lock (_sessionLock)
@@ -354,7 +373,7 @@ namespace NovaSonics.Services
                     {
                         if (!string.IsNullOrEmpty(targetDeviceId))
                         {
-                            var dev = _enumerator.GetDevice(targetDeviceId);
+                            var dev = enumerator.GetDevice(targetDeviceId);
                             if (dev != null && dev.State == DeviceState.Active)
                             {
                                 _defaultRenderDevice = dev;
@@ -364,7 +383,7 @@ namespace NovaSonics.Services
 
                         if (_defaultRenderDevice == null)
                         {
-                            _defaultRenderDevice = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                            _defaultRenderDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
                             _defaultRenderDeviceId = _defaultRenderDevice?.ID ?? string.Empty;
                         }
                     }
@@ -372,7 +391,7 @@ namespace NovaSonics.Services
                     {
                         try
                         {
-                            _defaultRenderDevice = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                            _defaultRenderDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
                             _defaultRenderDeviceId = _defaultRenderDevice?.ID ?? string.Empty;
                         }
                         catch
@@ -384,16 +403,16 @@ namespace NovaSonics.Services
 
                     try
                     {
-                        _defaultCaptureDevice = _enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia);
+                        _defaultCaptureDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia);
                     }
                     catch { }
                     if (_defaultCaptureDevice == null)
                     {
-                        try { _defaultCaptureDevice = _enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console); } catch { }
+                        try { _defaultCaptureDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console); } catch { }
                     }
                     if (_defaultCaptureDevice == null)
                     {
-                        try { _defaultCaptureDevice = _enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications); } catch { }
+                        try { _defaultCaptureDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications); } catch { }
                     }
 
                     if (_defaultRenderDevice != null)
@@ -498,7 +517,7 @@ namespace NovaSonics.Services
                         {
                             try
                             {
-                                var dev = _enumerator.GetDevice(id);
+                                var dev = _enumerator?.GetDevice(id);
                                 if (dev != null && dev.State == DeviceState.Active)
                                 {
                                     dev.AudioSessionManager.OnSessionCreated += AudioSessionManager_OnSessionCreated;
@@ -551,11 +570,15 @@ namespace NovaSonics.Services
 
         public void RefreshSessions()
         {
+            if (_disposed) return;
+            var enumerator = _enumerator;
+            if (enumerator == null) return;
+
             try
             {
                 try
                 {
-                    using var currentDef = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                    using var currentDef = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
                     if (currentDef != null && !string.IsNullOrEmpty(currentDef.ID) &&
                         !string.Equals(currentDef.ID, _defaultRenderDeviceId, StringComparison.OrdinalIgnoreCase))
                     {
@@ -568,14 +591,14 @@ namespace NovaSonics.Services
                 try
                 {
                     MMDevice? currentCap = null;
-                    try { currentCap = _enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia); } catch { }
+                    try { currentCap = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia); } catch { }
                     if (currentCap == null)
                     {
-                        try { currentCap = _enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console); } catch { }
+                        try { currentCap = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console); } catch { }
                     }
                     if (currentCap == null)
                     {
-                        try { currentCap = _enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications); } catch { }
+                        try { currentCap = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications); } catch { }
                     }
                     using (currentCap)
                     {
@@ -608,258 +631,254 @@ namespace NovaSonics.Services
 
                             for (int i = 0; i < sessions.Count; i++)
                             {
-                                var s = sessions[i];
-                                if (s.State == AudioSessionState.AudioSessionStateExpired)
+                                AudioSessionControl? s = null;
+                                bool ownershipTransferred = false;
+                                try
                                 {
-                                    try { s.Dispose(); } catch { }
-                                    continue;
-                                }
-
-                                if (s.IsSystemSoundsSession)
-                                {
-                                    string sysProc = "SystemSounds";
-                                    if (!currentModels.TryGetValue(sysProc, out var sysModel))
+                                    s = sessions[i];
+                                    if (s.State == AudioSessionState.AudioSessionStateExpired)
                                     {
-                                        var channel = DetermineChannelForProcess(sysProc);
-                                        sysModel = new AppSessionModel
+                                        continue;
+                                    }
+
+                                    if (s.IsSystemSoundsSession)
+                                    {
+                                        string sysProc = "SystemSounds";
+                                        if (!currentModels.TryGetValue(sysProc, out var sysModel))
+                                        {
+                                            var channel = DetermineChannelForProcess(sysProc);
+                                            sysModel = new AppSessionModel
+                                            {
+                                                ProcessId = 0,
+                                                ProcessName = sysProc,
+                                                DisplayName = "System Sounds & Notifications",
+                                                Icon = null,
+                                                Channel = channel,
+                                                Volume = s.SimpleAudioVolume.Volume,
+                                                IsMuted = s.SimpleAudioVolume.Mute
+                                            };
+                                            currentModels[sysProc] = sysModel;
+                                        }
+
+                                        var sysClient = new SessionEventClient(this);
+                                        try { s.RegisterEventClient(sysClient); } catch { }
+
+                                        newTracked.Add(new TrackedSession
                                         {
                                             ProcessId = 0,
                                             ProcessName = sysProc,
-                                            DisplayName = "System Sounds & Notifications",
-                                            Icon = null,
-                                            Channel = channel,
-                                            Volume = s.SimpleAudioVolume.Volume,
-                                            IsMuted = s.SimpleAudioVolume.Mute
-                                        };
-                                        currentModels[sysProc] = sysModel;
-                                    }
-
-                                    var sysClient = new SessionEventClient(this);
-                                    try { s.RegisterEventClient(sysClient); } catch { }
-
-                                    newTracked.Add(new TrackedSession
-                                    {
-                                        ProcessId = 0,
-                                        ProcessName = sysProc,
-                                        IsSystemSounds = true,
-                                        Channel = sysModel.Channel,
-                                        Session = s,
-                                        Meter = s.AudioMeterInformation,
-                                        Volume = s.SimpleAudioVolume,
-                                        Model = sysModel,
-                                        EventClient = sysClient
-                                    });
-                                    continue;
-                                }
-
-                                int pid = (int)s.GetProcessID;
-                                if (pid == 0)
-                                {
-                                    try { s.Dispose(); } catch { }
-                                    continue;
-                                }
-
-                                Process? proc = null;
-                                try
-                                {
-                                    proc = Process.GetProcessById(pid);
-                                }
-                                catch
-                                {
-                                    try { s.Dispose(); } catch { }
-                                    continue;
-                                }
-
-                                try
-                                {
-                                    if (proc.HasExited)
-                                    {
-                                        proc.Dispose();
-                                        try { s.Dispose(); } catch { }
+                                            IsSystemSounds = true,
+                                            Channel = sysModel.Channel,
+                                            Session = s,
+                                            Meter = s.AudioMeterInformation,
+                                            Volume = s.SimpleAudioVolume,
+                                            Model = sysModel,
+                                            EventClient = sysClient
+                                        });
+                                        ownershipTransferred = true;
                                         continue;
                                     }
-                                }
-                                catch (Win32Exception)
-                                {
-                                    // Access denied when checking HasExited on elevated/protected process; process is still alive
-                                }
-                                catch (InvalidOperationException)
-                                {
-                                    proc.Dispose();
-                                    try { s.Dispose(); } catch { }
-                                    continue;
-                                }
 
-                                string procName;
-                                try
-                                {
-                                    procName = proc.ProcessName;
-                                }
-                                catch
-                                {
-                                    proc.Dispose();
-                                    try { s.Dispose(); } catch { }
-                                    continue;
-                                }
+                                    int pid = (int)s.GetProcessID;
+                                    if (pid == 0) continue;
 
-                                _pidToProcessNameCache[pid] = procName;
-
-                                if (string.IsNullOrWhiteSpace(procName) ||
-                                    string.Equals(procName, "audiodg", StringComparison.OrdinalIgnoreCase) ||
-                                    string.Equals(procName, "audiodg.exe", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    proc.Dispose();
-                                    try { s.Dispose(); } catch { }
-                                    continue;
-                                }
-
-                                bool isActive = (s.State == AudioSessionState.AudioSessionStateActive);
-                                bool isPinned = _configService.Config.AppChannelAssignments.ContainsKey(procName);
-                                DateTime now = DateTime.UtcNow;
-
-                                if (isActive)
-                                {
-                                    _inactiveSinceTracker.Remove(procName);
-                                }
-                                else
-                                {
-                                    // Transient console sessions (cmd, powershell, etc.) that are inactive and not pinned are pruned immediately (or after >30s)
-                                    if (_transientProcesses.Contains(procName) && !isPinned)
-                                    {
-                                        if (!_inactiveSinceTracker.TryGetValue(procName, out var transSince))
-                                        {
-                                            _inactiveSinceTracker[procName] = now;
-                                        }
-                                        if ((now - _inactiveSinceTracker[procName]).TotalSeconds >= 0)
-                                        {
-                                            proc.Dispose();
-                                            try { s.Dispose(); } catch { }
-                                            continue;
-                                        }
-                                    }
-
-                                    // Other inactive sessions: prune if inactive for > 30 seconds and not explicitly pinned
-                                    if (!_inactiveSinceTracker.TryGetValue(procName, out var inactiveSince))
-                                    {
-                                        _inactiveSinceTracker[procName] = now;
-                                    }
-                                    else if ((now - inactiveSince).TotalSeconds > 30 && !isPinned)
-                                    {
-                                        proc.Dispose();
-                                        try { s.Dispose(); } catch { }
-                                        continue;
-                                    }
-                                }
-
-                                var meta = _processMetadataCache.GetOrAdd(procName, name =>
-                                {
-                                    string friendly = ResolveProcessDisplayName(proc, name);
-                                    BitmapSource? extractedIcon = null;
-
+                                    Process? proc = null;
                                     try
                                     {
-                                        string? exePath = null;
-                                        try { exePath = proc.MainModule?.FileName; } catch { }
+                                        proc = Process.GetProcessById(pid);
+                                    }
+                                    catch
+                                    {
+                                        continue;
+                                    }
 
-                                        if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                                    using (proc)
+                                    {
+                                        try
                                         {
-                                            using var sysIcon = Icon.ExtractAssociatedIcon(exePath);
-                                            if (sysIcon != null)
+                                            if (proc.HasExited) continue;
+                                        }
+                                        catch (Win32Exception)
+                                        {
+                                            // Access denied when checking HasExited on elevated/protected process; process is still alive
+                                        }
+                                        catch (InvalidOperationException)
+                                        {
+                                            continue;
+                                        }
+
+                                        string procName;
+                                        try
+                                        {
+                                            procName = proc.ProcessName;
+                                        }
+                                        catch
+                                        {
+                                            continue;
+                                        }
+
+                                        _pidToProcessNameCache[pid] = procName;
+
+                                        if (string.IsNullOrWhiteSpace(procName) ||
+                                            string.Equals(procName, "audiodg", StringComparison.OrdinalIgnoreCase) ||
+                                            string.Equals(procName, "audiodg.exe", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            continue;
+                                        }
+
+                                        bool isActive = (s.State == AudioSessionState.AudioSessionStateActive);
+                                        bool isPinned = _configService.Config.AppChannelAssignments.ContainsKey(procName);
+                                        DateTime now = DateTime.UtcNow;
+
+                                        if (isActive)
+                                        {
+                                            _inactiveSinceTracker.Remove(procName);
+                                        }
+                                        else
+                                        {
+                                            // Transient console sessions (cmd, powershell, etc.) that are inactive and not pinned are pruned immediately
+                                            if (_transientProcesses.Contains(procName) && !isPinned)
                                             {
-                                                IntPtr hIcon = sysIcon.Handle;
-                                                try
+                                                if (!_inactiveSinceTracker.TryGetValue(procName, out var transSince))
                                                 {
-                                                    var iconBmp = Imaging.CreateBitmapSourceFromHIcon(
-                                                        hIcon,
-                                                        Int32Rect.Empty,
-                                                        BitmapSizeOptions.FromWidthAndHeight(32, 32));
-                                                    iconBmp.Freeze();
-                                                    extractedIcon = iconBmp;
+                                                    _inactiveSinceTracker[procName] = now;
                                                 }
-                                                finally
+                                                if ((now - _inactiveSinceTracker[procName]).TotalSeconds >= 0)
                                                 {
-                                                    DestroyIcon(hIcon);
+                                                    continue;
+                                                }
+                                            }
+
+                                            // Other inactive sessions: prune if inactive for > 30 seconds and not explicitly pinned
+                                            if (!_inactiveSinceTracker.TryGetValue(procName, out var inactiveSince))
+                                            {
+                                                _inactiveSinceTracker[procName] = now;
+                                            }
+                                            else if ((now - inactiveSince).TotalSeconds > 30 && !isPinned)
+                                            {
+                                                continue;
+                                            }
+                                        }
+
+                                        var meta = _processMetadataCache.GetOrAdd(procName, name =>
+                                        {
+                                            string friendly = ResolveProcessDisplayName(proc, name);
+                                            BitmapSource? extractedIcon = null;
+
+                                            try
+                                            {
+                                                string? exePath = null;
+                                                try { exePath = proc.MainModule?.FileName; } catch { }
+
+                                                if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                                                {
+                                                    using var sysIcon = Icon.ExtractAssociatedIcon(exePath);
+                                                    if (sysIcon != null)
+                                                    {
+                                                        IntPtr hIcon = sysIcon.Handle;
+                                                        try
+                                                        {
+                                                            var iconBmp = Imaging.CreateBitmapSourceFromHIcon(
+                                                                hIcon,
+                                                                Int32Rect.Empty,
+                                                                BitmapSizeOptions.FromWidthAndHeight(32, 32));
+                                                            iconBmp.Freeze();
+                                                            extractedIcon = iconBmp;
+                                                        }
+                                                        finally
+                                                        {
+                                                            DestroyIcon(hIcon);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            catch { }
+
+                                            return new ProcessMetadata(friendly, extractedIcon);
+                                        });
+
+                                        string displayName = meta.FriendlyName;
+                                        BitmapSource? icon = meta.Icon;
+
+                                        if (!currentModels.TryGetValue(procName, out var existing))
+                                        {
+                                            var channel = DetermineChannelForProcess(procName);
+                                            existing = new AppSessionModel
+                                            {
+                                                ProcessId = pid,
+                                                ProcessName = procName,
+                                                DisplayName = displayName,
+                                                Icon = icon,
+                                                Channel = channel,
+                                                Volume = s.SimpleAudioVolume.Volume,
+                                                IsMuted = s.SimpleAudioVolume.Mute
+                                            };
+                                            currentModels[procName] = existing;
+                                        }
+                                        else if (isActive)
+                                        {
+                                            // Active session on this device takes precedence (e.g. playing on secondary device)
+                                            existing.ProcessId = pid;
+                                            existing.DisplayName = displayName;
+                                            if (icon != null && existing.Icon == null) existing.Icon = icon;
+                                            existing.Volume = s.SimpleAudioVolume.Volume;
+                                            existing.IsMuted = s.SimpleAudioVolume.Mute;
+                                        }
+
+                                        var assignedChannel = existing.Channel;
+                                        string routeCacheKey = $"{pid}:{procName}";
+                                        if (!_configService.Config.UseSameDeviceOnAllChannels)
+                                        {
+                                            string? targetDevId = assignedChannel switch
+                                            {
+                                                AppChannel.Media => _configService.Config.MediaDeviceId,
+                                                AppChannel.Chat => _configService.Config.ChatDeviceId,
+                                                AppChannel.Game => _configService.Config.GameDeviceId,
+                                                _ => _configService.Config.MasterDeviceId
+                                            };
+
+                                            if (!string.IsNullOrEmpty(targetDevId))
+                                            {
+                                                if (!_lastRoutedDeviceByProcess.TryGetValue(routeCacheKey, out var prevDevId) ||
+                                                    !string.Equals(prevDevId, targetDevId, StringComparison.OrdinalIgnoreCase))
+                                                {
+                                                    _lastRoutedDeviceByProcess[routeCacheKey] = targetDevId;
+                                                    _routingService?.RouteAppToDevice(procName, targetDevId);
                                                 }
                                             }
                                         }
-                                    }
-                                    catch { }
-
-                                    return new ProcessMetadata(friendly, extractedIcon);
-                                });
-
-                                proc.Dispose();
-
-                                string displayName = meta.FriendlyName;
-                                BitmapSource? icon = meta.Icon;
-
-                                if (!currentModels.TryGetValue(procName, out var existing))
-                                {
-                                    var channel = DetermineChannelForProcess(procName);
-                                    existing = new AppSessionModel
-                                    {
-                                        ProcessId = pid,
-                                        ProcessName = procName,
-                                        DisplayName = displayName,
-                                        Icon = icon,
-                                        Channel = channel,
-                                        Volume = s.SimpleAudioVolume.Volume,
-                                        IsMuted = s.SimpleAudioVolume.Mute
-                                    };
-                                    currentModels[procName] = existing;
-                                }
-                                else if (isActive)
-                                {
-                                    // Active session on this device takes precedence (e.g. playing on secondary device)
-                                    existing.ProcessId = pid;
-                                    existing.DisplayName = displayName;
-                                    if (icon != null && existing.Icon == null) existing.Icon = icon;
-                                    existing.Volume = s.SimpleAudioVolume.Volume;
-                                    existing.IsMuted = s.SimpleAudioVolume.Mute;
-                                }
-
-                                var assignedChannel = existing.Channel;
-                                string routeCacheKey = $"{pid}:{procName}";
-                                if (!_configService.Config.UseSameDeviceOnAllChannels)
-                                {
-                                    string? targetDevId = assignedChannel switch
-                                    {
-                                        AppChannel.Media => _configService.Config.MediaDeviceId,
-                                        AppChannel.Chat => _configService.Config.ChatDeviceId,
-                                        AppChannel.Game => _configService.Config.GameDeviceId,
-                                        _ => _configService.Config.MasterDeviceId
-                                    };
-
-                                    if (!string.IsNullOrEmpty(targetDevId))
-                                    {
-                                        if (!_lastRoutedDeviceByProcess.TryGetValue(routeCacheKey, out var prevDevId) ||
-                                            !string.Equals(prevDevId, targetDevId, StringComparison.OrdinalIgnoreCase))
+                                        else if (_lastRoutedDeviceByProcess.Count > 0)
                                         {
-                                            _lastRoutedDeviceByProcess[routeCacheKey] = targetDevId;
-                                            _routingService?.RouteAppToDevice(procName, targetDevId);
+                                            _lastRoutedDeviceByProcess.Clear();
                                         }
+
+                                        var client = new SessionEventClient(this);
+                                        try { s.RegisterEventClient(client); } catch { }
+
+                                        newTracked.Add(new TrackedSession
+                                        {
+                                            ProcessId = pid,
+                                            ProcessName = procName,
+                                            IsSystemSounds = false,
+                                            Channel = assignedChannel,
+                                            Session = s,
+                                            Meter = s.AudioMeterInformation,
+                                            Volume = s.SimpleAudioVolume,
+                                            Model = existing,
+                                            EventClient = client
+                                        });
+                                        ownershipTransferred = true;
                                     }
                                 }
-                                else if (_lastRoutedDeviceByProcess.Count > 0)
+                                catch { }
+                                finally
                                 {
-                                    _lastRoutedDeviceByProcess.Clear();
+                                    if (!ownershipTransferred && s != null)
+                                    {
+                                        try { s.Dispose(); } catch { }
+                                        try { GC.SuppressFinalize(s); } catch { }
+                                    }
                                 }
-
-                                var client = new SessionEventClient(this);
-                                try { s.RegisterEventClient(client); } catch { }
-
-                                newTracked.Add(new TrackedSession
-                                {
-                                    ProcessId = pid,
-                                    ProcessName = procName,
-                                    IsSystemSounds = false,
-                                    Channel = assignedChannel,
-                                    Session = s,
-                                    Meter = s.AudioMeterInformation,
-                                    Volume = s.SimpleAudioVolume,
-                                    Model = existing,
-                                    EventClient = client
-                                });
                             }
                         }
                         catch
@@ -1244,6 +1263,7 @@ namespace NovaSonics.Services
 
         public void SetActive(bool isActive)
         {
+            _isActive = isActive;
             if (isActive)
             {
                 _peakTimer?.Change(0, 33);
@@ -1257,20 +1277,21 @@ namespace NovaSonics.Services
                 MediaPeak = 0;
                 ChatPeak = 0;
                 MicPeak = 0;
-                lock (_sessionLock)
+                Application.Current?.Dispatcher?.BeginInvoke(() =>
                 {
                     foreach (var s in ActiveSessions)
                     {
                         s.PeakValue = 0;
                     }
-                }
+                });
                 _sessionRefreshTimer?.Change(5000, 5000);
             }
         }
 
         public void Dispose()
         {
-            try { _enumerator.UnregisterEndpointNotificationCallback(this); } catch { }
+            _disposed = true;
+            try { _enumerator?.UnregisterEndpointNotificationCallback(this); } catch { }
             _peakTimer?.Dispose();
             _sessionRefreshTimer?.Dispose();
             _pidToProcessNameCache.Clear();
@@ -1317,7 +1338,8 @@ namespace NovaSonics.Services
                 try { dev.Dispose(); } catch { }
             }
 
-            try { _enumerator.Dispose(); } catch { }
+            try { _enumerator?.Dispose(); } catch { }
+            _enumerator = null;
         }
 
         #region IMMNotificationClient Implementation

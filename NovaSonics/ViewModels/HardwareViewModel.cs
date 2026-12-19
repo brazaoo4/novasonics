@@ -96,19 +96,27 @@ namespace NovaSonics.ViewModels
             {
                 Application.Current?.Dispatcher?.BeginInvoke(() =>
                 {
+                    var st = _headsetService.Status;
+                    bool needsMicHeal = st.IsHeadsetOnline && st.MicVolumeLevel == 0 && _configService.Config.HardwareMicVolume > 0;
+                    int healTarget = _configService.Config.HardwareMicVolume;
+
                     _isSyncingFromDevice = true;
                     try
                     {
-                        var st = _headsetService.Status;
                         SidetoneLevel = st.SidetoneLevel;
                         InactiveTimerMinutes = st.InactiveTimerMinutes;
                         MicMuteBrightness = st.MicMuteBrightness;
-                        HardwareMicVolume = st.MicVolumeLevel;
+                        HardwareMicVolume = needsMicHeal ? healTarget : st.MicVolumeLevel;
                         VolumeLimiterEnabled = st.VolumeLimiterEnabled;
                     }
                     finally
                     {
                         _isSyncingFromDevice = false;
+                    }
+
+                    if (needsMicHeal)
+                    {
+                        _ = _headsetService.SetMicVolumeLevelAsync(healTarget);
                     }
                 });
             };

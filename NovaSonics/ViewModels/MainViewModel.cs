@@ -110,6 +110,17 @@ namespace NovaSonics.ViewModels
             UpdateUiTimerState();
         }
 
+        public void OnSystemDeviceChange()
+        {
+            _headsetService.NotifyDeviceTopologyChanged();
+            _deviceService.TriggerTopologyCheck(forceEvaluatePriority: false);
+        }
+
+        public void OnWindowShown()
+        {
+            _deviceService.TriggerTopologyCheck(forceEvaluatePriority: false);
+        }
+
         private void UpdateUiTimerState()
         {
             bool shouldRun = _isWindowActive && (SelectedTabIndex == 0);
@@ -175,15 +186,6 @@ namespace NovaSonics.ViewModels
             {
                 DeviceManagerVM.RefreshLists();
                 MixerVM.RebindSelectedDevices();
-                if (isOnline)
-                {
-                    // Headset EEPROM retains hardware EQ across power cycles.
-                    // If hardware mic volume in config is configured, ensure it is active on the headset.
-                    if (_configService.Config.HardwareMicVolume > 0)
-                    {
-                        _ = _headsetService.SetMicVolumeLevelAsync(_configService.Config.HardwareMicVolume);
-                    }
-                }
             });
         }
 

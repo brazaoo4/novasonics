@@ -158,6 +158,10 @@ namespace NovaSonics
             {
                 _mainWindow.WindowState = WindowState.Minimized;
                 _mainWindow.Hide();
+                // Ensure the Win32 HWND exists even when launched hidden so global hotkeys,
+                // WM_DEVICECHANGE hardware notifications, and single-instance wake messages work in tray.
+                try { new System.Windows.Interop.WindowInteropHelper(_mainWindow).EnsureHandle(); } catch { }
+                mainVm.SetUiActive(false);
             }
             else
             {
@@ -166,10 +170,10 @@ namespace NovaSonics
 
             // Initialize background timers and USB HID polling AFTER MainWindow is rendered
             mainVm.StartServices();
-            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+            Task.Run(() =>
             {
-                _mixerService.Initialize();
-            }));
+                try { _mixerService.Initialize(); } catch { }
+            });
         }
 
         protected override void OnSessionEnding(SessionEndingCancelEventArgs e)

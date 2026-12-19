@@ -156,3 +156,32 @@ This document records all root causes discovered during the Phase 0A emergency c
       - Added an auto-switch check when `AutoSwitchEnabled` is active: evaluates the first online, non-excluded endpoint (`topAvailable`). If its endpoint ID differs from `_deviceService.CurrentDefaultDevice?.Id`, automatically invokes `_deviceService.SwitchToDevice(targetId)` and displays a toast notification.
       - Hooked `OnAutoSwitchEnabledChanged(true)` to call `SavePriorityList()`, ensuring turning on auto-switch immediately aligns the active device with the top priority available endpoint.
 
+---
+
+## Part 5: Headset Wireless Reliability, Modern Standby & Background Tray Auto-Switch Hardening (v1.1.4)
+
+28. **BUG-QA-28: Headset Connect Flash-Write Contention, Aggressive `0xB0` Polling & Zombie HID Handles (`ArctisNova7Device.cs`, `MainViewModel.cs`, `HardwareViewModel.cs`, `SystemPowerMonitor.cs`)** — `[FIXED]`
+    * **Finding**: Users reported the Arctis Nova 7 frequently failing to connect to laptops and requiring repeated resets in SteelSeries GG. Forensic audit against decrypted `base_arctis_nova_7_gen2_tx.edevice` revealed five compounding root causes:
+      1. `MainViewModel.OnPowerStateChanged(true)` unconditionally wrote `0x37` (mic volume) at `t = 0ms` mid-RF-handshake and scheduled `0x09` (`save_to_flash`, 1500ms MCU block) on **every single headset connect/reconnect**, risking NVRAM/MCU lockups if sleep/disconnect occurred during flash erase/program.
+      2. `PollingLoop` hammered `0xB0` every `750ms` offline / `1000ms` online (~115k packets/day), violating the firmware's `30ms` inter-command spacing (`time-between-commands`), interfering with pairing/RF handshakes, and contending with `SteelSeriesEngine.exe` on `0xFFC0`. SteelSeries Engine itself never polls `0xB0` in a loop and relies on passive `0xFF00` sync interrupts (`0xB9`/`0xB7`/`0xBB`/`0x45`).
+      3. `SendAndReceiveCommand` swallowed `IOException`/`ObjectDisposedException` and returned `null` without closing broken `_commandStream`, and `AsyncEventReaderLoop` never closed broken `_syncStream`, leaving zombie HID handles across USB disconnects/replugs or Modern Standby wake.
+      4. `SystemEvents.PowerModeChanged` does not fire reliably on Windows 11 Modern Standby (`S0ix`) laptops, so HID handles were never released across standby transitions and queued `0x09` flash commits were not cancelled on disconnect/suspend.
+      5. Hardware register writes (`0x37`, `0x39`, `0x3A`, `0xA3`, `0xAE`) did not verify `Status.IsHeadsetOnline` before writing to the dongle.
+    * **Fix**:
+      - Added `SystemPowerMonitor` using Win32 `PowrProf.dll!PowerRegisterSuspendResumeNotification` (`DEVICE_NOTIFY_CALLBACK`) alongside `SystemEvents.PowerModeChanged` to catch both S3 and Modern Standby S0ix transitions.
+      - Removed unconditional `SetMicVolumeLevelAsync` from `MainViewModel.OnPowerStateChanged`; `HardwareViewModel` now heals hardware mic gain only if `0x20` readback after 1500ms settle genuinely reports `0` while config > 0.
+      - Switched `ArctisNova7Device` to passive-first `_syncStream` + `HidSharp.DeviceList.Local.Changed` + `WM_DEVICECHANGE` event handling, backing off safety-net `0xB0` heartbeats to `10s` online / `15s` offline (and `10s` quiet when unpaired/pairing `0x00`/`0x01`), and yielding `_commandStream` cleanly whenever `SteelSeriesEngine` is running.
+      - Enforced strict `35ms` inter-command pacing (`WaitCommandSpacingLocked`), `1600ms` post-`0x09` lockout, `1500ms` post-connect settle before `0x20`/`0xA0` readback, immediate `CancelPendingFlashCommit()` on disconnect/suspend, and immediate stream teardown on `IOException`/`ObjectDisposedException` or 2 consecutive command timeouts.
+
+29. **BUG-QA-29: Background Tray Device Detection Missed Until Window Opened & `AudioSessionControl.Finalize()` Crash (`DeviceSwitchService.cs`, `WasapiSessionMixer.cs`, `AudioRoutingService.cs`, `App.xaml.cs`, `MainWindow.xaml.cs`)** — `[FIXED]`
+    * **Finding**: New priority devices (Bluetooth speakers, HDMI/DP monitors, USB headsets) frequently failed to trigger auto-switching while NovaSonics sat in the system tray until the user opened the window. Additionally, `crash.log` recorded an unhandled `COMException (0x80070490)` inside `NAudio.CoreAudioApi.AudioSessionControl.Finalize()`. Root causes:
+      1. `DeviceSwitchService`, `WasapiSessionMixer`, and `AudioRoutingService` instantiated `MMDeviceEnumerator` on the WPF UI STA thread during `App.OnStartup`, then invoked COM calls from MTA ThreadPool threads (`OnTopologyChangedDebounced`, `OnDefaultDeviceChanged`, `_sessionRefreshTimer`), causing cross-apartment STA/MTA marshaling stalls and silently swallowed exceptions (`catch { }`).
+      2. Launching with `--minimized` hid `MainWindow` before `EnsureHandle()` created its Win32 `HWND`, preventing `SourceInitialized` (hotkeys, `WM_DEVICECHANGE`) and leaving `MainViewModel._isWindowActive = true` until first open/close.
+      3. Failed `SwitchToDevice()` attempts during Bluetooth A2DP / HDMI activation still inserted the device into `_knownOnlineDeviceIds`, permanently suppressing retries; `_switchCooldownExpiry` dropped non-matching external PnP snap-backs; `_pendingDefaultDeviceExpiry` masked real default checks; and `"2- "` Windows USB re-enumeration prefixes broke priority matching.
+      4. `DeviceSwitchService` had no fallback if `IMMNotificationClient` callbacks were dropped across Modern Standby or `AudioSrv` restarts.
+    * **Fix**:
+      - Migrated all `MMDeviceEnumerator` creation and `IMMNotificationClient` registration to MTA / apartment-local instances across `DeviceSwitchService`, `WasapiSessionMixer`, and `AudioRoutingService`.
+      - Added `WindowInteropHelper.EnsureHandle()` + `SetUiActive(false)` on `--minimized` startup, hooked `WM_DEVICECHANGE` in `MainWindow.HwndHook`, and added a lightweight `5s` MTA topology watchdog in `DeviceSwitchService` that detects missed endpoint changes and auto-re-registers `IMMNotificationClient`.
+      - Hardened `OnTopologyChangedDebounced` with failed-switch retry (up to 3× @ 1200ms without poisoning `_knownOnlineDeviceIds`), 1500ms post-connect verification (clearing `_pendingDefaultDeviceId` first), `_userManualOverrideDeviceId` tracking, and `NormalizeDeviceName()` stripping `"2- "` USB prefixes.
+      - Wrapped every `AudioSessionControl` in `WasapiSessionMixer.RefreshSessions()` with deterministic disposal + `GC.SuppressFinalize()` to prevent `AudioSessionControl.Finalize()` crashes.
+

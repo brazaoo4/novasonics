@@ -26,6 +26,10 @@ namespace NovaSonics
         private IntPtr _hwnd;
 
         private const int WM_HOTKEY = 0x0312;
+        private const int WM_DEVICECHANGE = 0x0219;
+        private const int DBT_DEVNODES_CHANGED = 0x0007;
+        private const int DBT_DEVICEARRIVAL = 0x8000;
+        private const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
         private const uint MOD_ALT = 0x0001;
         private const uint MOD_CONTROL = 0x0002;
         private const int HOTKEY_PREV_DEVICE = 9001;
@@ -112,6 +116,16 @@ namespace NovaSonics
             {
                 ShowWindow();
                 handled = true;
+                return IntPtr.Zero;
+            }
+
+            if (msg == WM_DEVICECHANGE)
+            {
+                int eventType = wParam.ToInt32();
+                if (eventType == DBT_DEVNODES_CHANGED || eventType == DBT_DEVICEARRIVAL || eventType == DBT_DEVICEREMOVECOMPLETE)
+                {
+                    _viewModel.OnSystemDeviceChange();
+                }
                 return IntPtr.Zero;
             }
 
@@ -324,6 +338,7 @@ namespace NovaSonics
                 try { SetForegroundWindow(_hwnd); } catch { }
             }
             UpdateUiActiveState();
+            _viewModel.OnWindowShown();
         }
 
         private void UpdateUiActiveState()
