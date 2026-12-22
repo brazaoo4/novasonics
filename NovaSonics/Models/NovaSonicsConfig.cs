@@ -93,9 +93,11 @@ namespace NovaSonics.Models
 
             PriorityDevices ??= new List<string>();
             PriorityDevices.RemoveAll(string.IsNullOrWhiteSpace);
+            DeduplicateDeviceNames(PriorityDevices);
 
             ExcludedDevices ??= new List<string>();
             ExcludedDevices.RemoveAll(string.IsNullOrWhiteSpace);
+            DeduplicateDeviceNames(ExcludedDevices);
 
             ChannelEqualizerBands ??= new Dictionary<string, float[]>();
             var invalidBandKeys = new List<string>();
@@ -119,6 +121,29 @@ namespace NovaSonics.Models
             AppChannelAssignments ??= new Dictionary<string, string>();
             AppChannelAssignments.Remove("audiodg");
             AppChannelAssignments.Remove("audiodg.exe");
+        }
+
+        private static void DeduplicateDeviceNames(List<string> names)
+        {
+            if (names.Count <= 1) return;
+
+            var seenNormalized = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+            int writeIdx = 0;
+            for (int i = 0; i < names.Count; i++)
+            {
+                string trimmed = names[i].Trim();
+                string normalized = Services.DeviceSwitchService.NormalizeDeviceName(trimmed);
+                if (string.IsNullOrEmpty(normalized)) continue;
+                if (seenNormalized.Add(normalized))
+                {
+                    names[writeIdx++] = trimmed;
+                }
+            }
+
+            if (writeIdx < names.Count)
+            {
+                names.RemoveRange(writeIdx, names.Count - writeIdx);
+            }
         }
     }
 }

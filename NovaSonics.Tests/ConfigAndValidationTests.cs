@@ -78,6 +78,31 @@ public sealed class ConfigAndValidationTests
     }
 
     [Fact]
+    public void ValidateAndSanitize_DeduplicatesNormalizedPriorityAndExcludedDevices()
+    {
+        var cfg = new NovaSonicsConfig
+        {
+            PriorityDevices = new()
+            {
+                "Headphones (Arctis Nova 7)",
+                "Speakers (Realtek(R) Audio)",
+                "Headphones (2- Arctis Nova 7)",
+                "speakers (realtek(r) audio)"
+            },
+            ExcludedDevices = new()
+            {
+                "Monitor (NVIDIA High Definition Audio)",
+                "Monitor (3 - NVIDIA High Definition Audio)"
+            }
+        };
+
+        cfg.ValidateAndSanitize();
+
+        Assert.Equal(new[] { "Headphones (Arctis Nova 7)", "Speakers (Realtek(R) Audio)" }, cfg.PriorityDevices);
+        Assert.Equal(new[] { "Monitor (NVIDIA High Definition Audio)" }, cfg.ExcludedDevices);
+    }
+
+    [Fact]
     public void ConfigService_AtomicSave_CorruptRecovery_And_ImportGuards()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), "NovaSonics_Test_" + Path.GetRandomFileName());

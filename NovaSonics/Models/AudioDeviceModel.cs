@@ -28,6 +28,11 @@ namespace NovaSonics.Models
         [ObservableProperty]
         private bool _isNextDevice;
 
+        [ObservableProperty]
+        private bool _canRemove;
+
+        internal System.Collections.Generic.IReadOnlyList<string> AliasNames { get; set; } = System.Array.Empty<string>();
+
         public bool IsNovaHeadset => IsNovaHeadsetName(Name, Description);
 
         public static bool IsNovaHeadsetName(string? friendlyName, string? deviceFriendlyName = null)

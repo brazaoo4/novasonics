@@ -134,7 +134,8 @@ Uses NAudio 3's `MMDeviceNotificationClient` (source-generated COM via `ComWrapp
 * **Pure MTA COM Isolation & Background Topology Watchdog**:
   * Registers `IMMNotificationClient` on an MTA ThreadPool thread and creates apartment-local `MMDeviceEnumerator` instances per operation, eliminating STA/MTA COM marshaling stalls while hidden in the system tray.
   * Supplements `IMMNotificationClient` and `WM_DEVICECHANGE` with a lightweight `5s` MTA watchdog that detects missed endpoint arrivals/removals (e.g., after Modern Standby S0ix or `AudioSrv` restarts) and automatically refreshes notification registration.
-  * Normalizes Windows USB re-enumeration prefixes (e.g. `"(2- Arctis Nova 7)"`) when matching `PriorityDevices` and `ExcludedDevices`, retries failed switches during Bluetooth A2DP / HDMI activation (up to 3× @ `1200ms`) without poisoning `_knownOnlineDeviceIds`, and runs a `1500ms` post-connect verification pass to defeat Windows PnP snap-backs.
+  * Deduplicates playback endpoints across three passes—exact `FriendlyName`, `NormalizeDeviceName()` (stripping Windows USB `(2- ...)` prefixes), and hardware profile key (Bluetooth MAC + service GUID across `INTELAUDIO`/`BTHENUM`, or non-base `PKEY_Device_ContainerId` + `FormFactor`)—while preserving simultaneously active dual endpoints, filtering unreferenced `NotPresent`/`Disabled` ghosts, inheriting priority from absorbed aliases, and enabling one-click **Forget** removal of stale offline entries in Device Manager.
+  * Retries failed switches during Bluetooth A2DP / HDMI activation (up to 3× @ `1200ms`) without poisoning `_knownOnlineDeviceIds`, and runs a `1500ms` post-connect verification pass to defeat Windows PnP snap-backs.
 * **Sleep/Wake Suppression**:
   * Uses `SystemPowerMonitor` (`PowerRegisterSuspendResumeNotification` + `PowerModeChanged`) to suppress switching during S3 and Modern Standby `S0ix` suspend, then re-registers `IMMNotificationClient` and re-evaluates priority after a `2500ms` wake settle delay.
 * **Registry PropertyStore Sanitizer & Application Unpinning (`PurgeStalePropertyStoreKeys`)**:
@@ -158,13 +159,13 @@ Routes individual mixer channels (`Game`, `Media`, `Chat`, `Mic`) to specific ph
 * Persists configuration to `%APPDATA%\NovaSonics\config.json` with a `.bak` backup copy (`config.bak.json`) using reflection-free `System.Text.Json` source generation (`NovaSonicsJsonContext`).
 * Uses `.NET 10` `System.Threading.Lock` (`SyncRoot`), `FileStream.Flush(flushToDisk: true)`, and an atomic `.tmp` swap file write pattern (`File.Copy(configPath, bakPath, true); File.Move(tmpPath, configPath, overwrite: true)`), completely preventing file corruption during sudden system shutdowns.
 * Decouples `LaunchAtStartup` (per-user Windows Run key, preserving Inno Setup's choice on first run), `StartMinimizedToTray` (close-to-tray behavior), and `GlobalHotkeysEnabled` (live hotkey registration toggle).
-* Runs `NovaSonicsConfig.ValidateAndSanitize()` on `Load`, `Save`, `Export`, and `Import` to clamp all volume/balance/hardware fields (`HardwareMicVolume` in `1..7`), validate 10-band EQ arrays, and initialize null collections.
+* Runs `NovaSonicsConfig.ValidateAndSanitize()` on `Load`, `Save`, `Export`, and `Import` to clamp all volume/balance/hardware fields (`HardwareMicVolume` in `1..7`), validate 10-band EQ arrays, deduplicate normalized `PriorityDevices`/`ExcludedDevices` entries, and initialize null collections.
 
 #### 6. `UpdateService.cs` (Dual-Mode Verified In-App GitHub Release Updater)
 Provides autonomous, one-click in-place application updates for both Installed (`Inno Setup`) and Portable (`ZIP`) installations directly from the Settings tab:
 * **Installation Mode Detection**:
   * Detects presence of `unins000.exe` in `AppContext.BaseDirectory` to identify `IsInstalledVersion`.
-  * Exposes `CurrentVersionDisplay` (e.g. `v1.2.2 (Installed)` or `v1.2.2 (Portable)`).
+  * Exposes `CurrentVersionDisplay` (e.g. `v1.2.3 (Installed)` or `v1.2.3 (Portable)`).
 * **GitHub Releases API Query & Origin Validation**:
   * Queries `https://api.github.com/repos/brazaoo4/novasonics/releases/latest` with a 10s timeout and `User-Agent: NovaSonics-Updater`.
   * Enforces HTTPS GitHub release URLs (`github.com/brazaoo4/novasonics/releases/download/`) for both payload and `SHA256SUMS.txt` assets, validates every HTTP redirect hop (`AllowAutoRedirect = false`) against GitHub release CDN HTTPS hosts only, and requires both verified assets before advertising `IsUpdateAvailable`.

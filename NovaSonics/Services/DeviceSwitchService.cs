@@ -16,6 +16,61 @@ namespace NovaSonics.Services
         [GeneratedRegex(@"\(\s*\d+\s*-\s*")]
         private static partial Regex WindowsNumericPrefixRegex();
 
+        [GeneratedRegex(@"BTHENUM\\\{(?<service>[0-9a-fA-F\-]+)\}[^\\]*\\[^\\]*&(?<mac>[0-9a-fA-F]{12})(?:_|$)", RegexOptions.IgnoreCase)]
+        private static partial Regex BluetoothEndpointIdentityRegex();
+
+        private static readonly Guid BaseComputerContainerId = new("00000000-0000-0000-ffff-ffffffffffff");
+        private static readonly PropertyKey PKeyDeviceContainerId = new(new Guid("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c"), 2);
+        private static readonly PropertyKey PKeyAudioEndpointFormFactor = new(new Guid("1da5d803-d492-4edd-8c23-e0c0ffee7f0e"), 0);
+        private static readonly PropertyKey PKeyDeviceIsPresent = new(new Guid("039c335a-b204-48d5-a758-8aacd27fa183"), 2);
+        private static readonly PropertyKey PKeyEndpointLastActive = new(new Guid("194ef948-7cdb-403e-9f47-19418f7b24fd"), 2);
+        private static readonly PropertyKey PKeyDevicePnpPath = new(new Guid("b3f8fa53-0004-438e-9003-51a46e139bfc"), 2);
+        private static readonly PropertyKey PKeyDeviceBluetoothPath = new(new Guid("b3f8fa53-0004-438e-9003-51a46e139bfc"), 39);
+
+        internal sealed record EndpointSnapshot(
+            string Id,
+            string FriendlyName,
+            string DeviceFriendlyName,
+            DeviceState State,
+            Guid ContainerId = default,
+            int? FormFactor = null,
+            string? HardwareGroupKey = null,
+            DateTime? LastActiveUtc = null,
+            bool? IsPresent = null);
+
+        private sealed class MergedEndpointGroup
+        {
+            public EndpointSnapshot Chosen { get; }
+            public HashSet<string> AliasNames { get; }
+
+            public MergedEndpointGroup(EndpointSnapshot chosen, IEnumerable<string>? extraAliases = null)
+            {
+                Chosen = chosen;
+                AliasNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { chosen.FriendlyName };
+                if (extraAliases != null)
+                {
+                    foreach (var alias in extraAliases)
+                    {
+                        if (!string.IsNullOrWhiteSpace(alias))
+                        {
+                            AliasNames.Add(alias);
+                        }
+                    }
+                }
+            }
+
+            public void AbsorbAliases(IEnumerable<string> aliases)
+            {
+                foreach (var alias in aliases)
+                {
+                    if (!string.IsNullOrWhiteSpace(alias))
+                    {
+                        AliasNames.Add(alias);
+                    }
+                }
+            }
+        }
+
         private readonly IConfigService _configService;
         private readonly IHeadsetService? _headsetService;
         private readonly INotificationService? _notificationService;
@@ -100,6 +155,39 @@ namespace NovaSonics.Services
             return WindowsNumericPrefixRegex().Replace(name, "(").Trim();
         }
 
+        internal static bool NormalizedDeviceNameEquals(string? a, string? b)
+        {
+            if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+            return string.Equals(NormalizeDeviceName(a), NormalizeDeviceName(b), StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsDistinctHardwareContainerId(Guid containerId)
+        {
+            return containerId != Guid.Empty && containerId != BaseComputerContainerId;
+        }
+
+        internal static string? BuildHardwareGroupKey(Guid containerId, int? formFactor, string? pnpPath, string? bluetoothPath)
+        {
+            foreach (var candidate in new[] { bluetoothPath, pnpPath })
+            {
+                if (string.IsNullOrWhiteSpace(candidate)) continue;
+                var match = BluetoothEndpointIdentityRegex().Match(candidate);
+                if (match.Success)
+                {
+                    string mac = match.Groups["mac"].Value.ToUpperInvariant();
+                    string service = match.Groups["service"].Value.ToUpperInvariant();
+                    return $"bt:{mac}:{service}";
+                }
+            }
+
+            if (IsDistinctHardwareContainerId(containerId) && formFactor.HasValue)
+            {
+                return $"cid:{containerId:D}:{formFactor.Value}";
+            }
+
+            return null;
+        }
+
         internal static bool DeviceNameMatches(string actualFriendlyName, string savedEntry)
         {
             if (string.IsNullOrWhiteSpace(actualFriendlyName) || string.IsNullOrWhiteSpace(savedEntry))
@@ -115,6 +203,319 @@ namespace NovaSonics.Services
             string normSaved = NormalizeDeviceName(savedEntry);
             return normActual.Contains(normSaved, StringComparison.OrdinalIgnoreCase) ||
                    normSaved.Contains(normActual, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static EndpointSnapshot? CaptureEndpointSnapshot(MMDevice ep)
+        {
+            try
+            {
+                string friendlyName = ep.FriendlyName;
+                if (string.IsNullOrWhiteSpace(friendlyName) ||
+                    friendlyName.Contains("SteelSeries Sonar", StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+
+                string id = ep.ID;
+                DeviceState state = ep.State;
+                string safeDeviceFriendly = friendlyName;
+                try { safeDeviceFriendly = ep.DeviceFriendlyName; } catch { }
+
+                Guid containerId = Guid.Empty;
+                int? formFactor = null;
+                DateTime? lastActiveUtc = null;
+                bool? isPresent = null;
+                string? pnpPath = null;
+                string? bluetoothPath = null;
+
+                try
+                {
+                    var props = ep.Properties;
+                    if (props != null)
+                    {
+                        if (props.Contains(PKeyDeviceContainerId))
+                        {
+                            object? raw = props[PKeyDeviceContainerId].Value;
+                            if (raw is Guid g)
+                            {
+                                containerId = g;
+                            }
+                            else if (raw is string s && Guid.TryParse(s, out Guid parsed))
+                            {
+                                containerId = parsed;
+                            }
+                        }
+
+                        if (props.Contains(PKeyAudioEndpointFormFactor))
+                        {
+                            object? raw = props[PKeyAudioEndpointFormFactor].Value;
+                            if (raw != null)
+                            {
+                                formFactor = Convert.ToInt32(raw, System.Globalization.CultureInfo.InvariantCulture);
+                            }
+                        }
+
+                        if (props.Contains(PKeyEndpointLastActive))
+                        {
+                            object? raw = props[PKeyEndpointLastActive].Value;
+                            if (raw is DateTime dt)
+                            {
+                                lastActiveUtc = dt.Kind == DateTimeKind.Utc ? dt : dt.ToUniversalTime();
+                            }
+                        }
+
+                        if (props.Contains(PKeyDeviceIsPresent))
+                        {
+                            object? raw = props[PKeyDeviceIsPresent].Value;
+                            if (raw is bool b)
+                            {
+                                isPresent = b;
+                            }
+                        }
+
+                        if (props.Contains(PKeyDevicePnpPath))
+                        {
+                            pnpPath = props[PKeyDevicePnpPath].Value as string;
+                        }
+
+                        if (props.Contains(PKeyDeviceBluetoothPath))
+                        {
+                            bluetoothPath = props[PKeyDeviceBluetoothPath].Value as string;
+                        }
+                    }
+                }
+                catch { }
+
+                string? hardwareGroupKey = BuildHardwareGroupKey(containerId, formFactor, pnpPath, bluetoothPath);
+                return new EndpointSnapshot(
+                    id,
+                    friendlyName,
+                    safeDeviceFriendly,
+                    state,
+                    containerId,
+                    formFactor,
+                    hardwareGroupKey,
+                    lastActiveUtc,
+                    isPresent);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static int GetStateRank(DeviceState state) => state switch
+        {
+            DeviceState.Active => 3,
+            DeviceState.Unplugged => 2,
+            DeviceState.NotPresent => 1,
+            DeviceState.Disabled => 0,
+            _ => 0
+        };
+
+        private static int FindPriorityIndex(string name, IReadOnlyList<string> priorityList)
+        {
+            for (int i = 0; i < priorityList.Count; i++)
+            {
+                if (DeviceNameMatches(name, priorityList[i]))
+                {
+                    return i;
+                }
+            }
+            return 999;
+        }
+
+        private static int CompareEndpointPreference(
+            EndpointSnapshot a,
+            EndpointSnapshot b,
+            string defaultId,
+            IReadOnlyList<string> priorityList)
+        {
+            int stateCmp = GetStateRank(a.State).CompareTo(GetStateRank(b.State));
+            if (stateCmp != 0) return stateCmp;
+
+            bool aDefault = !string.IsNullOrEmpty(defaultId) && string.Equals(a.Id, defaultId, StringComparison.OrdinalIgnoreCase);
+            bool bDefault = !string.IsNullOrEmpty(defaultId) && string.Equals(b.Id, defaultId, StringComparison.OrdinalIgnoreCase);
+            if (aDefault != bDefault) return aDefault ? 1 : -1;
+
+            DateTime aLast = a.LastActiveUtc ?? DateTime.MinValue;
+            DateTime bLast = b.LastActiveUtc ?? DateTime.MinValue;
+            int lastCmp = aLast.CompareTo(bLast);
+            if (lastCmp != 0) return lastCmp;
+
+            bool aPresent = a.IsPresent == true;
+            bool bPresent = b.IsPresent == true;
+            if (aPresent != bPresent) return aPresent ? 1 : -1;
+
+            int aPrio = FindPriorityIndex(a.FriendlyName, priorityList);
+            int bPrio = FindPriorityIndex(b.FriendlyName, priorityList);
+            int prioCmp = bPrio.CompareTo(aPrio); // lower priority index is better
+            if (prioCmp != 0) return prioCmp;
+
+            int lenCmp = b.FriendlyName.Length.CompareTo(a.FriendlyName.Length); // shorter (non-numbered) name wins ties
+            if (lenCmp != 0) return lenCmp;
+
+            return StringComparer.OrdinalIgnoreCase.Compare(b.FriendlyName, a.FriendlyName);
+        }
+
+        private static List<MergedEndpointGroup> CollapseGroupCluster(
+            IEnumerable<MergedEndpointGroup> cluster,
+            string defaultId,
+            IReadOnlyList<string> priorityList)
+        {
+            var items = cluster.ToList();
+            if (items.Count <= 1) return items;
+
+            items.Sort((x, y) => CompareEndpointPreference(y.Chosen, x.Chosen, defaultId, priorityList));
+
+            var activeItems = items.Where(x => x.Chosen.State == DeviceState.Active).ToList();
+            var inactiveItems = items.Where(x => x.Chosen.State != DeviceState.Active).ToList();
+
+            if (activeItems.Count > 0)
+            {
+                // Keep all simultaneously Active endpoints (e.g. dual Game/Chat outputs or two identical USB headsets),
+                // while folding any offline/ghost duplicates into the highest-ranked active endpoint.
+                foreach (var inactive in inactiveItems)
+                {
+                    activeItems[0].AbsorbAliases(inactive.AliasNames);
+                }
+                return activeItems;
+            }
+
+            // All endpoints in this cluster are offline/ghost: keep only the single best representative.
+            var winner = items[0];
+            for (int i = 1; i < items.Count; i++)
+            {
+                winner.AbsorbAliases(items[i].AliasNames);
+            }
+            return new List<MergedEndpointGroup> { winner };
+        }
+
+        internal static List<AudioDeviceModel> BuildPlaybackDevices(
+            IReadOnlyList<EndpointSnapshot> snapshots,
+            string defaultId,
+            bool isHeadsetOnline,
+            IReadOnlyList<string> priorityList,
+            IReadOnlyList<string> excludedList)
+        {
+            // Pass 1: Collapse duplicate endpoints with the exact same FriendlyName
+            var pass1 = new List<MergedEndpointGroup>();
+            foreach (var g in snapshots.GroupBy(s => s.FriendlyName, StringComparer.OrdinalIgnoreCase))
+            {
+                var ordered = g.ToList();
+                ordered.Sort((x, y) => CompareEndpointPreference(y, x, defaultId, priorityList));
+                pass1.Add(new MergedEndpointGroup(ordered[0]));
+            }
+
+            // Pass 2: Collapse Windows USB re-enumeration duplicates ("(2- Device)" vs "(Device)")
+            var pass2 = new List<MergedEndpointGroup>();
+            foreach (var g in pass1.GroupBy(item => NormalizeDeviceName(item.Chosen.FriendlyName), StringComparer.OrdinalIgnoreCase))
+            {
+                pass2.AddRange(CollapseGroupCluster(g, defaultId, priorityList));
+            }
+
+            // Pass 3: Collapse same-hardware driver/rename duplicates (e.g. INTELAUDIO vs BTHENUM on same BT MAC/profile or ContainerId+FormFactor)
+            var pass3 = new List<MergedEndpointGroup>();
+            var hardwareGrouped = new List<MergedEndpointGroup>();
+            foreach (var item in pass2)
+            {
+                if (string.IsNullOrEmpty(item.Chosen.HardwareGroupKey))
+                {
+                    pass3.Add(item);
+                }
+                else
+                {
+                    hardwareGrouped.Add(item);
+                }
+            }
+
+            foreach (var g in hardwareGrouped.GroupBy(item => item.Chosen.HardwareGroupKey!, StringComparer.OrdinalIgnoreCase))
+            {
+                pass3.AddRange(CollapseGroupCluster(g, defaultId, priorityList));
+            }
+
+            var tempDevices = new List<AudioDeviceModel>();
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var group in pass3)
+            {
+                var chosen = group.Chosen;
+                string friendlyName = chosen.FriendlyName;
+                bool isExcluded = excludedList.Any(ex => DeviceNameMatches(friendlyName, ex));
+
+                int order = FindPriorityIndex(friendlyName, priorityList);
+                foreach (var alias in group.AliasNames)
+                {
+                    if (string.Equals(alias, friendlyName, StringComparison.OrdinalIgnoreCase)) continue;
+                    // Do not inherit priority from an alias that the user explicitly excluded
+                    if (excludedList.Any(ex => DeviceNameMatches(alias, ex))) continue;
+                    int aliasOrder = FindPriorityIndex(alias, priorityList);
+                    if (aliasOrder < order)
+                    {
+                        order = aliasOrder;
+                    }
+                }
+
+                // Skip unreferenced ghost endpoints (historical NotPresent or Windows-Disabled devices not saved by user)
+                bool isGhost = (chosen.State == DeviceState.NotPresent || chosen.State == DeviceState.Disabled)
+                               && order == 999
+                               && !isExcluded;
+                if (isGhost)
+                {
+                    continue;
+                }
+
+                foreach (var alias in group.AliasNames)
+                {
+                    seenNames.Add(alias);
+                }
+
+                bool isNova = AudioDeviceModel.IsNovaHeadsetName(friendlyName, chosen.DeviceFriendlyName);
+                bool isOnline = (chosen.State == DeviceState.Active) && (!isNova || isHeadsetOnline);
+                bool canRemove = !isOnline && (chosen.State == DeviceState.NotPresent || chosen.State == DeviceState.Disabled || string.IsNullOrEmpty(chosen.Id));
+
+                string description = isOnline
+                    ? chosen.DeviceFriendlyName
+                    : (isNova ? "Headset Powered Off / Offline" : "Disconnected / Offline");
+
+                tempDevices.Add(new AudioDeviceModel
+                {
+                    Id = chosen.Id,
+                    Name = friendlyName,
+                    Description = description,
+                    IsDefault = !string.IsNullOrEmpty(defaultId) && string.Equals(chosen.Id, defaultId, StringComparison.OrdinalIgnoreCase),
+                    IsOnline = isOnline,
+                    IsExcluded = isExcluded,
+                    PriorityOrder = order,
+                    CanRemove = canRemove,
+                    AliasNames = group.AliasNames.ToList()
+                });
+            }
+
+            for (int i = 0; i < priorityList.Count; i++)
+            {
+                string savedName = priorityList[i];
+                bool alreadyPresent = seenNames.Any(sn => DeviceNameMatches(sn, savedName));
+                if (!alreadyPresent)
+                {
+                    bool isExcluded = excludedList.Any(ex => DeviceNameMatches(savedName, ex));
+                    tempDevices.Add(new AudioDeviceModel
+                    {
+                        Id = string.Empty,
+                        Name = savedName,
+                        Description = "Disconnected / Offline",
+                        IsDefault = false,
+                        IsOnline = false,
+                        IsExcluded = isExcluded,
+                        PriorityOrder = i,
+                        CanRemove = true,
+                        AliasNames = new[] { savedName }
+                    });
+                    seenNames.Add(savedName);
+                }
+            }
+
+            return tempDevices.OrderBy(d => d.PriorityOrder).ThenBy(d => d.Name).ToList();
         }
 
         private void LogErrorThrottled(string source, Exception ex)
@@ -246,108 +647,24 @@ namespace NovaSonics.Services
                         excludedList = _configService.Config.ExcludedDevices?.ToList() ?? new List<string>();
                     }
 
-                    var endpointList = new List<(MMDevice Device, string FriendlyName)>();
+                    var snapshots = new List<EndpointSnapshot>();
                     foreach (var ep in endpoints)
                     {
                         try
                         {
-                            string friendlyName = ep.FriendlyName;
-                            if (friendlyName.Contains("SteelSeries Sonar", StringComparison.OrdinalIgnoreCase))
+                            var snap = CaptureEndpointSnapshot(ep);
+                            if (snap != null)
                             {
-                                ep.Dispose();
-                                continue;
+                                snapshots.Add(snap);
                             }
-                            endpointList.Add((ep, friendlyName));
                         }
-                        catch
+                        finally
                         {
                             try { ep.Dispose(); } catch { }
                         }
                     }
 
-                    var grouped = endpointList.GroupBy(e => e.FriendlyName, StringComparer.OrdinalIgnoreCase);
-                    var tempDevices = new List<AudioDeviceModel>();
-                    var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                    foreach (var g in grouped)
-                    {
-                        try
-                        {
-                            var activeItem = g.FirstOrDefault(e => e.Device.State == DeviceState.Active);
-                            var chosenItem = activeItem.Device != null
-                                ? activeItem
-                                : (g.FirstOrDefault(e => e.Device.State != DeviceState.Disabled).Device != null
-                                    ? g.FirstOrDefault(e => e.Device.State != DeviceState.Disabled)
-                                    : g.First());
-
-                            var chosen = chosenItem.Device;
-                            string friendlyName = chosenItem.FriendlyName;
-                            seenNames.Add(friendlyName);
-                            bool isExcluded = excludedList.Any(ex => DeviceNameMatches(friendlyName, ex));
-
-                            int order = 999;
-                            for (int i = 0; i < priorityList.Count; i++)
-                            {
-                                if (DeviceNameMatches(friendlyName, priorityList[i]))
-                                {
-                                    order = i;
-                                    break;
-                                }
-                            }
-
-                            string safeDeviceFriendly = friendlyName;
-                            try { safeDeviceFriendly = chosen.DeviceFriendlyName; } catch { }
-
-                            bool isNova = AudioDeviceModel.IsNovaHeadsetName(friendlyName, safeDeviceFriendly);
-                            bool isOnline = (chosen.State == DeviceState.Active) && (!isNova || isHeadsetOnline);
-
-                            string description = isOnline
-                                ? safeDeviceFriendly
-                                : (isNova ? "Headset Powered Off / Offline" : "Disconnected / Offline");
-
-                            tempDevices.Add(new AudioDeviceModel
-                            {
-                                Id = chosen.ID,
-                                Name = friendlyName,
-                                Description = description,
-                                IsDefault = !string.IsNullOrEmpty(defaultId) && string.Equals(chosen.ID, defaultId, StringComparison.OrdinalIgnoreCase),
-                                IsOnline = isOnline,
-                                IsExcluded = isExcluded,
-                                PriorityOrder = order
-                            });
-                        }
-                        catch { }
-                        finally
-                        {
-                            foreach (var item in g)
-                            {
-                                try { item.Device.Dispose(); } catch { }
-                            }
-                        }
-                    }
-
-                    for (int i = 0; i < priorityList.Count; i++)
-                    {
-                        string savedName = priorityList[i];
-                        bool alreadyPresent = seenNames.Any(sn => DeviceNameMatches(sn, savedName));
-                        if (!alreadyPresent)
-                        {
-                            bool isExcluded = excludedList.Any(ex => DeviceNameMatches(savedName, ex));
-                            tempDevices.Add(new AudioDeviceModel
-                            {
-                                Id = string.Empty,
-                                Name = savedName,
-                                Description = "Disconnected / Offline",
-                                IsDefault = false,
-                                IsOnline = false,
-                                IsExcluded = isExcluded,
-                                PriorityOrder = i
-                            });
-                            seenNames.Add(savedName);
-                        }
-                    }
-
-                    var sorted = tempDevices.OrderBy(d => d.PriorityOrder).ThenBy(d => d.Name).ToList();
+                    var sorted = BuildPlaybackDevices(snapshots, defaultId, isHeadsetOnline, priorityList, excludedList);
                     var activePriority = sorted.Where(d => !d.IsExcluded && d.IsOnline).ToList();
                     CoreAudioHelper.UpdateNextDeviceBadge(activePriority);
 

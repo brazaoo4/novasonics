@@ -52,6 +52,8 @@ namespace NovaSonics.Services
                     existing.IsExcluded = s.IsExcluded;
                     existing.PriorityOrder = s.PriorityOrder;
                     existing.IsNextDevice = s.IsNextDevice;
+                    existing.CanRemove = s.CanRemove;
+                    existing.AliasNames = s.AliasNames;
 
                     int currentIdx = target.IndexOf(existing);
                     if (currentIdx != i && i < target.Count)

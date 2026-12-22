@@ -245,9 +245,53 @@ namespace NovaSonics.ViewModels
 
             lock (_configService.SyncRoot)
             {
-                _configService.Config.ExcludedDevices.RemoveAll(n => string.Equals(n, device.Name, StringComparison.OrdinalIgnoreCase));
+                _configService.Config.ExcludedDevices.RemoveAll(n => MatchesDeviceOrAlias(device, n));
             }
             SavePriorityList();
+        }
+
+        [RelayCommand]
+        public void RemoveOfflineDevice(AudioDeviceModel device)
+        {
+            if (device == null || device.IsOnline || !device.CanRemove) return;
+
+            PriorityDevices.Remove(device);
+            ExcludedDevices.Remove(device);
+
+            lock (_configService.SyncRoot)
+            {
+                _configService.Config.PriorityDevices.RemoveAll(n => MatchesDeviceOrAlias(device, n));
+                _configService.Config.ExcludedDevices.RemoveAll(n => MatchesDeviceOrAlias(device, n));
+            }
+
+            SyncPriorityOrdersAcrossCollections();
+            _configService.Save();
+            Task.Run(() => _deviceService.RefreshDevices());
+        }
+
+        private static bool MatchesDeviceOrAlias(AudioDeviceModel device, string configName)
+        {
+            if (string.IsNullOrWhiteSpace(configName)) return false;
+
+            if (string.Equals(device.Name, configName, StringComparison.OrdinalIgnoreCase) ||
+                DeviceSwitchService.NormalizedDeviceNameEquals(device.Name, configName))
+            {
+                return true;
+            }
+
+            if (device.AliasNames != null)
+            {
+                foreach (var alias in device.AliasNames)
+                {
+                    if (string.Equals(alias, configName, StringComparison.OrdinalIgnoreCase) ||
+                        DeviceSwitchService.NormalizedDeviceNameEquals(alias, configName))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         [RelayCommand]

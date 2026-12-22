@@ -117,6 +117,21 @@
                 </DataTrigger>
             </Style.Triggers>
         </Style>
+
+        <!-- Forget Offline Device Button Style: Visible only for stale/disconnected removable entries -->
+        <Style x:Key="ForgetButtonStyle" TargetType="Button" BasedOn="{StaticResource DarkActionButton}">
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="Margin" Value="0,0,6,0" />
+            <Setter Property="Background" Value="#1E222B" />
+            <Setter Property="BorderBrush" Value="#3B262E" />
+            <Setter Property="Foreground" Value="#FCA5A5" />
+            <Setter Property="Visibility" Value="Collapsed" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding CanRemove}" Value="True">
+                    <Setter Property="Visibility" Value="Visible" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
     </UserControl.Resources>
 
     <Grid Margin="20">
@@ -285,6 +300,12 @@
                                                         IsEnabled="{Binding IsOnline}"
                                                         ToolTip="Set as Windows active default playback device" />
 
+                                                <!-- Forget Offline Device Button -->
+                                                <Button Content="Forget" Style="{StaticResource ForgetButtonStyle}"
+                                                        Command="{Binding DataContext.RemoveOfflineDeviceCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        CommandParameter="{Binding}"
+                                                        ToolTip="Permanently remove this disconnected device from saved priority list" />
+
                                                 <!-- Move Up Button -->
                                                 <Button Style="{StaticResource IconButton}" Margin="2,0" ToolTip="Move Up in Priority"
                                                         Command="{Binding DataContext.MoveUpCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
@@ -371,14 +392,21 @@
                                                     <TextBlock Text="{Binding Description}" FontSize="10" Foreground="#475569" Margin="0,2,0,0"/>
                                                 </StackPanel>
 
-                                                <Button Grid.Column="1" Style="{StaticResource DarkActionButton}"
-                                                        Command="{Binding DataContext.RestoreDeviceCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                        CommandParameter="{Binding}" ToolTip="Re-include device in priority switching">
-                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                        <Path Data="M 1 5 L 4 2 L 7 5 M 4 2 L 4 9" Stroke="#00E5FF" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                                        <TextBlock Text="Restore" VerticalAlignment="Center"/>
-                                                    </StackPanel>
-                                                </Button>
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Button Content="Forget" Style="{StaticResource ForgetButtonStyle}"
+                                                            Command="{Binding DataContext.RemoveOfflineDeviceCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                            CommandParameter="{Binding}"
+                                                            ToolTip="Permanently remove this disconnected device from NovaSonics" />
+
+                                                    <Button Style="{StaticResource DarkActionButton}"
+                                                            Command="{Binding DataContext.RestoreDeviceCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                            CommandParameter="{Binding}" ToolTip="Re-include device in priority switching">
+                                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                            <Path Data="M 1 5 L 4 2 L 7 5 M 4 2 L 4 9" Stroke="#00E5FF" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                                            <TextBlock Text="Restore" VerticalAlignment="Center"/>
+                                                        </StackPanel>
+                                                    </Button>
+                                                </StackPanel>
                                             </Grid>
                                         </Border>
                                     </DataTemplate>

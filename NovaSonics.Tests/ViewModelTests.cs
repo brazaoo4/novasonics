@@ -165,9 +165,9 @@ public sealed class ViewModelTests
 
     private sealed class FakeUpdateService : IUpdateService
     {
-        public Version CurrentVersion { get; } = new(1, 2, 2);
+        public Version CurrentVersion { get; } = new(1, 2, 3);
         public bool IsInstalledVersion => true;
-        public string CurrentVersionDisplay => "v1.2.2 (Installed)";
+        public string CurrentVersionDisplay => "v1.2.3 (Installed)";
         public Task<UpdateInfoModel?> CheckForUpdateAsync(CancellationToken cancellationToken = default) => Task.FromResult<UpdateInfoModel?>(null);
         public Task DownloadAndApplyUpdateAsync(UpdateInfoModel updateInfo, IProgress<double>? progress = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
@@ -284,6 +284,53 @@ public sealed class ViewModelTests
             await Task.Delay(25);
         }
         Assert.Contains("b", deviceSvc.SwitchedDeviceIds);
+    }
+
+    [Fact]
+    public void DeviceManagerViewModel_RemoveOfflineDevice_ForgetsAliasesAndGuardsOnlineOrUnplugged()
+    {
+        using var cfg = new FakeConfigService();
+        using var deviceSvc = new FakeDeviceSwitchService();
+        var notif = new FakeNotificationService();
+        using var routing = new FakeRoutingService();
+
+        var onlineDev = new AudioDeviceModel { Id = "a", Name = "Speakers (Realtek)", IsOnline = true, CanRemove = false, PriorityOrder = 0 };
+        var unpluggedJack = new AudioDeviceModel { Id = "b", Name = "Headphones (Realtek)", IsOnline = false, CanRemove = false, PriorityOrder = 1 };
+        var staleBt = new AudioDeviceModel
+        {
+            Id = "c",
+            Name = "Speakers (JBL Flip 6 de Daniel)",
+            IsOnline = false,
+            CanRemove = true,
+            PriorityOrder = 2,
+            AliasNames = new[] { "Speakers (JBL Flip 6 de Daniel)", "Speakers (Bruno's JBL Flip 6)" }
+        };
+
+        deviceSvc.PlaybackDevices.Add(onlineDev);
+        deviceSvc.PlaybackDevices.Add(unpluggedJack);
+        deviceSvc.PlaybackDevices.Add(staleBt);
+
+        cfg.Config.PriorityDevices = new List<string>
+        {
+            "Speakers (Realtek)",
+            "Headphones (Realtek)",
+            "Speakers (Bruno's JBL Flip 6)"
+        };
+        cfg.Config.ExcludedDevices = new List<string> { "Speakers (2- JBL Flip 6 de Daniel)" };
+
+        var vm = new DeviceManagerViewModel(deviceSvc, cfg, notif, routing);
+
+        // Must ignore online or non-removable unplugged devices
+        vm.RemoveOfflineDevice(onlineDev);
+        vm.RemoveOfflineDevice(unpluggedJack);
+        Assert.Equal(3, vm.PriorityDevices.Count);
+
+        // Must forget stale offline device and purge both its aliases and USB-numbered variants from config
+        vm.RemoveOfflineDevice(staleBt);
+        Assert.Equal(2, vm.PriorityDevices.Count);
+        Assert.DoesNotContain(vm.PriorityDevices, d => d.Id == "c");
+        Assert.Equal(new[] { "Speakers (Realtek)", "Headphones (Realtek)" }, cfg.Config.PriorityDevices);
+        Assert.Empty(cfg.Config.ExcludedDevices);
     }
 
     [Fact]
