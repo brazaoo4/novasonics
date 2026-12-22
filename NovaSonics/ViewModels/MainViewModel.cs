@@ -107,6 +107,7 @@ namespace NovaSonics.ViewModels
         }
 
         private bool _isWindowActive = true;
+        private bool? _lastMixerActiveState;
 
         public void SetUiActive(bool isWindowActive)
         {
@@ -122,6 +123,7 @@ namespace NovaSonics.ViewModels
 
         public void OnWindowShown()
         {
+            UpdateUiTimerState();
             _deviceService.TriggerTopologyCheck(forceEvaluatePriority: false);
         }
 
@@ -131,13 +133,17 @@ namespace NovaSonics.ViewModels
             if (shouldRun)
             {
                 if (!_uiTimer.IsEnabled) _uiTimer.Start();
-                _mixerService.SetActive(true);
             }
             else
             {
                 if (_uiTimer.IsEnabled) _uiTimer.Stop();
-                _mixerService.SetActive(false);
                 MixerVM.ResetPeaks();
+            }
+
+            if (_lastMixerActiveState != shouldRun)
+            {
+                _lastMixerActiveState = shouldRun;
+                _mixerService.SetActive(shouldRun);
             }
         }
 
@@ -156,7 +162,12 @@ namespace NovaSonics.ViewModels
                 // Check battery alert threshold - only when online, not charging, and valid battery > 0
                 if (status.IsHeadsetOnline && !status.IsCharging && status.BatteryPercent > 0)
                 {
-                    if (status.BatteryPercent <= _configService.Config.BatteryAlertThreshold)
+                    int alertThreshold;
+                    lock (_configService.SyncRoot)
+                    {
+                        alertThreshold = _configService.Config.BatteryAlertThreshold;
+                    }
+                    if (status.BatteryPercent <= alertThreshold)
                     {
                         if (!_lowBatteryAlertFired)
                         {

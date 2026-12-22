@@ -22,13 +22,31 @@ namespace NovaSonics.Services
 {
     public class WasapiSessionMixer : IAudioMixerService, IDisposable
     {
+        internal const int PeakPollIntervalMs = 33;
+        internal const int ActiveSessionRefreshIntervalMs = 1000;
+        internal const int InactiveSessionRefreshIntervalMs = 15000;
+
+        internal sealed record SessionUiEntry(
+            string ProcessName,
+            int ProcessId,
+            string DisplayName,
+            AppChannel Channel,
+            BitmapSource? Icon);
+
+        internal sealed record SessionReconciliationPlan<TTracked, TCandidate>(
+            List<(TTracked Existing, TCandidate Candidate)> Kept,
+            List<TCandidate> Added,
+            List<TTracked> Removed);
+
         private sealed class SessionEventClient : IAudioSessionEventsHandler
         {
             private readonly WasapiSessionMixer _mixer;
+            private readonly TrackedSession _trackedSession;
 
-            public SessionEventClient(WasapiSessionMixer mixer)
+            public SessionEventClient(WasapiSessionMixer mixer, TrackedSession trackedSession)
             {
                 _mixer = mixer;
+                _trackedSession = trackedSession;
             }
 
             public void OnVolumeChanged(float volume, bool isMuted) { }
@@ -39,24 +57,38 @@ namespace NovaSonics.Services
 
             public void OnStateChanged(AudioSessionState state)
             {
+                _trackedSession.IsActive = (state == AudioSessionState.AudioSessionStateActive);
                 if (state == AudioSessionState.AudioSessionStateActive)
                 {
                     _mixer.ScheduleVolumeApply(master: false, capture: false, sessions: true);
+                }
+                else if (state == AudioSessionState.AudioSessionStateExpired)
+                {
+                    _mixer.ScheduleSessionRefresh();
                 }
             }
 
             public void OnSessionDisconnected(AudioSessionDisconnectReason disconnectReason)
             {
+                _trackedSession.IsActive = false;
                 _mixer.ScheduleSessionRefresh();
             }
         }
 
         private sealed class TrackedSession : IDisposable
         {
+            private volatile bool _isActive;
+
+            public string SessionKey { get; set; } = string.Empty;
+            public string DeviceId { get; set; } = string.Empty;
+            public long EndpointEpoch { get; set; }
             public int ProcessId { get; set; }
             public string ProcessName { get; set; } = string.Empty;
+            public string DisplayName { get; set; } = string.Empty;
+            public BitmapSource? Icon { get; set; }
             public bool IsSystemSounds { get; set; }
             public AppChannel Channel { get; set; }
+            public bool IsActive { get => _isActive; set => _isActive = value; }
             public AudioSessionControl Session { get; set; } = null!;
             public AudioMeterInformation Meter { get; set; } = null!;
             public SimpleAudioVolume Volume { get; set; } = null!;
@@ -68,12 +100,178 @@ namespace NovaSonics.Services
                 {
                     try { Session.UnRegisterEventClient(EventClient); } catch { }
                 }
-                try { Session.Dispose(); } catch { }
-#pragma warning disable CA1816 // Suppress NAudio AudioSessionControl finalizer COM crash on disposed RCW
-                try { GC.SuppressFinalize(Session); } catch { }
-#pragma warning restore CA1816
+                DisposeSessionControlSafe(Session);
             }
         }
+
+        private static void DisposeSessionControlSafe(AudioSessionControl? session)
+        {
+            if (session == null) return;
+            try { session.Dispose(); } catch { }
+#pragma warning disable CA1816 // Suppress NAudio AudioSessionControl finalizer COM crash on disposed RCW
+            try { GC.SuppressFinalize(session); } catch { }
+#pragma warning restore CA1816
+        }
+
+        private static AudioMeterInformation? TryGetActiveMeter(MMDevice? device)
+        {
+            if (device == null) return null;
+            try
+            {
+                return device.State == DeviceState.Active ? device.AudioMeterInformation : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string? TryGetSessionInstanceIdentifier(AudioSessionControl session)
+        {
+            try { return session.GetSessionInstanceIdentifier; }
+            catch { return null; }
+        }
+
+        internal static string BuildSessionKey(
+            string? deviceId,
+            string? instanceIdentifier,
+            bool isSystemSounds,
+            int processId,
+            int occurrenceIndex)
+        {
+            string dev = deviceId ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(instanceIdentifier))
+            {
+                return $"{dev}|{instanceIdentifier}";
+            }
+
+            return isSystemSounds
+                ? $"{dev}|sys|{occurrenceIndex}"
+                : $"{dev}|pid:{processId}|{occurrenceIndex}";
+        }
+
+        internal static string EnsureUniqueSessionKey(string baseKey, HashSet<string> seenKeys)
+        {
+            if (seenKeys.Add(baseKey))
+            {
+                return baseKey;
+            }
+
+            int suffix = 2;
+            while (true)
+            {
+                string candidate = $"{baseKey}#{suffix}";
+                if (seenKeys.Add(candidate))
+                {
+                    return candidate;
+                }
+                suffix++;
+            }
+        }
+
+        internal static SessionReconciliationPlan<TTracked, TCandidate> ReconcileByKey<TTracked, TCandidate>(
+            IReadOnlyList<TTracked> existingSessions,
+            IReadOnlyList<TCandidate> candidates,
+            Func<TTracked, string> existingKeySelector,
+            Func<TCandidate, string> candidateKeySelector,
+            Func<TTracked, TCandidate, bool> canReuse)
+            where TTracked : class
+        {
+            var existingByKey = new Dictionary<string, TTracked>(existingSessions.Count, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < existingSessions.Count; i++)
+            {
+                var item = existingSessions[i];
+                string key = existingKeySelector(item);
+                if (!string.IsNullOrEmpty(key) && !existingByKey.ContainsKey(key))
+                {
+                    existingByKey[key] = item;
+                }
+            }
+
+            var kept = new List<(TTracked Existing, TCandidate Candidate)>();
+            var added = new List<TCandidate>();
+            var reusedSet = new HashSet<TTracked>(ReferenceEqualityComparer.Instance);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var candidate = candidates[i];
+                string key = candidateKeySelector(candidate);
+                if (!string.IsNullOrEmpty(key) &&
+                    existingByKey.TryGetValue(key, out var existing) &&
+                    !reusedSet.Contains(existing) &&
+                    canReuse(existing, candidate))
+                {
+                    reusedSet.Add(existing);
+                    kept.Add((existing, candidate));
+                }
+                else
+                {
+                    added.Add(candidate);
+                }
+            }
+
+            var removed = new List<TTracked>();
+            for (int i = 0; i < existingSessions.Count; i++)
+            {
+                var item = existingSessions[i];
+                if (!reusedSet.Contains(item))
+                {
+                    removed.Add(item);
+                }
+            }
+
+            return new SessionReconciliationPlan<TTracked, TCandidate>(kept, added, removed);
+        }
+
+        internal static bool AreSessionSnapshotsEquivalent(
+            IReadOnlyList<SessionUiEntry> previous,
+            IReadOnlyList<SessionUiEntry> current)
+        {
+            if (previous.Count != current.Count) return false;
+            if (previous.Count == 0) return true;
+
+            var prevByName = new Dictionary<string, SessionUiEntry>(previous.Count, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < previous.Count; i++)
+            {
+                prevByName[previous[i].ProcessName] = previous[i];
+            }
+
+            for (int i = 0; i < current.Count; i++)
+            {
+                var curr = current[i];
+                if (!prevByName.TryGetValue(curr.ProcessName, out var prev))
+                {
+                    return false;
+                }
+
+                if (prev.ProcessId != curr.ProcessId ||
+                    prev.Channel != curr.Channel ||
+                    !string.Equals(prev.DisplayName, curr.DisplayName, StringComparison.Ordinal) ||
+                    !ReferenceEquals(prev.Icon, curr.Icon))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        internal static bool ShouldDispatchUiSnapshot(bool isActive, bool snapshotChanged, bool uiSyncPending)
+            => isActive && (snapshotChanged || uiSyncPending);
+
+        internal static bool ShouldPollSessionPeak(bool isActive, AppChannel channel)
+            => isActive && channel != AppChannel.Master;
+
+        internal static bool CanReuseSessionIdentity(
+            long existingEpoch,
+            int existingProcessId,
+            bool existingIsSystemSounds,
+            long currentEpoch,
+            int candidateProcessId,
+            bool candidateIsSystemSounds)
+            => existingEpoch == currentEpoch &&
+               existingProcessId == candidateProcessId &&
+               existingIsSystemSounds == candidateIsSystemSounds;
 
         private sealed class ProcessMetadata
         {
@@ -96,9 +294,12 @@ namespace NovaSonics.Services
         private volatile bool _disposed;
 
         private MMDevice? _defaultRenderDevice;
+        private AudioMeterInformation? _defaultRenderMeter;
         private string _defaultRenderDeviceId = string.Empty;
         private MMDevice? _defaultCaptureDevice;
+        private AudioMeterInformation? _defaultCaptureMeter;
         private string _defaultCaptureDeviceId = string.Empty;
+        private long _endpointEpoch;
         private readonly Dictionary<string, MMDevice> _cachedRenderDevices = new(StringComparer.OrdinalIgnoreCase);
 
         private System.Threading.Timer? _peakTimer;
@@ -114,6 +315,10 @@ namespace NovaSonics.Services
 
         private readonly Lock _sessionLock = new();
         private readonly List<TrackedSession> _trackedSessions = new();
+        private readonly Dictionary<string, TrackedSession> _trackedSessionsByKey = new(StringComparer.OrdinalIgnoreCase);
+        private List<SessionUiEntry> _latestSessionSnapshot = new();
+        private List<SessionUiEntry> _lastPublishedUiSnapshot = new();
+        private bool _uiSyncPending;
         private readonly ConcurrentDictionary<string, ProcessMetadata> _processMetadataCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _inactiveSinceTracker = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _lastRoutedDeviceByProcess = new(StringComparer.OrdinalIgnoreCase);
@@ -331,12 +536,13 @@ namespace NovaSonics.Services
                 OnPeakTimer,
                 null,
                 active ? 0 : Timeout.Infinite,
-                active ? 33 : Timeout.Infinite);
+                active ? PeakPollIntervalMs : Timeout.Infinite);
+            int refreshInterval = active ? ActiveSessionRefreshIntervalMs : InactiveSessionRefreshIntervalMs;
             _sessionRefreshTimer = new System.Threading.Timer(
                 OnSessionRefreshTimer,
                 null,
-                active ? 1000 : 5000,
-                active ? 1000 : 5000);
+                refreshInterval,
+                refreshInterval);
         }
 
         private void ScheduleSessionRefresh()
@@ -465,6 +671,10 @@ namespace NovaSonics.Services
 
                 try
                 {
+                    _endpointEpoch++;
+                    _defaultRenderMeter = null;
+                    _defaultCaptureMeter = null;
+
                     foreach (var kvp in _cachedRenderDevices.ToList())
                     {
                         if (!string.Equals(kvp.Key, _defaultRenderDeviceId, StringComparison.OrdinalIgnoreCase))
@@ -525,6 +735,9 @@ namespace NovaSonics.Services
 
                     _defaultCaptureDevice = CoreAudioHelper.GetDefaultCaptureEndpoint(enumerator);
                     try { _defaultCaptureDeviceId = _defaultCaptureDevice?.ID ?? string.Empty; } catch { _defaultCaptureDeviceId = string.Empty; }
+
+                    _defaultRenderMeter = TryGetActiveMeter(_defaultRenderDevice);
+                    _defaultCaptureMeter = TryGetActiveMeter(_defaultCaptureDevice);
 
                     if (_defaultRenderDevice != null)
                     {
@@ -605,6 +818,7 @@ namespace NovaSonics.Services
                     deviceToDispose = _defaultCaptureDevice;
                     _defaultCaptureDevice = newCapture;
                     _defaultCaptureDeviceId = newCapId;
+                    _defaultCaptureMeter = TryGetActiveMeter(_defaultCaptureDevice);
 
                     if (_defaultCaptureDevice != null)
                     {
@@ -750,10 +964,73 @@ namespace NovaSonics.Services
 
         private readonly struct PendingSessionCandidate
         {
-            public AudioSessionControl Session { get; init; }
+            public string SessionKey { get; init; }
+            public string DeviceId { get; init; }
+            public AudioSessionControl? Session { get; init; }
+            public TrackedSession? Existing { get; init; }
             public int ProcessId { get; init; }
             public bool IsSystemSounds { get; init; }
             public bool IsActive { get; init; }
+        }
+
+        private void PublishSessionSnapshotToUi(List<SessionUiEntry> snapshot)
+        {
+            Application.Current?.Dispatcher?.BeginInvoke(() =>
+            {
+                if (_disposed) return;
+
+                var toRemove = ActiveSessions
+                    .Where(a => !snapshot.Any(s => s.ProcessName.Equals(a.ProcessName, StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+                foreach (var r in toRemove) ActiveSessions.Remove(r);
+
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    var kv = snapshot[i];
+                    var existing = ActiveSessions.FirstOrDefault(a => a.ProcessName.Equals(kv.ProcessName, StringComparison.OrdinalIgnoreCase));
+                    if (existing == null)
+                    {
+                        ActiveSessions.Add(new AppSessionModel
+                        {
+                            ProcessId = kv.ProcessId,
+                            ProcessName = kv.ProcessName,
+                            DisplayName = kv.DisplayName,
+                            Icon = kv.Icon,
+                            Channel = kv.Channel
+                        });
+                    }
+                    else
+                    {
+                        existing.ProcessId = kv.ProcessId;
+                        existing.DisplayName = kv.DisplayName;
+                        existing.Channel = kv.Channel;
+                        if (kv.Icon != null && existing.Icon == null) existing.Icon = kv.Icon;
+                    }
+                }
+
+                SessionsRefreshed?.Invoke(this, EventArgs.Empty);
+            });
+        }
+
+        private void FlushPendingUiSnapshotIfNeeded()
+        {
+            List<SessionUiEntry>? snapshotToPublish = null;
+            lock (_sessionLock)
+            {
+                if (_disposed || !_isActive) return;
+                bool snapshotChanged = !AreSessionSnapshotsEquivalent(_lastPublishedUiSnapshot, _latestSessionSnapshot);
+                if (ShouldDispatchUiSnapshot(_isActive, snapshotChanged, _uiSyncPending))
+                {
+                    _lastPublishedUiSnapshot = _latestSessionSnapshot;
+                    _uiSyncPending = false;
+                    snapshotToPublish = _latestSessionSnapshot;
+                }
+            }
+
+            if (snapshotToPublish != null)
+            {
+                PublishSessionSnapshotToUi(snapshotToPublish);
+            }
         }
 
         public void RefreshSessions()
@@ -796,15 +1073,30 @@ namespace NovaSonics.Services
                 }
                 catch { }
 
-                // Phase 1: Briefly hold _sessionLock to harvest raw AudioSessionControl objects from cached endpoints
+                // Phase 1: Briefly hold _sessionLock to enumerate sessions and match live tracked sessions by stable identity
                 var candidates = new List<PendingSessionCandidate>();
                 var invalidatedDevices = new List<MMDevice>();
+                long currentEpoch;
 
                 lock (_sessionLock)
                 {
                     if (_disposed) return;
                     UpdateCachedRenderDevicesLocked(invalidatedDevices);
+
+                    // Lazily heal cached endpoint meters if a prior PollPeaks error invalidated them
+                    if (_defaultRenderMeter == null && _defaultRenderDevice != null)
+                    {
+                        _defaultRenderMeter = TryGetActiveMeter(_defaultRenderDevice);
+                    }
+                    if (_defaultCaptureMeter == null && _defaultCaptureDevice != null)
+                    {
+                        _defaultCaptureMeter = TryGetActiveMeter(_defaultCaptureDevice);
+                    }
+
                     if (_defaultRenderDevice == null && _cachedRenderDevices.Count == 0) return;
+
+                    currentEpoch = _endpointEpoch;
+                    var seenKeysInPass = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                     foreach (var kvp in _cachedRenderDevices.ToList())
                     {
@@ -834,12 +1126,43 @@ namespace NovaSonics.Services
                                         continue;
                                     }
 
+                                    string? instanceId = TryGetSessionInstanceIdentifier(s);
+                                    string baseKey = BuildSessionKey(kvp.Key, instanceId, isSys, pid, i);
+                                    string sessionKey = EnsureUniqueSessionKey(baseKey, seenKeysInPass);
+                                    bool isActive = (state == AudioSessionState.AudioSessionStateActive);
+
+                                    if (_trackedSessionsByKey.TryGetValue(sessionKey, out var existingTracked) &&
+                                        CanReuseSessionIdentity(
+                                            existingTracked.EndpointEpoch,
+                                            existingTracked.ProcessId,
+                                            existingTracked.IsSystemSounds,
+                                            currentEpoch,
+                                            pid,
+                                            isSys))
+                                    {
+                                        // Reuse existing TrackedSession + SessionEventClient; dispose temporary COM wrapper immediately in finally
+                                        candidates.Add(new PendingSessionCandidate
+                                        {
+                                            SessionKey = sessionKey,
+                                            DeviceId = kvp.Key,
+                                            Session = null,
+                                            Existing = existingTracked,
+                                            ProcessId = pid,
+                                            IsSystemSounds = isSys,
+                                            IsActive = isActive
+                                        });
+                                        continue;
+                                    }
+
                                     candidates.Add(new PendingSessionCandidate
                                     {
+                                        SessionKey = sessionKey,
+                                        DeviceId = kvp.Key,
                                         Session = s,
+                                        Existing = null,
                                         ProcessId = pid,
                                         IsSystemSounds = isSys,
-                                        IsActive = (state == AudioSessionState.AudioSessionStateActive)
+                                        IsActive = isActive
                                     });
                                     keep = true;
                                 }
@@ -848,10 +1171,7 @@ namespace NovaSonics.Services
                                 {
                                     if (!keep && s != null)
                                     {
-                                        try { s.Dispose(); } catch { }
-#pragma warning disable CA1816 // Suppress NAudio AudioSessionControl finalizer COM crash on disposed RCW
-                                        try { GC.SuppressFinalize(s); } catch { }
-#pragma warning restore CA1816
+                                        DisposeSessionControlSafe(s);
                                     }
                                 }
                             }
@@ -879,7 +1199,7 @@ namespace NovaSonics.Services
                     });
                 }
 
-                // Phase 2: Resolve process names, icons, and channels OUTSIDE _sessionLock (never stalls UI or 33ms peaks)
+                // Phase 2: Reconcile kept sessions without redundant Process.GetProcessById calls and resolve only brand-new sessions OUTSIDE _sessionLock
                 Dictionary<string, string> assignmentsSnapshot;
                 bool useSameDevice;
                 string? masterDevId, gameDevId, mediaDevId, chatDevId;
@@ -894,48 +1214,157 @@ namespace NovaSonics.Services
                     assignmentsSnapshot = new Dictionary<string, string>(cfg.AppChannelAssignments, StringComparer.OrdinalIgnoreCase);
                 }
 
-                var currentModels = new Dictionary<string, AppSessionModel>(StringComparer.OrdinalIgnoreCase);
-                var newTracked = new List<TrackedSession>();
+                var currentModels = new Dictionary<string, SessionUiEntry>(StringComparer.OrdinalIgnoreCase);
+                var reconciledTracked = new List<TrackedSession>(candidates.Count);
+                var newlyCreatedTracked = new List<TrackedSession>();
                 var seenInactiveNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var routesToApply = new List<(string ProcessName, string TargetDeviceId, string RouteKey)>();
                 DateTime now = DateTime.UtcNow;
 
                 foreach (var c in candidates)
                 {
-                    AudioSessionControl s = c.Session;
+                    if (c.Existing != null)
+                    {
+                        var existing = c.Existing;
+                        if (existing.IsSystemSounds)
+                        {
+                            const string sysProc = "SystemSounds";
+                            var sysChannel = DetermineChannelForProcess(sysProc, assignmentsSnapshot);
+                            existing.Channel = sysChannel;
+                            existing.IsActive = c.IsActive;
+
+                            if (!currentModels.ContainsKey(sysProc))
+                            {
+                                currentModels[sysProc] = new SessionUiEntry(
+                                    sysProc,
+                                    0,
+                                    "System Sounds & Notifications",
+                                    sysChannel,
+                                    null);
+                            }
+
+                            reconciledTracked.Add(existing);
+                            continue;
+                        }
+
+                        string procName = existing.ProcessName;
+                        if (string.IsNullOrWhiteSpace(procName) || _excludedProcesses.Contains(procName))
+                        {
+                            continue;
+                        }
+
+                        bool isPinned = assignmentsSnapshot.ContainsKey(procName);
+                        if (c.IsActive)
+                        {
+                            lock (_sessionLock) { _inactiveSinceTracker.Remove(procName); }
+                        }
+                        else
+                        {
+                            if (_transientProcesses.Contains(procName) && !isPinned)
+                            {
+                                continue;
+                            }
+
+                            seenInactiveNames.Add(procName);
+                            bool expired = false;
+                            lock (_sessionLock)
+                            {
+                                if (!_inactiveSinceTracker.TryGetValue(procName, out var inactiveSince))
+                                {
+                                    _inactiveSinceTracker[procName] = now;
+                                }
+                                else if ((now - inactiveSince).TotalSeconds > 30 && !isPinned)
+                                {
+                                    expired = true;
+                                }
+                            }
+                            if (expired) continue;
+                        }
+
+                        var assignedChannel = DetermineChannelForProcess(procName, assignmentsSnapshot);
+                        existing.Channel = assignedChannel;
+                        existing.IsActive = c.IsActive;
+
+                        if (!currentModels.TryGetValue(procName, out var existingEntry))
+                        {
+                            currentModels[procName] = new SessionUiEntry(
+                                procName,
+                                existing.ProcessId,
+                                existing.DisplayName,
+                                assignedChannel,
+                                existing.Icon);
+                        }
+                        else if (c.IsActive)
+                        {
+                            currentModels[procName] = existingEntry with
+                            {
+                                ProcessId = existing.ProcessId,
+                                DisplayName = existing.DisplayName,
+                                Icon = existingEntry.Icon ?? existing.Icon
+                            };
+                        }
+
+                        if (!useSameDevice)
+                        {
+                            string? targetDevId = assignedChannel switch
+                            {
+                                AppChannel.Media => mediaDevId,
+                                AppChannel.Chat => chatDevId,
+                                AppChannel.Game => gameDevId,
+                                _ => masterDevId
+                            };
+
+                            if (!string.IsNullOrEmpty(targetDevId))
+                            {
+                                routesToApply.Add((procName, targetDevId, $"{existing.ProcessId}:{procName}"));
+                            }
+                        }
+
+                        reconciledTracked.Add(existing);
+                        continue;
+                    }
+
+                    AudioSessionControl? s = c.Session;
+                    if (s == null) continue;
                     bool ownershipTransferred = false;
                     try
                     {
                         if (c.IsSystemSounds)
                         {
                             const string sysProc = "SystemSounds";
-                            if (!currentModels.TryGetValue(sysProc, out var sysModel))
+                            var sysChannel = DetermineChannelForProcess(sysProc, assignmentsSnapshot);
+                            if (!currentModels.ContainsKey(sysProc))
                             {
-                                sysModel = new AppSessionModel
-                                {
-                                    ProcessId = 0,
-                                    ProcessName = sysProc,
-                                    DisplayName = "System Sounds & Notifications",
-                                    Icon = null,
-                                    Channel = DetermineChannelForProcess(sysProc, assignmentsSnapshot)
-                                };
-                                currentModels[sysProc] = sysModel;
+                                currentModels[sysProc] = new SessionUiEntry(
+                                    sysProc,
+                                    0,
+                                    "System Sounds & Notifications",
+                                    sysChannel,
+                                    null);
                             }
 
-                            var sysClient = new SessionEventClient(this);
-                            try { s.RegisterEventClient(sysClient); } catch { }
-
-                            newTracked.Add(new TrackedSession
+                            var trackedSys = new TrackedSession
                             {
+                                SessionKey = c.SessionKey,
+                                DeviceId = c.DeviceId,
+                                EndpointEpoch = currentEpoch,
                                 ProcessId = 0,
                                 ProcessName = sysProc,
+                                DisplayName = "System Sounds & Notifications",
+                                Icon = null,
                                 IsSystemSounds = true,
-                                Channel = sysModel.Channel,
+                                Channel = sysChannel,
+                                IsActive = c.IsActive,
                                 Session = s,
                                 Meter = s.AudioMeterInformation,
-                                Volume = s.SimpleAudioVolume,
-                                EventClient = sysClient
-                            });
+                                Volume = s.SimpleAudioVolume
+                            };
+                            var sysClient = new SessionEventClient(this, trackedSys);
+                            trackedSys.EventClient = sysClient;
+                            try { s.RegisterEventClient(sysClient); } catch { }
+
+                            reconciledTracked.Add(trackedSys);
+                            newlyCreatedTracked.Add(trackedSys);
                             ownershipTransferred = true;
                             continue;
                         }
@@ -1012,23 +1441,23 @@ namespace NovaSonics.Services
                             var meta = GetOrCreateProcessMetadata(proc, procName);
                             var assignedChannel = DetermineChannelForProcess(procName, assignmentsSnapshot);
 
-                            if (!currentModels.TryGetValue(procName, out var existing))
+                            if (!currentModels.TryGetValue(procName, out var existingEntry))
                             {
-                                existing = new AppSessionModel
-                                {
-                                    ProcessId = c.ProcessId,
-                                    ProcessName = procName,
-                                    DisplayName = meta.FriendlyName,
-                                    Icon = meta.Icon,
-                                    Channel = assignedChannel
-                                };
-                                currentModels[procName] = existing;
+                                currentModels[procName] = new SessionUiEntry(
+                                    procName,
+                                    c.ProcessId,
+                                    meta.FriendlyName,
+                                    assignedChannel,
+                                    meta.Icon);
                             }
                             else if (c.IsActive)
                             {
-                                existing.ProcessId = c.ProcessId;
-                                existing.DisplayName = meta.FriendlyName;
-                                if (meta.Icon != null && existing.Icon == null) existing.Icon = meta.Icon;
+                                currentModels[procName] = existingEntry with
+                                {
+                                    ProcessId = c.ProcessId,
+                                    DisplayName = meta.FriendlyName,
+                                    Icon = existingEntry.Icon ?? meta.Icon
+                                };
                             }
 
                             if (!useSameDevice)
@@ -1047,20 +1476,28 @@ namespace NovaSonics.Services
                                 }
                             }
 
-                            var client = new SessionEventClient(this);
-                            try { s.RegisterEventClient(client); } catch { }
-
-                            newTracked.Add(new TrackedSession
+                            var tracked = new TrackedSession
                             {
+                                SessionKey = c.SessionKey,
+                                DeviceId = c.DeviceId,
+                                EndpointEpoch = currentEpoch,
                                 ProcessId = c.ProcessId,
                                 ProcessName = procName,
+                                DisplayName = meta.FriendlyName,
+                                Icon = meta.Icon,
                                 IsSystemSounds = false,
                                 Channel = assignedChannel,
+                                IsActive = c.IsActive,
                                 Session = s,
                                 Meter = s.AudioMeterInformation,
-                                Volume = s.SimpleAudioVolume,
-                                EventClient = client
-                            });
+                                Volume = s.SimpleAudioVolume
+                            };
+                            var client = new SessionEventClient(this, tracked);
+                            tracked.EventClient = client;
+                            try { s.RegisterEventClient(client); } catch { }
+
+                            reconciledTracked.Add(tracked);
+                            newlyCreatedTracked.Add(tracked);
                             ownershipTransferred = true;
                         }
                     }
@@ -1069,23 +1506,24 @@ namespace NovaSonics.Services
                     {
                         if (!ownershipTransferred)
                         {
-                            try { s.Dispose(); } catch { }
-#pragma warning disable CA1816 // Suppress NAudio AudioSessionControl finalizer COM crash on disposed RCW
-                            try { GC.SuppressFinalize(s); } catch { }
-#pragma warning restore CA1816
+                            DisposeSessionControlSafe(s);
                         }
                     }
                 }
 
-                // Phase 3: Atomically swap _trackedSessions and prune stale trackers under _sessionLock
-                List<TrackedSession> oldTracked;
+                // Phase 3: Incrementally commit reconciled sessions and dispose ONLY removed/expired ones
+                List<TrackedSession> sessionsToDispose;
                 var pendingRoutes = new List<(string ProcessName, string TargetDeviceId)>();
+                List<SessionUiEntry>? snapshotToPublish = null;
+                bool epochStale = false;
 
                 lock (_sessionLock)
                 {
-                    if (_disposed)
+                    if (_disposed || _endpointEpoch != currentEpoch)
                     {
-                        oldTracked = newTracked;
+                        // Concurrent Dispose() or RebindEndpoint() superseded this pass: dispose only our brand-new sessions
+                        sessionsToDispose = newlyCreatedTracked;
+                        epochStale = true;
                     }
                     else
                     {
@@ -1108,7 +1546,7 @@ namespace NovaSonics.Services
                             if (_lastRoutedDeviceByProcess.Count > 0)
                             {
                                 var activeRouteKeys = new HashSet<string>(
-                                    newTracked.Where(t => !t.IsSystemSounds).Select(t => $"{t.ProcessId}:{t.ProcessName}"),
+                                    reconciledTracked.Where(t => !t.IsSystemSounds).Select(t => $"{t.ProcessId}:{t.ProcessName}"),
                                     StringComparer.OrdinalIgnoreCase);
                                 var staleRouteKeys = _lastRoutedDeviceByProcess.Keys.Where(k => !activeRouteKeys.Contains(k)).ToList();
                                 foreach (var k in staleRouteKeys)
@@ -1128,57 +1566,61 @@ namespace NovaSonics.Services
                             }
                         }
 
-                        oldTracked = _trackedSessions.ToList();
+                        var reconciliation = ReconcileByKey(
+                            _trackedSessions,
+                            reconciledTracked,
+                            static t => t.SessionKey,
+                            static t => t.SessionKey,
+                            static (existing, next) => ReferenceEquals(existing, next));
+                        sessionsToDispose = reconciliation.Removed;
+
                         _trackedSessions.Clear();
-                        _trackedSessions.AddRange(newTracked);
+                        _trackedSessions.AddRange(reconciledTracked);
+                        _trackedSessionsByKey.Clear();
+                        for (int i = 0; i < _trackedSessions.Count; i++)
+                        {
+                            var t = _trackedSessions[i];
+                            _trackedSessionsByKey[t.SessionKey] = t;
+                        }
+
+                        var snapshot = currentModels.Values.ToList();
+                        _latestSessionSnapshot = snapshot;
+                        bool snapshotChanged = !AreSessionSnapshotsEquivalent(_lastPublishedUiSnapshot, snapshot);
+                        if (ShouldDispatchUiSnapshot(_isActive, snapshotChanged, _uiSyncPending))
+                        {
+                            _lastPublishedUiSnapshot = snapshot;
+                            _uiSyncPending = false;
+                            snapshotToPublish = snapshot;
+                        }
+                        else if (!_isActive)
+                        {
+                            _uiSyncPending = snapshotChanged;
+                        }
                     }
                 }
 
-                foreach (var r in pendingRoutes)
-                {
-                    _routingService?.RouteAppToDevice(r.ProcessName, r.TargetDeviceId);
-                }
-
-                if (oldTracked.Count > 0)
+                if (sessionsToDispose.Count > 0)
                 {
                     Task.Run(() =>
                     {
-                        foreach (var old in oldTracked)
+                        foreach (var old in sessionsToDispose)
                         {
                             try { old.Dispose(); } catch { }
                         }
                     });
                 }
 
-                if (_disposed) return;
+                if (_disposed || epochStale) return;
 
-                var snapshot = currentModels.Values.ToList();
-
-                Application.Current?.Dispatcher?.BeginInvoke(() =>
+                foreach (var r in pendingRoutes)
                 {
-                    var toRemove = ActiveSessions
-                        .Where(a => !snapshot.Any(s => s.ProcessName.Equals(a.ProcessName, StringComparison.OrdinalIgnoreCase)))
-                        .ToList();
-                    foreach (var r in toRemove) ActiveSessions.Remove(r);
+                    _routingService?.RouteAppToDevice(r.ProcessName, r.TargetDeviceId);
+                }
 
-                    foreach (var kv in snapshot)
-                    {
-                        var existing = ActiveSessions.FirstOrDefault(a => a.ProcessName.Equals(kv.ProcessName, StringComparison.OrdinalIgnoreCase));
-                        if (existing == null)
-                        {
-                            ActiveSessions.Add(kv);
-                        }
-                        else
-                        {
-                            existing.ProcessId = kv.ProcessId;
-                            existing.DisplayName = kv.DisplayName;
-                            existing.Channel = kv.Channel;
-                            if (kv.Icon != null && existing.Icon == null) existing.Icon = kv.Icon;
-                        }
-                    }
-
-                    SessionsRefreshed?.Invoke(this, EventArgs.Empty);
-                });
+                if (snapshotToPublish != null)
+                {
+                    PublishSessionSnapshotToUi(snapshotToPublish);
+                }
 
                 ApplyVolumes();
             }
@@ -1289,7 +1731,7 @@ namespace NovaSonics.Services
 
             _configService.Save();
 
-            // Immediately update tracked session channels under _sessionLock so volume applies without waiting for 1s refresh
+            // Immediately update tracked session channels and cached UI snapshots under _sessionLock
             lock (_sessionLock)
             {
                 for (int i = 0; i < _trackedSessions.Count; i++)
@@ -1299,6 +1741,9 @@ namespace NovaSonics.Services
                         _trackedSessions[i].Channel = channel;
                     }
                 }
+
+                UpdateSnapshotChannelLocked(_latestSessionSnapshot, app.ProcessName, channel);
+                UpdateSnapshotChannelLocked(_lastPublishedUiSnapshot, app.ProcessName, channel);
 
                 if (!useSameDevice && !string.IsNullOrEmpty(targetDeviceId))
                 {
@@ -1429,6 +1874,17 @@ namespace NovaSonics.Services
             }
         }
 
+        private static void UpdateSnapshotChannelLocked(List<SessionUiEntry> snapshot, string processName, AppChannel channel)
+        {
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                if (string.Equals(snapshot[i].ProcessName, processName, StringComparison.OrdinalIgnoreCase))
+                {
+                    snapshot[i] = snapshot[i] with { Channel = channel };
+                }
+            }
+        }
+
         private void PollPeaks()
         {
             float masterPeak = 0f;
@@ -1441,21 +1897,27 @@ namespace NovaSonics.Services
             {
                 if (_disposed) return;
 
-                if (_defaultRenderDevice != null)
+                var renderMeter = _defaultRenderMeter;
+                if (renderMeter != null)
                 {
                     try
                     {
-                        if (_defaultRenderDevice.State == DeviceState.Active)
-                        {
-                            masterPeak = _defaultRenderDevice.AudioMeterInformation.MasterPeakValue;
-                        }
+                        masterPeak = renderMeter.MasterPeakValue;
                     }
-                    catch { }
+                    catch
+                    {
+                        _defaultRenderMeter = null;
+                    }
                 }
 
                 for (int i = 0; i < _trackedSessions.Count; i++)
                 {
                     var track = _trackedSessions[i];
+                    if (!ShouldPollSessionPeak(track.IsActive, track.Channel))
+                    {
+                        continue;
+                    }
+
                     float peak = 0f;
                     try
                     {
@@ -1468,16 +1930,17 @@ namespace NovaSonics.Services
                     else if (track.Channel == AppChannel.Chat && peak > maxChatPeak) maxChatPeak = peak;
                 }
 
-                if (_defaultCaptureDevice != null)
+                var captureMeter = _defaultCaptureMeter;
+                if (captureMeter != null)
                 {
                     try
                     {
-                        if (_defaultCaptureDevice.State == DeviceState.Active)
-                        {
-                            micPeak = _defaultCaptureDevice.AudioMeterInformation.MasterPeakValue;
-                        }
+                        micPeak = captureMeter.MasterPeakValue;
                     }
-                    catch { }
+                    catch
+                    {
+                        _defaultCaptureMeter = null;
+                    }
                 }
             }
 
@@ -1490,21 +1953,35 @@ namespace NovaSonics.Services
 
         public void SetActive(bool isActive)
         {
+            bool wasActive = _isActive;
             _isActive = isActive;
+
             if (isActive)
             {
-                try { _peakTimer?.Change(0, 33); } catch { }
-                try { _sessionRefreshTimer?.Change(1000, 1000); } catch { }
+                if (!wasActive)
+                {
+                    try { _peakTimer?.Change(0, PeakPollIntervalMs); } catch { }
+                    try { _sessionRefreshTimer?.Change(ActiveSessionRefreshIntervalMs, ActiveSessionRefreshIntervalMs); } catch { }
+                    FlushPendingUiSnapshotIfNeeded();
+                    ScheduleSessionRefresh();
+                }
+                else
+                {
+                    FlushPendingUiSnapshotIfNeeded();
+                }
             }
             else
             {
-                try { _peakTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                if (wasActive)
+                {
+                    try { _peakTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                    try { _sessionRefreshTimer?.Change(InactiveSessionRefreshIntervalMs, InactiveSessionRefreshIntervalMs); } catch { }
+                }
                 MasterPeak = 0;
                 GamePeak = 0;
                 MediaPeak = 0;
                 ChatPeak = 0;
                 MicPeak = 0;
-                try { _sessionRefreshTimer?.Change(5000, 5000); } catch { }
             }
         }
 
@@ -1528,6 +2005,12 @@ namespace NovaSonics.Services
             {
                 sessionsToDispose = _trackedSessions.ToList();
                 _trackedSessions.Clear();
+                _trackedSessionsByKey.Clear();
+                _defaultRenderMeter = null;
+                _defaultCaptureMeter = null;
+                _latestSessionSnapshot = new List<SessionUiEntry>();
+                _lastPublishedUiSnapshot = new List<SessionUiEntry>();
+                _uiSyncPending = false;
 
                 foreach (var kvp in _cachedRenderDevices.ToList())
                 {

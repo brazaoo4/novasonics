@@ -163,6 +163,39 @@ public sealed class ViewModelTests
         }
     }
 
+    private sealed class FakeAudioMixerService : IAudioMixerService
+    {
+        public ObservableCollection<AppSessionModel> ActiveSessions { get; } = new();
+        public List<bool> SetActiveCalls { get; } = new();
+
+        public float MasterVolume { get; set; }
+        public float GameVolume { get; set; }
+        public float MediaVolume { get; set; }
+        public float ChatVolume { get; set; }
+        public float MicVolume { get; set; }
+        public bool MasterMuted { get; set; }
+        public bool GameMuted { get; set; }
+        public bool MediaMuted { get; set; }
+        public bool ChatMuted { get; set; }
+        public bool MicMuted { get; set; }
+        public float ChatMixBalance { get; set; }
+        public float MasterPeak => 0f;
+        public float GamePeak => 0f;
+        public float MediaPeak => 0f;
+        public float ChatPeak => 0f;
+        public float MicPeak => 0f;
+
+        public event EventHandler<(float volume, bool isMuted)>? MasterVolumeExternalChanged { add { } remove { } }
+        public event EventHandler? SessionsRefreshed { add { } remove { } }
+
+        public void Initialize() { }
+        public void RefreshSessions() { }
+        public void SetAppChannel(AppSessionModel app, AppChannel channel) { }
+        public void RebindEndpoint(string? targetDeviceId = null, bool force = false) { }
+        public void SetActive(bool isActive) => SetActiveCalls.Add(isActive);
+        public void Dispose() { }
+    }
+
     private sealed class FakeUpdateService : IUpdateService
     {
         public Version CurrentVersion { get; } = new(1, 2, 3);
@@ -404,5 +437,44 @@ public sealed class ViewModelTests
         headset.RaiseSettingsSynced();
         Assert.Equal(6, vm.HardwareMicVolume);
         Assert.Equal(6, headset.LastMicVolumeLevel);
+    }
+
+    [Fact]
+    public void MainViewModel_DeduplicatesMixerActiveTransitionsAcrossTrayAndTabs()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        using var mixer = new FakeAudioMixerService();
+        using var deviceSvc = new FakeDeviceSwitchService();
+        var notif = new FakeNotificationService();
+        using var routing = new FakeRoutingService();
+        var updater = new FakeUpdateService();
+
+        var vm = new MainViewModel(headset, mixer, deviceSvc, cfg, notif, routing, updater);
+
+        // Hiding to tray transitions mixer inactive once; duplicate calls are no-ops
+        vm.SetUiActive(false);
+        vm.SetUiActive(false);
+        Assert.Equal(new[] { false }, mixer.SetActiveCalls);
+
+        // Restoring window fires IsVisibleChanged + StateChanged + ShowWindow + OnWindowShown:
+        // must transition mixer active exactly ONCE
+        vm.SetUiActive(true);
+        vm.SetUiActive(true);
+        vm.OnWindowShown();
+        Assert.Equal(new[] { false, true }, mixer.SetActiveCalls);
+
+        // Switching to Devices tab (index 1) deactivates mixer; switching back to Mixer (index 0) reactivates once
+        vm.SelectedTabIndex = 1;
+        Assert.Equal(new[] { false, true, false }, mixer.SetActiveCalls);
+
+        // Hiding and restoring while on Devices tab keeps mixer inactive
+        vm.SetUiActive(false);
+        vm.SetUiActive(true);
+        vm.OnWindowShown();
+        Assert.Equal(new[] { false, true, false }, mixer.SetActiveCalls);
+
+        vm.SelectedTabIndex = 0;
+        Assert.Equal(new[] { false, true, false, true }, mixer.SetActiveCalls);
     }
 }

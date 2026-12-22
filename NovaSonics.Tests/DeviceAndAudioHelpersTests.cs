@@ -231,4 +231,117 @@ public sealed class DeviceAndAudioHelpersTests
         Assert.Contains(result, d => d.Id == "{dac-game}");
         Assert.Contains(result, d => d.Id == "{dac-chat}");
     }
+
+    [Fact]
+    public void WasapiSessionMixer_BuildSessionKey_UsesInstanceIdAndCleanFallbacks()
+    {
+        const string devId = "{0.0.0.00000000}.{dev-1}";
+
+        string stableKey = WasapiSessionMixer.BuildSessionKey(devId, @"inst-guid-123", isSystemSounds: false, processId: 4242, occurrenceIndex: 0);
+        string sysFallback = WasapiSessionMixer.BuildSessionKey(devId, null, isSystemSounds: true, processId: 0, occurrenceIndex: 1);
+        string pidFallback = WasapiSessionMixer.BuildSessionKey(devId, "   ", isSystemSounds: false, processId: 4242, occurrenceIndex: 2);
+
+        Assert.Equal($"{devId}|inst-guid-123", stableKey);
+        Assert.Equal($"{devId}|sys|1", sysFallback);
+        Assert.Equal($"{devId}|pid:4242|2", pidFallback);
+
+        var seen = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(stableKey, WasapiSessionMixer.EnsureUniqueSessionKey(stableKey, seen));
+        Assert.Equal($"{stableKey}#2", WasapiSessionMixer.EnsureUniqueSessionKey(stableKey, seen));
+        Assert.Equal($"{stableKey}#3", WasapiSessionMixer.EnsureUniqueSessionKey(stableKey, seen));
+    }
+
+    private sealed record FakeTracked(string Key, long Epoch, int Pid, bool IsSys);
+    private sealed record FakeCandidate(string Key, int Pid, bool IsSys);
+
+    [Fact]
+    public void WasapiSessionMixer_ReconcileByKey_KeepsUnchangedAddsNewAndRemovesGone()
+    {
+        var existingChrome = new FakeTracked("dev|chrome-1", Epoch: 1, Pid: 100, IsSys: false);
+        var existingDiscord = new FakeTracked("dev|discord-1", Epoch: 1, Pid: 200, IsSys: false);
+        var existingSpotify = new FakeTracked("dev|spotify-1", Epoch: 1, Pid: 300, IsSys: false);
+
+        var existing = new[] { existingChrome, existingDiscord, existingSpotify };
+        var candidates = new[]
+        {
+            new FakeCandidate("DEV|CHROME-1", Pid: 100, IsSys: false),    // unchanged (case-insensitive key) -> kept
+            new FakeCandidate("dev|discord-1", Pid: 201, IsSys: false),   // PID changed -> not reusable -> replaced
+            new FakeCandidate("dev|vlc-1", Pid: 400, IsSys: false)        // brand new -> added
+            // spotify-1 disappeared -> removed
+        };
+
+        var plan = WasapiSessionMixer.ReconcileByKey(
+            existing,
+            candidates,
+            static e => e.Key,
+            static c => c.Key,
+            static (e, c) => WasapiSessionMixer.CanReuseSessionIdentity(e.Epoch, e.Pid, e.IsSys, currentEpoch: 1, c.Pid, c.IsSys));
+
+        Assert.Single(plan.Kept);
+        Assert.Same(existingChrome, plan.Kept[0].Existing);
+
+        Assert.Equal(2, plan.Added.Count);
+        Assert.Contains(plan.Added, c => c.Key == "dev|discord-1" && c.Pid == 201);
+        Assert.Contains(plan.Added, c => c.Key == "dev|vlc-1");
+
+        Assert.Equal(2, plan.Removed.Count);
+        Assert.Contains(existingDiscord, plan.Removed);
+        Assert.Contains(existingSpotify, plan.Removed);
+
+        // Epoch bump invalidates reuse even if key/PID match
+        Assert.False(WasapiSessionMixer.CanReuseSessionIdentity(1, 100, false, 2, 100, false));
+    }
+
+    [Fact]
+    public void WasapiSessionMixer_SnapshotEqualityAndUiDispatchGating()
+    {
+        var a1 = new WasapiSessionMixer.SessionUiEntry("chrome", 100, "Google Chrome", AppChannel.Game, null);
+        var b1 = new WasapiSessionMixer.SessionUiEntry("discord", 200, "Discord", AppChannel.Chat, null);
+
+        // Order-independent equality
+        Assert.True(WasapiSessionMixer.AreSessionSnapshotsEquivalent(new[] { a1, b1 }, new[] { b1, a1 }));
+
+        // Channel change detected
+        var a1Media = a1 with { Channel = AppChannel.Media };
+        Assert.False(WasapiSessionMixer.AreSessionSnapshotsEquivalent(new[] { a1, b1 }, new[] { a1Media, b1 }));
+
+        // PID change detected
+        var b1NewPid = b1 with { ProcessId = 205 };
+        Assert.False(WasapiSessionMixer.AreSessionSnapshotsEquivalent(new[] { a1, b1 }, new[] { a1, b1NewPid }));
+
+        // Display name change detected
+        var a1Renamed = a1 with { DisplayName = "Chrome Canary" };
+        Assert.False(WasapiSessionMixer.AreSessionSnapshotsEquivalent(new[] { a1, b1 }, new[] { a1Renamed, b1 }));
+
+        // Count change detected
+        Assert.False(WasapiSessionMixer.AreSessionSnapshotsEquivalent(new[] { a1, b1 }, new[] { a1 }));
+
+        // Hidden-tray UI dispatch gating
+        Assert.False(WasapiSessionMixer.ShouldDispatchUiSnapshot(isActive: false, snapshotChanged: true, uiSyncPending: true));
+        Assert.False(WasapiSessionMixer.ShouldDispatchUiSnapshot(isActive: true, snapshotChanged: false, uiSyncPending: false));
+        Assert.True(WasapiSessionMixer.ShouldDispatchUiSnapshot(isActive: true, snapshotChanged: true, uiSyncPending: false));
+        Assert.True(WasapiSessionMixer.ShouldDispatchUiSnapshot(isActive: true, snapshotChanged: false, uiSyncPending: true));
+    }
+
+    [Theory]
+    [InlineData(true, AppChannel.Game, true)]
+    [InlineData(true, AppChannel.Media, true)]
+    [InlineData(true, AppChannel.Chat, true)]
+    [InlineData(true, AppChannel.Master, false)]
+    [InlineData(false, AppChannel.Game, false)]
+    [InlineData(false, AppChannel.Media, false)]
+    [InlineData(false, AppChannel.Chat, false)]
+    public void WasapiSessionMixer_ShouldPollSessionPeak_SkipsInactiveAndMaster(bool isActive, AppChannel channel, bool expected)
+    {
+        Assert.Equal(expected, WasapiSessionMixer.ShouldPollSessionPeak(isActive, channel));
+    }
+
+    [Fact]
+    public void BackgroundTimerIntervals_MatchPowerEfficiencyTargets()
+    {
+        Assert.Equal(33, WasapiSessionMixer.PeakPollIntervalMs);
+        Assert.Equal(1000, WasapiSessionMixer.ActiveSessionRefreshIntervalMs);
+        Assert.Equal(15000, WasapiSessionMixer.InactiveSessionRefreshIntervalMs);
+        Assert.Equal(10000, DeviceSwitchService.WatchdogIntervalMs);
+    }
 }

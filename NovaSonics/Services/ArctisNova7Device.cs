@@ -45,6 +45,7 @@ namespace NovaSonics.Services
         private const int FlashCommitDebounceMs = 2500;
         private const int WriteCoalesceMs = 60;
         private const int PostConnectSettleMs = 1500;
+        internal const int SyncStreamReadTimeoutMs = Timeout.Infinite;
 
         private readonly bool _ownsPowerMonitor;
         private SystemPowerMonitor? _powerMonitor;
@@ -62,6 +63,9 @@ namespace NovaSonics.Services
 
         private CancellationTokenSource? _cts;
         private AutoResetEvent? _pollWakeEvent;
+        private AutoResetEvent? _syncWakeEvent;
+        private Task? _pollingTask;
+        private Task? _asyncReaderTask;
         private readonly Lock _ioLock = new();
         private readonly Lock _flashTimerLock = new();
         private System.Threading.Timer? _flashCommitDebounceTimer;
@@ -113,6 +117,7 @@ namespace NovaSonics.Services
             _isStopping = false;
             _cts = new CancellationTokenSource();
             _pollWakeEvent = new AutoResetEvent(false);
+            _syncWakeEvent = new AutoResetEvent(false);
 
             lock (_flashTimerLock)
             {
@@ -176,8 +181,8 @@ namespace NovaSonics.Services
             catch { }
 
             var token = _cts.Token;
-            Task.Run(() => PollingLoop(token));
-            Task.Run(() => AsyncEventReaderLoop(token));
+            _pollingTask = Task.Run(() => PollingLoop(token));
+            _asyncReaderTask = Task.Run(() => AsyncEventReaderLoop(token));
         }
 
         public void Stop()
@@ -189,6 +194,7 @@ namespace NovaSonics.Services
             _cts = null;
             try { cts?.Cancel(); } catch { }
             try { _pollWakeEvent?.Set(); } catch { }
+            try { _syncWakeEvent?.Set(); } catch { }
 
             try
             {
@@ -215,8 +221,26 @@ namespace NovaSonics.Services
             CancelPendingFlashCommit(disposeTimer: true);
             CloseStreams();
 
+            var pollingTask = _pollingTask;
+            var readerTask = _asyncReaderTask;
+            _pollingTask = null;
+            _asyncReaderTask = null;
+            try
+            {
+                var running = new List<Task>(2);
+                if (pollingTask != null) running.Add(pollingTask);
+                if (readerTask != null) running.Add(readerTask);
+                if (running.Count > 0)
+                {
+                    Task.WaitAll(running.ToArray(), 500);
+                }
+            }
+            catch { }
+
             try { _pollWakeEvent?.Dispose(); } catch { }
             _pollWakeEvent = null;
+            try { _syncWakeEvent?.Dispose(); } catch { }
+            _syncWakeEvent = null;
             try { cts?.Dispose(); } catch { }
         }
 
@@ -264,6 +288,7 @@ namespace NovaSonics.Services
                 CloseStreams();
                 _forceStatusQuery = true;
                 try { _pollWakeEvent?.Set(); } catch { }
+                try { _syncWakeEvent?.Set(); } catch { }
             });
         }
 
@@ -400,10 +425,14 @@ namespace NovaSonics.Services
             }
         }
 
-        private void CloseSyncStreamOnly()
+        private void CloseSyncStreamOnly(HidStream? expectedStream = null)
         {
             lock (_ioLock)
             {
+                if (expectedStream != null && !ReferenceEquals(_syncStream, expectedStream))
+                {
+                    return;
+                }
                 try { _syncStream?.Dispose(); } catch { }
                 _syncStream = null;
             }
@@ -586,8 +615,11 @@ namespace NovaSonics.Services
 
                         if (syncDev != null && syncDev.TryOpen(out HidStream? openedSync))
                         {
-                            openedSync.ReadTimeout = 1000;
+                            // Blocking overlapped HID read: WinHidStream.Dispose() signals _closeEventHandle
+                            // to abort pending ReadFile immediately without 1 Hz TimeoutException wakeups.
+                            openedSync.ReadTimeout = SyncStreamReadTimeoutMs;
                             _syncStream = openedSync;
+                            try { _syncWakeEvent?.Set(); } catch { }
                         }
                     }
 
@@ -863,27 +895,55 @@ namespace NovaSonics.Services
             catch { }
         }
 
+        private static void WaitForSyncStreamOrCancel(WaitHandle[]? waitHandles, CancellationToken token)
+        {
+            if (waitHandles != null)
+            {
+                try
+                {
+                    WaitHandle.WaitAny(waitHandles, Timeout.Infinite);
+                    return;
+                }
+                catch { }
+            }
+
+            try { token.WaitHandle.WaitOne(500); } catch { }
+        }
+
         private void AsyncEventReaderLoop(CancellationToken token)
         {
             byte[] buffer = new byte[65];
+            var syncWake = _syncWakeEvent;
+            WaitHandle[]? waitHandles = syncWake != null
+                ? new WaitHandle[] { syncWake, token.WaitHandle }
+                : null;
+
             while (!token.IsCancellationRequested)
             {
                 if (_isSuspended)
                 {
-                    token.WaitHandle.WaitOne(1000);
+                    WaitForSyncStreamOrCancel(waitHandles, token);
+                    continue;
+                }
+
+                HidStream? stream = _syncStream;
+                if (stream == null)
+                {
+                    WaitForSyncStreamOrCancel(waitHandles, token);
                     continue;
                 }
 
                 try
                 {
-                    var stream = _syncStream;
-                    if (stream == null)
+                    int read = stream.Read(buffer, 0, buffer.Length);
+                    if (read <= 0)
                     {
-                        token.WaitHandle.WaitOne(500);
+                        CloseSyncStreamOnly(stream);
+                        if (token.IsCancellationRequested) break;
+                        token.WaitHandle.WaitOne(250);
                         continue;
                     }
 
-                    int read = stream.Read(buffer, 0, buffer.Length);
                     if (read >= 3)
                     {
                         byte cmd = buffer[1];
@@ -957,19 +1017,27 @@ namespace NovaSonics.Services
                 }
                 catch (TimeoutException)
                 {
-                    // Normal when no hardware events are occurring
+                    // Defensive fallback if a stream implementation does not honor Timeout.Infinite
                 }
                 catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is UnauthorizedAccessException)
                 {
-                    CloseSyncStreamOnly();
-                    _forceStatusQuery = true;
-                    try { _pollWakeEvent?.Set(); } catch { }
-                    token.WaitHandle.WaitOne(500);
+                    CloseSyncStreamOnly(stream);
+                    if (token.IsCancellationRequested) break;
+                    if (!_isSuspended)
+                    {
+                        _forceStatusQuery = true;
+                        try { _pollWakeEvent?.Set(); } catch { }
+                        token.WaitHandle.WaitOne(500);
+                    }
                 }
                 catch
                 {
-                    CloseSyncStreamOnly();
-                    token.WaitHandle.WaitOne(500);
+                    CloseSyncStreamOnly(stream);
+                    if (token.IsCancellationRequested) break;
+                    if (!_isSuspended)
+                    {
+                        token.WaitHandle.WaitOne(500);
+                    }
                 }
             }
         }

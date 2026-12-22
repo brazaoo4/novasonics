@@ -19,6 +19,8 @@ namespace NovaSonics.Services
         [GeneratedRegex(@"BTHENUM\\\{(?<service>[0-9a-fA-F\-]+)\}[^\\]*\\[^\\]*&(?<mac>[0-9a-fA-F]{12})(?:_|$)", RegexOptions.IgnoreCase)]
         private static partial Regex BluetoothEndpointIdentityRegex();
 
+        internal const int WatchdogIntervalMs = 10000;
+
         private static readonly Guid BaseComputerContainerId = new("00000000-0000-0000-ffff-ffffffffffff");
         private static readonly PropertyKey PKeyDeviceContainerId = new(new Guid("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c"), 2);
         private static readonly PropertyKey PKeyAudioEndpointFormFactor = new(new Guid("1da5d803-d492-4edd-8c23-e0c0ffee7f0e"), 0);
@@ -542,8 +544,8 @@ namespace NovaSonics.Services
             _lastKnownHeadsetOnline = _headsetService?.Status.IsHeadsetOnline ?? false;
 
             _topologyDebounceTimer = new System.Threading.Timer(OnTopologyChangedDebounced, null, Timeout.Infinite, Timeout.Infinite);
-            // Lightweight 5s MTA safety-net watchdog catches any missed/dropped IMMNotificationClient callbacks
-            _watchdogTimer = new System.Threading.Timer(OnWatchdogTimer, null, 5000, 5000);
+            // Lightweight 10s MTA safety-net watchdog catches any missed/dropped IMMNotificationClient callbacks
+            _watchdogTimer = new System.Threading.Timer(OnWatchdogTimer, null, WatchdogIntervalMs, WatchdogIntervalMs);
 
             if (sharedPowerMonitor != null)
             {

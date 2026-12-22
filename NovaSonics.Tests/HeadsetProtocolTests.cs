@@ -108,4 +108,10 @@ public sealed class HeadsetProtocolTests
         device.Stop();
         Assert.False(device.Status.IsHeadsetOnline);
     }
+
+    [Fact]
+    public void SyncStreamReadTimeout_IsInfinite_ToAvoidTimeoutExceptionChurn()
+    {
+        Assert.Equal(System.Threading.Timeout.Infinite, ArctisNova7Device.SyncStreamReadTimeoutMs);
+    }
 }
