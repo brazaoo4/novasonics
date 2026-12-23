@@ -266,7 +266,7 @@
                             <Setter TargetName="Empty" Property="Visibility" Value="Visible"/>
                         </MultiTrigger>
                         <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="Background" Value="#2C313B"/></Trigger>
-                        <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Aqua}"/></Trigger>
+                        <Trigger Property="IsDropDownOpen" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Aqua}"/></Trigger>
                         <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".52"/></Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>

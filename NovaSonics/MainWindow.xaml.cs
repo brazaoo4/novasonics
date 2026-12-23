@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Input;
+using System.Windows.Threading;
 using NovaSonics.Models;
 using NovaSonics.Services;
 using NovaSonics.ViewModels;
@@ -80,6 +81,72 @@ namespace NovaSonics
         }
 
         private void Dismiss_Click(object sender, RoutedEventArgs e) => ClosePanel();
+
+        protected override void OnPreviewMouseDown(MouseButtonEventArgs e)
+        {
+            base.OnPreviewMouseDown(e);
+            if (Mouse.Captured != null ||
+                (Keyboard.FocusedElement == null && FocusManager.GetFocusedElement(this) == null))
+            {
+                return;
+            }
+            if (e.OriginalSource is DependencyObject source && !HasFocusableAncestor(source))
+            {
+                ClearKeyboardFocus();
+            }
+        }
+
+        private void Window_PreviewMouseDownOutsideCapturedElement(object sender, MouseButtonEventArgs e)
+        {
+            if ((Mouse.Captured ?? e.OriginalSource) is ComboBox combo)
+            {
+                // Run after ComboBox's own class handler finishes closing the popup,
+                // because ComboBox.OnMouseButtonDown re-focuses itself before calling Close().
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+                {
+                    if (!combo.IsDropDownOpen && IsFocusedInside(combo))
+                    {
+                        ClearKeyboardFocus();
+                    }
+                });
+            }
+        }
+
+        private bool IsFocusedInside(ComboBox combo)
+        {
+            if (combo.IsKeyboardFocusWithin) return true;
+            if (FocusManager.GetFocusedElement(this) is not DependencyObject focused) return false;
+            return ReferenceEquals(focused, combo) ||
+                   combo.IsAncestorOf(focused) ||
+                   ReferenceEquals(System.Windows.Controls.ItemsControl.ItemsControlFromItemContainer(focused), combo);
+        }
+
+        private bool HasFocusableAncestor(DependencyObject? current)
+        {
+            while (current != null && !ReferenceEquals(current, this))
+            {
+                if (current is UIElement { Focusable: true, IsEnabled: true } ||
+                    current is ContentElement { Focusable: true, IsEnabled: true })
+                {
+                    return true;
+                }
+                current = (current is System.Windows.Media.Visual || current is System.Windows.Media.Media3D.Visual3D)
+                    ? System.Windows.Media.VisualTreeHelper.GetParent(current)
+                    : LogicalTreeHelper.GetParent(current);
+            }
+            return false;
+        }
+
+        private void ClearKeyboardFocus()
+        {
+            if (Keyboard.FocusedElement is DependencyObject focused &&
+                FocusManager.GetFocusScope(focused) is { } scope)
+            {
+                FocusManager.SetFocusedElement(scope, null);
+            }
+            FocusManager.SetFocusedElement(this, null);
+            Keyboard.ClearFocus();
+        }
 
         private void Headset_Click(object sender, RoutedEventArgs e) =>
             ShowPanel(_viewModel.HeadsetStatus.DeviceModelName, new HeadsetPanel());
@@ -175,6 +242,9 @@ namespace NovaSonics
                 _configService.HotkeyBindingsChanged += OnHotkeyBindingsChanged;
             }
 
+            AddHandler(Mouse.PreviewMouseDownOutsideCapturedElementEvent,
+                new MouseButtonEventHandler(Window_PreviewMouseDownOutsideCapturedElement),
+                handledEventsToo: true);
             IsVisibleChanged += (s, e) => UpdateUiActiveState();
             StateChanged += (s, e) =>
             {

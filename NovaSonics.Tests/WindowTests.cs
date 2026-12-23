@@ -603,10 +603,14 @@ public sealed partial class ViewModelTests
             var original = devices.PlaybackDevices[0];
             var speakers = devices.PlaybackDevices[1];
             // A topology refresh must not create a commit or close a live list.
+            var masterFrame = Assert.IsType<Border>(master.Template.FindName("Frame", master));
+            var aqua = Assert.IsType<SolidColorBrush>(app.Resources["Aqua"]).Color;
             var popup = (Popup)master.Template.FindName("PART_Popup", master);
             popup.Child.Opacity = 0;
+            master.Focus();
             master.IsDropDownOpen = true;
             Pump();
+            Assert.Equal(aqua, Assert.IsType<SolidColorBrush>(masterFrame.BorderBrush).Color);
             devices.ActivePlaybackDevices.Move(1, 2);
             devices.PublishDevices();
             Pump();
@@ -616,6 +620,32 @@ public sealed partial class ViewModelTests
             master.IsDropDownOpen = false;
             popup.Child.Opacity = 1;
             Pump();
+            // Closing the dropdown clears its active border even while focused; clicking non-focusable space clears focus.
+            Assert.NotEqual(aqua, Assert.IsType<SolidColorBrush>(masterFrame.BorderBrush).Color);
+            Assert.Same(master, FocusManager.GetFocusedElement(window));
+            window.HeaderBar.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            {
+                RoutedEvent = Mouse.PreviewMouseDownEvent
+            });
+            Pump();
+            Assert.False(master.IsKeyboardFocusWithin);
+            Assert.Null(FocusManager.GetFocusedElement(window));
+            // Clicking outside an open dropdown dismisses both popup and focus.
+            popup.Child.Opacity = 0;
+            master.Focus();
+            master.IsDropDownOpen = true;
+            Pump();
+            var openFocus = Assert.IsAssignableFrom<DependencyObject>(FocusManager.GetFocusedElement(window));
+            Assert.True(ReferenceEquals(openFocus, master) || ReferenceEquals(ItemsControl.ItemsControlFromItemContainer(openFocus), master));
+            master.IsDropDownOpen = false;
+            master.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            {
+                RoutedEvent = Mouse.PreviewMouseDownOutsideCapturedElementEvent
+            });
+            popup.Child.Opacity = 1;
+            Pump();
+            Assert.False(master.IsKeyboardFocusWithin);
+            Assert.Null(FocusManager.GetFocusedElement(window));
             Assert.Empty(devices.SwitchedDeviceIds);
             var online = devices.ActivePlaybackDevices.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var dispatcher = window.Dispatcher;

@@ -172,7 +172,7 @@ Routes individual mixer channels (`Game`, `Media`, `Chat`, `Mic`) to specific ph
 Provides autonomous, one-click in-place application updates for both Installed (`Inno Setup`) and Portable (`ZIP`) installations directly from the Settings tab:
 * **Installation Mode Detection**:
   * Detects presence of `unins000.exe` in `AppContext.BaseDirectory` to identify `IsInstalledVersion`.
-  * Exposes `CurrentVersionDisplay` (e.g. `v2.1.0 (Installed)` or `v2.1.0 (Portable)`).
+  * Exposes `CurrentVersionDisplay` (e.g. `v2.1.1 (Installed)` or `v2.1.1 (Portable)`).
 * **GitHub Releases API Query & Origin Validation**:
   * Queries `https://api.github.com/repos/brazaoo4/novasonics/releases/latest` with a 10s timeout and `User-Agent: NovaSonics-Updater`.
   * Enforces HTTPS GitHub release URLs (`github.com/brazaoo4/novasonics/releases/download/`) for both payload and `SHA256SUMS.txt` assets, validates every HTTP redirect hop (`AllowAutoRedirect = false`) against GitHub release CDN HTTPS hosts only, and requires both verified assets before advertising `IsUpdateAvailable`.
