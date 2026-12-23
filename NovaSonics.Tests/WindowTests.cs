@@ -546,7 +546,12 @@ public sealed partial class ViewModelTests
                 var pickers = strips.Select(s => Children<ComboBox>(s).Single(c => c.Name == "Picker")).ToList();
                 Assert.All(pickers, p => Assert.True(p.IsVisible && p.IsEnabled && p.ActualWidth > 130));
                 Assert.Single(pickers.Select(p => p.TranslatePoint(new System.Windows.Point(), window.Root).Y).Distinct());
-                Assert.All(strips, s => Assert.True(Children<Slider>(s).Single().ActualHeight > 120));
+                Assert.All(strips, s =>
+                {
+                    Assert.True(Children<Slider>(s).Single().ActualHeight > 120);
+                    var scale = Assert.IsType<ScaleTransform>(s.Template.FindName("SignalScale", s));
+                    Assert.Equal(s.Peak, scale.ScaleY, 4);
+                });
                 Assert.True(Find("Center Game–Chat balance").IsVisible);
             }
 

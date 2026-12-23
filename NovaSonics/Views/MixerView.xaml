@@ -40,13 +40,13 @@
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
-                                <Border Grid.RowSpan="3" CornerRadius="14,14,0,0" Opacity=".06">
-                                    <Border.Background>
+                                <Border Grid.RowSpan="3" CornerRadius="14,14,0,0" Opacity=".06" Background="{TemplateBinding Foreground}">
+                                    <Border.OpacityMask>
                                         <LinearGradientBrush StartPoint="0,0" EndPoint=".9,.55">
-                                            <GradientStop Color="{Binding Foreground.Color, RelativeSource={RelativeSource TemplatedParent}}" Offset="0"/>
+                                            <GradientStop Color="White" Offset="0"/>
                                             <GradientStop Color="Transparent" Offset="1"/>
                                         </LinearGradientBrush>
-                                    </Border.Background>
+                                    </Border.OpacityMask>
                                 </Border>
                                 <Grid Margin="{TemplateBinding Padding}">
                                     <DockPanel x:Name="StripHeader" Margin="0,17,0,0" Height="36">
@@ -83,7 +83,7 @@
                                     <Grid Width="10" HorizontalAlignment="Right" Margin="0,0,24,0" Background="#353A44" OpacityMask="{StaticResource Segments}">
                                         <Border x:Name="Signal" Background="{TemplateBinding Foreground}" Opacity=".92" RenderTransformOrigin=".5,1">
                                             <Border.RenderTransform>
-                                                <ScaleTransform ScaleY="{Binding Peak, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"/>
+                                                <ScaleTransform x:Name="SignalScale" ScaleY="0"/>
                                             </Border.RenderTransform>
                                         </Border>
                                     </Grid>
