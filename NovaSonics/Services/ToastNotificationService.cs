@@ -13,6 +13,7 @@ namespace NovaSonics.Services
         internal const int MaxBalloonTextLength = 255;
 
         private volatile NotifyIcon? _notifyIcon;
+        private int _lastToastAction = (int)ToastAction.ShowWindow;
 
         public void AttachNotifyIcon(NotifyIcon? notifyIcon)
         {
@@ -21,6 +22,7 @@ namespace NovaSonics.Services
 
         public void ShowLowBatteryToast(int batteryPercent)
         {
+            System.Threading.Interlocked.Exchange(ref _lastToastAction, (int)ToastAction.ShowWindow);
             ShowNotification(
                 "⚠️ Arctis Nova 7 Low Battery Warning",
                 $"Headset is at {batteryPercent}% battery — Plug in for 15 mins to avoid low-battery beeps.",
@@ -29,7 +31,24 @@ namespace NovaSonics.Services
 
         public void ShowCustomToast(string title, string message)
         {
+            System.Threading.Interlocked.Exchange(ref _lastToastAction, (int)ToastAction.ShowWindow);
             ShowNotification(title, message, ToolTipIcon.Info);
+        }
+
+        public void ShowUpdateAvailableToast(string version)
+        {
+            if (string.IsNullOrWhiteSpace(version)) return;
+            string cleanVersion = version.Trim().TrimStart('v', 'V');
+            System.Threading.Interlocked.Exchange(ref _lastToastAction, (int)ToastAction.OpenUpdates);
+            ShowNotification(
+                "NovaSonics Update Available",
+                $"Version v{cleanVersion} is ready to install. Click to open updates.",
+                ToolTipIcon.Info);
+        }
+
+        public ToastAction ConsumeLastToastAction()
+        {
+            return (ToastAction)System.Threading.Interlocked.Exchange(ref _lastToastAction, (int)ToastAction.ShowWindow);
         }
 
         internal static (string Title, string Message)? SanitizeBalloonContent(string? title, string? message)

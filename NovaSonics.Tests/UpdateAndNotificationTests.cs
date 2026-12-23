@@ -87,4 +87,65 @@ public sealed class UpdateAndNotificationTests
         Assert.Equal(ToastNotificationService.MaxBalloonTextLength, clamped.Value.Message.Length);
         Assert.EndsWith("…", clamped.Value.Message);
     }
+
+    [Theory]
+    [InlineData("https://github.com/brazaoo4/novasonics/releases/tag/v2.3.0", true)]
+    [InlineData("https://github.com/brazaoo4/novasonics/releases/latest", true)]
+    [InlineData("http://github.com/brazaoo4/novasonics/releases/tag/v2.3.0", false)]
+    [InlineData("https://github.com/attacker/novasonics/releases/tag/v2.3.0", false)]
+    [InlineData("https://evil.example.com/releases/tag/v2.3.0", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void UpdateService_IsAllowedReleasePageUrl_AllowsRepoHttpsReleasesOnly(string? url, bool expected)
+    {
+        Assert.Equal(expected, UpdateService.IsAllowedReleasePageUrl(url));
+    }
+
+    [Fact]
+    public void UpdateService_ParseReleaseJson_ValidatesAssetsAndReleasePageUrl()
+    {
+        const string json = """
+            {
+              "tag_name": "v2.3.0",
+              "html_url": "https://github.com/brazaoo4/novasonics/releases/tag/v2.3.0",
+              "body": "- Periodic update checks\n- Tray update badge",
+              "assets": [
+                {
+                  "name": "NovaSonics-Setup-v2.3.0.exe",
+                  "browser_download_url": "https://github.com/brazaoo4/novasonics/releases/download/v2.3.0/NovaSonics-Setup-v2.3.0.exe"
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "browser_download_url": "https://github.com/brazaoo4/novasonics/releases/download/v2.3.0/SHA256SUMS.txt"
+                }
+              ]
+            }
+            """;
+
+        var parsed = UpdateService.ParseReleaseJson(json, new Version(2, 2, 0), isInstalledVersion: true);
+        Assert.NotNull(parsed);
+        Assert.True(parsed!.IsUpdateAvailable);
+        Assert.Equal("2.3.0", parsed.LatestVersion);
+        Assert.Equal("https://github.com/brazaoo4/novasonics/releases/tag/v2.3.0", parsed.ReleaseUrl);
+        Assert.Contains("Tray update badge", parsed.ReleaseNotes);
+
+        var sameVersion = UpdateService.ParseReleaseJson(json, new Version(2, 3, 0), isInstalledVersion: true);
+        Assert.NotNull(sameVersion);
+        Assert.False(sameVersion!.IsUpdateAvailable);
+    }
+
+    [Fact]
+    public void ToastNotificationService_ConsumeLastToastAction_TracksUpdateClickAndResets()
+    {
+        var svc = new ToastNotificationService();
+        Assert.Equal(ToastAction.ShowWindow, svc.ConsumeLastToastAction());
+
+        svc.ShowUpdateAvailableToast("v2.3.0");
+        Assert.Equal(ToastAction.OpenUpdates, svc.ConsumeLastToastAction());
+        Assert.Equal(ToastAction.ShowWindow, svc.ConsumeLastToastAction());
+
+        svc.ShowUpdateAvailableToast("2.3.1");
+        svc.ShowLowBatteryToast(20);
+        Assert.Equal(ToastAction.ShowWindow, svc.ConsumeLastToastAction());
+    }
 }

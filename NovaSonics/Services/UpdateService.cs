@@ -20,11 +20,16 @@ namespace NovaSonics.Services
     {
         private const string GitHubApiLatestReleaseUrl = "https://api.github.com/repos/brazaoo4/novasonics/releases/latest";
         private const string AllowedRepoDownloadPrefix = "/brazaoo4/novasonics/releases/download/";
+        private const string AllowedRepoReleasesPrefix = "/brazaoo4/novasonics/releases/";
         private const string ChecksumsAssetName = "SHA256SUMS.txt";
         private const string UserAgent = "NovaSonics-Updater";
         private const int BufferSize = 81920;
         private const int MaxRedirects = 5;
         private static readonly SearchValues<char> WhitespaceSeparators = SearchValues.Create(' ', '\t');
+
+        private readonly Lock _cacheLock = new();
+        private string? _cachedETag;
+        private UpdateInfoModel? _cachedRelease;
 
         private static readonly HttpClient ApiHttpClient = CreateClient(TimeSpan.FromSeconds(10), allowAutoRedirect: true);
         private static readonly HttpClient ChecksumHttpClient = CreateClient(TimeSpan.FromSeconds(15), allowAutoRedirect: false);
@@ -59,6 +64,22 @@ namespace NovaSonics.Services
 
             return string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
                    uri.AbsolutePath.StartsWith(AllowedRepoDownloadPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsAllowedReleasePageUrl(string? url)
+        {
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            {
+                return false;
+            }
+
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
+                   uri.AbsolutePath.StartsWith(AllowedRepoReleasesPrefix, StringComparison.OrdinalIgnoreCase);
         }
 
         internal static bool IsAllowedRedirectUrl(string? url)
@@ -187,90 +208,143 @@ namespace NovaSonics.Services
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 cts.CancelAfter(TimeSpan.FromSeconds(10));
 
-                using var response = await ApiHttpClient.GetAsync(GitHubApiLatestReleaseUrl, cts.Token);
+                string? etag;
+                UpdateInfoModel? cached;
+                lock (_cacheLock)
+                {
+                    etag = _cachedETag;
+                    cached = _cachedRelease;
+                }
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, GitHubApiLatestReleaseUrl);
+                if (!string.IsNullOrWhiteSpace(etag) && cached != null)
+                {
+                    request.Headers.TryAddWithoutValidation("If-None-Match", etag);
+                }
+
+                using var response = await ApiHttpClient.SendAsync(request, cts.Token);
+                if (response.StatusCode == HttpStatusCode.NotModified && cached != null)
+                {
+                    return CloneUpdateInfo(cached);
+                }
+
                 if (!response.IsSuccessStatusCode)
                 {
                     return null;
                 }
 
                 var json = await response.Content.ReadAsStringAsync(cts.Token);
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-
-                string tagName = root.TryGetProperty("tag_name", out var tagElem) ? tagElem.GetString() ?? string.Empty : string.Empty;
-                string htmlUrl = root.TryGetProperty("html_url", out var htmlElem) ? htmlElem.GetString() ?? string.Empty : string.Empty;
-                string body = root.TryGetProperty("body", out var bodyElem) ? bodyElem.GetString() ?? string.Empty : string.Empty;
-
-                string versionStr = tagName.TrimStart('v', 'V').Trim();
-                if (!Version.TryParse(versionStr, out var remoteVersion))
+                var parsed = ParseReleaseJson(json, CurrentVersion, IsInstalledVersion);
+                if (parsed == null)
                 {
                     return null;
                 }
 
-                bool isNewer = NormalizeVersion(remoteVersion) > NormalizeVersion(CurrentVersion);
-
-                string? selectedDownloadUrl = null;
-                string? selectedAssetName = null;
-                string? checksumUrl = null;
-
-                if (root.TryGetProperty("assets", out var assetsElem) && assetsElem.ValueKind == JsonValueKind.Array)
+                string? newETag = response.Headers.ETag?.ToString();
+                if (string.IsNullOrWhiteSpace(newETag) && response.Headers.TryGetValues("ETag", out var etagValues))
                 {
-                    var assets = new List<(string Name, string Url)>();
-                    foreach (var asset in assetsElem.EnumerateArray())
-                    {
-                        string name = asset.TryGetProperty("name", out var n) ? n.GetString() ?? string.Empty : string.Empty;
-                        string url = asset.TryGetProperty("browser_download_url", out var u) ? u.GetString() ?? string.Empty : string.Empty;
-                        if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(url))
-                        {
-                            assets.Add((name, url));
-                        }
-                    }
-
-                    checksumUrl = assets
-                        .FirstOrDefault(a => string.Equals(a.Name, ChecksumsAssetName, StringComparison.OrdinalIgnoreCase))
-                        .Url;
-
-                    if (IsInstalledVersion)
-                    {
-                        var match = assets.FirstOrDefault(a => a.Name.Contains("Setup", StringComparison.OrdinalIgnoreCase) && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
-                        if (string.IsNullOrEmpty(match.Name))
-                        {
-                            match = assets.FirstOrDefault(a => a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
-                        }
-                        selectedDownloadUrl = match.Url;
-                        selectedAssetName = match.Name;
-                    }
-                    else
-                    {
-                        var match = assets.FirstOrDefault(a => a.Name.Contains("Portable", StringComparison.OrdinalIgnoreCase) && a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
-                        if (string.IsNullOrEmpty(match.Name))
-                        {
-                            match = assets.FirstOrDefault(a => a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
-                        }
-                        selectedDownloadUrl = match.Url;
-                        selectedAssetName = match.Name;
-                    }
+                    newETag = etagValues.FirstOrDefault();
                 }
 
-                bool hasTrustedDownload = IsAllowedDownloadUrl(selectedDownloadUrl);
-                bool hasTrustedChecksum = IsAllowedDownloadUrl(checksumUrl);
-
-                return new UpdateInfoModel
+                lock (_cacheLock)
                 {
-                    IsUpdateAvailable = isNewer && HasVerifiedReleaseAssets(selectedDownloadUrl, checksumUrl),
-                    LatestVersion = remoteVersion.ToString(3),
-                    ReleaseUrl = htmlUrl,
-                    DownloadUrl = hasTrustedDownload ? selectedDownloadUrl! : string.Empty,
-                    ChecksumUrl = hasTrustedChecksum ? checksumUrl! : string.Empty,
-                    AssetName = selectedAssetName ?? string.Empty,
-                    ReleaseNotes = body
-                };
+                    _cachedETag = string.IsNullOrWhiteSpace(newETag) ? null : newETag;
+                    _cachedRelease = CloneUpdateInfo(parsed);
+                }
+
+                return parsed;
             }
             catch (Exception ex)
             {
                 App.LogCrash("CheckForUpdateAsync", ex);
                 return null;
             }
+        }
+
+        private static UpdateInfoModel CloneUpdateInfo(UpdateInfoModel source) => new()
+        {
+            IsUpdateAvailable = source.IsUpdateAvailable,
+            LatestVersion = source.LatestVersion,
+            ReleaseUrl = source.ReleaseUrl,
+            DownloadUrl = source.DownloadUrl,
+            ChecksumUrl = source.ChecksumUrl,
+            AssetName = source.AssetName,
+            ReleaseNotes = source.ReleaseNotes
+        };
+
+        internal static UpdateInfoModel? ParseReleaseJson(string json, Version currentVersion, bool isInstalledVersion)
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            string tagName = root.TryGetProperty("tag_name", out var tagElem) ? tagElem.GetString() ?? string.Empty : string.Empty;
+            string htmlUrl = root.TryGetProperty("html_url", out var htmlElem) ? htmlElem.GetString() ?? string.Empty : string.Empty;
+            string body = root.TryGetProperty("body", out var bodyElem) ? bodyElem.GetString() ?? string.Empty : string.Empty;
+
+            string versionStr = tagName.TrimStart('v', 'V').Trim();
+            if (!Version.TryParse(versionStr, out var remoteVersion))
+            {
+                return null;
+            }
+
+            bool isNewer = NormalizeVersion(remoteVersion) > NormalizeVersion(currentVersion);
+
+            string? selectedDownloadUrl = null;
+            string? selectedAssetName = null;
+            string? checksumUrl = null;
+
+            if (root.TryGetProperty("assets", out var assetsElem) && assetsElem.ValueKind == JsonValueKind.Array)
+            {
+                var assets = new List<(string Name, string Url)>();
+                foreach (var asset in assetsElem.EnumerateArray())
+                {
+                    string name = asset.TryGetProperty("name", out var n) ? n.GetString() ?? string.Empty : string.Empty;
+                    string url = asset.TryGetProperty("browser_download_url", out var u) ? u.GetString() ?? string.Empty : string.Empty;
+                    if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(url))
+                    {
+                        assets.Add((name, url));
+                    }
+                }
+
+                checksumUrl = assets
+                    .FirstOrDefault(a => string.Equals(a.Name, ChecksumsAssetName, StringComparison.OrdinalIgnoreCase))
+                    .Url;
+
+                if (isInstalledVersion)
+                {
+                    var match = assets.FirstOrDefault(a => a.Name.Contains("Setup", StringComparison.OrdinalIgnoreCase) && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
+                    if (string.IsNullOrEmpty(match.Name))
+                    {
+                        match = assets.FirstOrDefault(a => a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
+                    }
+                    selectedDownloadUrl = match.Url;
+                    selectedAssetName = match.Name;
+                }
+                else
+                {
+                    var match = assets.FirstOrDefault(a => a.Name.Contains("Portable", StringComparison.OrdinalIgnoreCase) && a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
+                    if (string.IsNullOrEmpty(match.Name))
+                    {
+                        match = assets.FirstOrDefault(a => a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
+                    }
+                    selectedDownloadUrl = match.Url;
+                    selectedAssetName = match.Name;
+                }
+            }
+
+            bool hasTrustedDownload = IsAllowedDownloadUrl(selectedDownloadUrl);
+            bool hasTrustedChecksum = IsAllowedDownloadUrl(checksumUrl);
+
+            return new UpdateInfoModel
+            {
+                IsUpdateAvailable = isNewer && HasVerifiedReleaseAssets(selectedDownloadUrl, checksumUrl),
+                LatestVersion = remoteVersion.ToString(3),
+                ReleaseUrl = IsAllowedReleasePageUrl(htmlUrl) ? htmlUrl : string.Empty,
+                DownloadUrl = hasTrustedDownload ? selectedDownloadUrl! : string.Empty,
+                ChecksumUrl = hasTrustedChecksum ? checksumUrl! : string.Empty,
+                AssetName = selectedAssetName ?? string.Empty,
+                ReleaseNotes = body
+            };
         }
 
         public async Task DownloadAndApplyUpdateAsync(UpdateInfoModel updateInfo, IProgress<double>? progress = null, CancellationToken cancellationToken = default)

@@ -21,6 +21,7 @@ public sealed class ConfigAndValidationTests
             MicVolume = float.NegativeInfinity,
             ChatMixBalance = -42f,
             BatteryAlertThreshold = 2,
+            DismissedUpdateVersion = "  v2.3.0  ",
             SidetoneLevel = 99,
             InactiveTimerMinutes = 999,
             MicMuteBrightness = -3,
@@ -54,6 +55,7 @@ public sealed class ConfigAndValidationTests
         Assert.Equal(-1.0f, cfg.ChatMixBalance);
 
         Assert.Equal(5, cfg.BatteryAlertThreshold);
+        Assert.Equal("2.3.0", cfg.DismissedUpdateVersion);
         Assert.Equal(3, cfg.SidetoneLevel);
         Assert.Equal(255, cfg.InactiveTimerMinutes);
         Assert.Equal(0, cfg.MicMuteBrightness);
@@ -241,6 +243,7 @@ public sealed class ConfigAndValidationTests
             Assert.Equal("Game", svc.Config.SelectedEqualizerProfile);
             Assert.True(svc.Config.RememberVolumePerDevice);
             Assert.True(svc.Config.ShowHotkeyNotifications);
+            Assert.Null(svc.Config.DismissedUpdateVersion);
             Assert.Equal("Ctrl+Alt+Shift+M", svc.Config.HotkeyBindings![HotkeyActions.ToggleMicMute].ToDisplayString());
         }
         finally

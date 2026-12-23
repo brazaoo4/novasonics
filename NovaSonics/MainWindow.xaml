@@ -59,6 +59,7 @@
         <Grid x:Name="Workspace">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
             <Border x:Name="HeaderBar" Background="{StaticResource Header}" Height="69" BorderBrush="#25282F" BorderThickness="0,0,0,1">
@@ -144,7 +145,45 @@
                     </DockPanel>
                 </Grid>
             </Border>
-            <Grid Grid.Row="1" MaxWidth="1500">
+            <Border x:Name="UpdateBanner" Grid.Row="1" Background="#19212A" BorderBrush="#2D3A48" BorderThickness="0,0,0,1"
+                    Visibility="{Binding HardwareVM.ShowUpdateBanner, Converter={StaticResource Visible}}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <Grid MaxWidth="1500">
+                        <DockPanel x:Name="UpdateBannerContent" Margin="34,9,34,9" LastChildFill="True">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                                <Button Style="{StaticResource LinkButton}" Content="Details" Height="30" Padding="8,0" FontSize="13"
+                                        Click="UpdateDetails_Click" AutomationProperties.Name="View update details"/>
+                                <Button Style="{StaticResource PrimaryButton}" Content="Update now" Height="30" Padding="14,0" FontSize="12.5" Margin="6,0,0,0"
+                                        Command="{Binding HardwareVM.DownloadAndInstallUpdateCommand}"
+                                        IsEnabled="{Binding HardwareVM.IsBusyUpdating, Converter={StaticResource Inverse}}"
+                                        AutomationProperties.Name="Update now"/>
+                                <Button Style="{StaticResource QuietButton}" Tag="Close" Width="28" Height="28" Margin="6,0,-4,0"
+                                        ToolTip="Dismiss for this version" AutomationProperties.Name="Dismiss update banner"
+                                        Command="{Binding HardwareVM.DismissUpdateBannerCommand}"
+                                        IsEnabled="{Binding HardwareVM.IsBusyUpdating, Converter={StaticResource Inverse}}"/>
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border Width="24" Height="24" CornerRadius="12" Background="#36281A" BorderBrush="#8A6335" BorderThickness="1" Margin="0,0,11,0">
+                                    <v:Glyph Kind="Down" Width="13" Height="13" Foreground="{StaticResource Media}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <TextBlock Text="{Binding HardwareVM.UpdateBannerText}" FontSize="13.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource Primary}" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding HardwareVM.UpdateBannerSubtitle}" Style="{StaticResource Hint}" FontSize="12.5"
+                                           Margin="10,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Grid>
+                    <ProgressBar Grid.Row="1" Height="3" Background="#25313E" BorderThickness="0" Foreground="{StaticResource Aqua}"
+                                 Value="{Binding HardwareVM.DownloadProgress, Mode=OneWay}"
+                                 Visibility="{Binding HardwareVM.IsBusyUpdating, Converter={StaticResource Visible}}"
+                                 AutomationProperties.Name="Update download progress"/>
+                </Grid>
+            </Border>
+            <Grid Grid.Row="2" MaxWidth="1500">
                 <Grid x:Name="Pages" Margin="34,0,34,28">
                     <v:MixerView Tag="0" Style="{StaticResource Page}" DataContext="{Binding MixerVM}"/>
                     <v:DeviceManagerView Tag="1" Style="{StaticResource Page}" DataContext="{Binding DeviceManagerVM}"/>

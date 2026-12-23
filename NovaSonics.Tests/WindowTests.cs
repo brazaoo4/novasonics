@@ -300,7 +300,7 @@ public sealed partial class ViewModelTests
         Assert.False(audio.SetActiveCalls.Last());
     }
 
-    private static void CheckTrayMenuAndTooltips(MainWindow window, MainViewModel vm, FakeHeadsetService headset, FakeDeviceSwitchService devices, FakeAudioMixerService audio)
+    private static void CheckTrayMenuAndTooltips(MainWindow window, MainViewModel vm, FakeHeadsetService headset, FakeDeviceSwitchService devices, FakeAudioMixerService audio, FakeNotificationService toast)
     {
         var hs = headset.Status;
         hs.IsDeviceConnected = true;
@@ -312,6 +312,20 @@ public sealed partial class ViewModelTests
         Assert.Contains("Mic muted", MainWindow.FormatTrayTooltip(hs));
         Assert.True(MainWindow.FormatTrayTooltip(hs).Length <= 63);
 
+        string updateTip = MainWindow.FormatTrayTooltip(hs, "2.3.0");
+        Assert.Contains("Update v2.3.0", updateTip);
+        Assert.True(updateTip.Length <= 63);
+
+        // Verify tray icon bitmap renders the top-right amber update badge only when hasUpdate is true
+        using (var normalBmp = MainWindow.RenderTrayIconBitmap(true, 82, false, 30, hasUpdate: false))
+        using (var updateBmp = MainWindow.RenderTrayIconBitmap(true, 82, false, 30, hasUpdate: true))
+        {
+            var normalPixel = normalBmp.GetPixel(26, 6);
+            var badgePixel = updateBmp.GetPixel(26, 6);
+            Assert.NotEqual(normalPixel.ToArgb(), badgePixel.ToArgb());
+            Assert.True(badgePixel.R > 220 && badgePixel.G > 150 && badgePixel.B < 140);
+        }
+
         vm.EqualizerVM.SaveCustomPreset("Arena Custom", out _);
 
         using var menu = new System.Windows.Forms.ContextMenuStrip();
@@ -320,6 +334,42 @@ public sealed partial class ViewModelTests
         var items = menu.Items.Cast<System.Windows.Forms.ToolStripItem>().ToList();
         Assert.Contains(items, i => !i.Enabled && i.Text != null && i.Text.Contains("Online · 82% · Charging · Mic muted"));
         Assert.Contains(items, i => !i.Enabled && i.Text != null && i.Text.StartsWith("Output:", StringComparison.Ordinal));
+        Assert.Contains(items, i => i.Text == "Check for Updates");
+        Assert.DoesNotContain(items, i => i.Text != null && i.Text.StartsWith("Update Available", StringComparison.Ordinal));
+
+        // When an update is available, tray menu exposes bold Update Available submenu with Details & Install actions
+        vm.HardwareVM.AvailableVersion = "2.3.0";
+        vm.HardwareVM.IsUpdateAvailable = true;
+        window.PopulateTrayMenu(menu);
+        var updateItems = menu.Items.Cast<System.Windows.Forms.ToolStripItem>().ToList();
+        var updateMenu = Assert.IsType<System.Windows.Forms.ToolStripMenuItem>(updateItems.Single(i => i.Text == "Update Available (v2.3.0)"));
+        Assert.True(updateMenu.Font.Bold);
+        var updateChildren = updateMenu.DropDownItems.OfType<System.Windows.Forms.ToolStripMenuItem>().ToList();
+        Assert.Contains(updateChildren, c => c.Text == "View Update Details…");
+        Assert.Contains(updateChildren, c => c.Text == "Install and Restart");
+        Assert.DoesNotContain(updateItems, i => i.Text == "Check for Updates");
+
+        // While actively downloading, tray menu shows live download progress item
+        vm.HardwareVM.IsBusyUpdating = true;
+        vm.HardwareVM.DownloadProgress = 42;
+        window.PopulateTrayMenu(menu);
+        Assert.Contains(menu.Items.Cast<System.Windows.Forms.ToolStripItem>(),
+            i => !i.Enabled && i.Text != null && i.Text.Contains("Updating to v2.3.0 (42%)"));
+        vm.HardwareVM.IsBusyUpdating = false;
+
+        // Clicking an update toast opens Settings -> Backup & updates directly
+        vm.SelectTab(0);
+        vm.HardwareVM.Section = "Headset";
+        toast.ShowUpdateAvailableToast("2.3.0");
+        window.OnBalloonTipClicked();
+        Assert.Equal(3, vm.SelectedTabIndex);
+        Assert.Equal("Backup & updates", vm.HardwareVM.Section);
+
+        vm.HardwareVM.IsUpdateAvailable = false;
+        vm.HardwareVM.AvailableVersion = string.Empty;
+        vm.SelectTab(0);
+        window.PopulateTrayMenu(menu);
+        items = menu.Items.Cast<System.Windows.Forms.ToolStripItem>().ToList();
 
         var outputSub = Assert.IsType<System.Windows.Forms.ToolStripMenuItem>(items.Single(i => i.Text == "Output Device"));
         var outputChildren = outputSub.DropDownItems.OfType<System.Windows.Forms.ToolStripMenuItem>().ToList();
@@ -948,8 +998,26 @@ public sealed partial class ViewModelTests
             Go("Backup & updates");
             Go("Check for updates");
             Assert.Contains("Could not", vm.HardwareVM.UpdateStatusText);
-            update.Release = new UpdateInfoModel { IsUpdateAvailable = true, LatestVersion = "1.3.0" };
+            Assert.False(window.UpdateBanner.IsVisible);
+            update.Release = new UpdateInfoModel
+            {
+                IsUpdateAvailable = true,
+                LatestVersion = "1.3.0",
+                ReleaseUrl = "https://github.com/brazaoo4/novasonics/releases/tag/v1.3.0",
+                ReleaseNotes = "- Periodic update checks\n- In-app banner & tray indicator"
+            };
             Go("Check for updates");
+            Assert.True(window.UpdateBanner.IsVisible);
+            Go("Mixer");
+            Assert.True(window.UpdateBanner.IsVisible);
+            Go("View update details");
+            Assert.Equal(3, vm.SelectedTabIndex);
+            Assert.Equal("Backup & updates", vm.HardwareVM.Section);
+            Go("Dismiss update banner");
+            Assert.False(window.UpdateBanner.IsVisible);
+            Assert.True(vm.HardwareVM.IsUpdateAvailable);
+            Go("Check for updates");
+            Assert.True(window.UpdateBanner.IsVisible);
             Go("Install and restart");
             Assert.True(vm.HardwareVM.IsBusyUpdating);
             Assert.Equal(42, vm.HardwareVM.DownloadProgress);
@@ -1080,6 +1148,7 @@ public sealed partial class ViewModelTests
             Save("charging");
             Assert.Single(toast.BatteryAlerts);
             vm.HardwareVM.SidetoneLevel = 0;
+            vm.HardwareVM.IsBusyUpdating = false;
             vm.HardwareVM.IsUpdateAvailable = false;
             hs.IsCharging = hs.IsHeadsetOnline = false;
             headset.RaiseStatus();
@@ -1118,7 +1187,7 @@ public sealed partial class ViewModelTests
             Go("App routing");
             Save("routing-overflow");
             Go("Done");
-            CheckTrayMenuAndTooltips(window, vm, headset, devices, audio);
+            CheckTrayMenuAndTooltips(window, vm, headset, devices, audio, toast);
 
             // Exercise full Windows endpoint labels and both lists in a single viewport.
             window.Width = 1140;

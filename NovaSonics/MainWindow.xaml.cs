@@ -27,11 +27,13 @@ namespace NovaSonics
         private readonly IConfigService _configService;
         private readonly INotificationService _notificationService;
         private System.Windows.Forms.NotifyIcon? _notifyIcon;
+        private Font? _trayBoldFont;
         private bool _isExplicitExit;
         private int _lastTrayBattery = -2;
         private bool _lastTrayOnline;
         private bool _lastTrayCharging;
         private int _lastTrayAlertThreshold = -1;
+        private bool _lastTrayUpdateAvailable;
         private WindowState _restoreWindowState = WindowState.Normal;
         private IInputElement? _previousFocus;
         public static readonly DependencyProperty IsTightProperty =
@@ -49,6 +51,7 @@ namespace NovaSonics
             Brand.Margin = new Thickness(inset, 0, 0, 0);
             HeaderBar.Height = IsTight ? 57 : 69;
             Model.Visibility = e.NewSize.Width < 1090 ? Visibility.Collapsed : Visibility.Visible;
+            UpdateBannerContent.Margin = new Thickness(inset, 9, inset, 9);
             Pages.Margin = new Thickness(inset, 0, inset, IsTight ? 16 : 28);
         }
 
@@ -151,6 +154,9 @@ namespace NovaSonics
         private void Headset_Click(object sender, RoutedEventArgs e) =>
             ShowPanel(_viewModel.HeadsetStatus.DeviceModelName, new HeadsetPanel());
 
+        private void UpdateDetails_Click(object sender, RoutedEventArgs e) =>
+            OpenSettings("Backup & updates");
+
         internal void OpenSettings(string section)
         {
             if (Overlay.IsVisible) ClosePanel();
@@ -232,11 +238,8 @@ namespace NovaSonics
             {
                 InitializeTrayIcon();
                 UpdateTrayIconAndTooltip();
-                _viewModel.PropertyChanged += (s, e) =>
-                {
-                    if (e.PropertyName == nameof(MainViewModel.HeadsetStatus))
-                        UpdateTrayIconAndTooltip();
-                };
+                _viewModel.PropertyChanged += OnMainViewModelPropertyChanged;
+                _viewModel.HardwareVM.PropertyChanged += OnHardwareViewModelPropertyChanged;
                 SourceInitialized += MainWindow_SourceInitialized;
                 _configService.GlobalHotkeysEnabledChanged += OnGlobalHotkeysEnabledChanged;
                 _configService.HotkeyBindingsChanged += OnHotkeyBindingsChanged;
@@ -273,6 +276,29 @@ namespace NovaSonics
             bool hotkeysEnabled;
             lock (_configService.SyncRoot) { hotkeysEnabled = _configService.Config.GlobalHotkeysEnabled; }
             ApplyGlobalHotkeyRegistration(hotkeysEnabled);
+        }
+
+        private void OnMainViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName == nameof(MainViewModel.HeadsetStatus))
+            {
+                UpdateTrayIconAndTooltip();
+            }
+        }
+
+        private void OnHardwareViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName is nameof(HardwareViewModel.IsUpdateAvailable) or nameof(HardwareViewModel.AvailableVersion))
+            {
+                if (Dispatcher.CheckAccess())
+                {
+                    UpdateTrayIconAndTooltip();
+                }
+                else
+                {
+                    Dispatcher.BeginInvoke(UpdateTrayIconAndTooltip);
+                }
+            }
         }
 
         private void OnGlobalHotkeysEnabledChanged(object? sender, bool enabled)
@@ -414,7 +440,7 @@ namespace NovaSonics
                     Visible = true
                 };
 
-                RenderTrayIcon(false, 0, false);
+                RenderTrayIcon(false, 0, false, false);
 
                 _notifyIcon.Click += (s, e) =>
                 {
@@ -424,7 +450,7 @@ namespace NovaSonics
                     }
                 };
 
-                _notifyIcon.BalloonTipClicked += (s, e) => ShowWindow();
+                _notifyIcon.BalloonTipClicked += (s, e) => OnBalloonTipClicked();
 
                 var contextMenu = new System.Windows.Forms.ContextMenuStrip();
                 contextMenu.Opening += (s, e) => PopulateTrayMenu(contextMenu);
@@ -434,6 +460,15 @@ namespace NovaSonics
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Failed to init tray icon: {ex.Message}");
+            }
+        }
+
+        internal void OnBalloonTipClicked()
+        {
+            ShowWindow();
+            if (_notificationService.ConsumeLastToastAction() == ToastAction.OpenUpdates)
+            {
+                OpenSettings("Backup & updates");
             }
         }
 
@@ -491,6 +526,48 @@ namespace NovaSonics
 
                 menu.Items.Add(new System.Windows.Forms.ToolStripMenuItem(headsetLine) { Enabled = false });
                 menu.Items.Add(new System.Windows.Forms.ToolStripMenuItem($"Output: {outputName}") { Enabled = false });
+
+                if (_viewModel.HardwareVM.IsUpdateAvailable)
+                {
+                    menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+                    string ver = _viewModel.HardwareVM.AvailableVersion;
+                    if (_viewModel.HardwareVM.IsBusyUpdating)
+                    {
+                        string busyLabel = string.IsNullOrWhiteSpace(ver)
+                            ? $"Updating ({_viewModel.HardwareVM.DownloadProgress:F0}%)…"
+                            : $"Updating to v{ver} ({_viewModel.HardwareVM.DownloadProgress:F0}%)…";
+                        menu.Items.Add(new System.Windows.Forms.ToolStripMenuItem(busyLabel) { Enabled = false });
+                    }
+                    else
+                    {
+                        string updateLabel = string.IsNullOrWhiteSpace(ver)
+                            ? "Update Available"
+                            : $"Update Available (v{ver})";
+                        var updateMenu = new System.Windows.Forms.ToolStripMenuItem(updateLabel);
+                        _trayBoldFont ??= new Font(menu.Font, System.Drawing.FontStyle.Bold);
+                        updateMenu.Font = _trayBoldFont;
+
+                        var detailsItem = new System.Windows.Forms.ToolStripMenuItem("View Update Details…");
+                        detailsItem.Click += (_, _) =>
+                        {
+                            ShowWindow();
+                            OpenSettings("Backup & updates");
+                        };
+                        updateMenu.DropDownItems.Add(detailsItem);
+
+                        var installItem = new System.Windows.Forms.ToolStripMenuItem("Install and Restart");
+                        installItem.Click += (_, _) =>
+                        {
+                            ShowWindow();
+                            OpenSettings("Backup & updates");
+                            _ = _viewModel.HardwareVM.DownloadAndInstallUpdateCommand.ExecuteAsync(null);
+                        };
+                        updateMenu.DropDownItems.Add(installItem);
+
+                        menu.Items.Add(updateMenu);
+                    }
+                }
+
                 menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
 
                 // Output Device submenu
@@ -599,6 +676,13 @@ namespace NovaSonics
 
                 menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
 
+                if (!_viewModel.HardwareVM.IsUpdateAvailable && !_viewModel.HardwareVM.IsBusyUpdating)
+                {
+                    var checkUpdatesItem = new System.Windows.Forms.ToolStripMenuItem("Check for Updates");
+                    checkUpdatesItem.Click += (_, _) => _ = _viewModel.HardwareVM.CheckForUpdatesFromTrayAsync();
+                    menu.Items.Add(checkUpdatesItem);
+                }
+
                 var openItem = new System.Windows.Forms.ToolStripMenuItem("Open NovaSonics");
                 openItem.Click += (_, _) => ShowWindow();
                 menu.Items.Add(openItem);
@@ -613,7 +697,7 @@ namespace NovaSonics
             }
         }
 
-        private void RenderTrayIcon(bool isOnline, int batteryPercent, bool isCharging)
+        private void RenderTrayIcon(bool isOnline, int batteryPercent, bool isCharging, bool hasUpdate)
         {
             if (_notifyIcon == null) return;
             int threshold;
@@ -622,6 +706,7 @@ namespace NovaSonics
                 _lastTrayBattery == batteryPercent &&
                 _lastTrayCharging == isCharging &&
                 _lastTrayAlertThreshold == threshold &&
+                _lastTrayUpdateAvailable == hasUpdate &&
                 _notifyIcon.Icon != null)
             {
                 return;
@@ -631,51 +716,11 @@ namespace NovaSonics
             _lastTrayBattery = batteryPercent;
             _lastTrayCharging = isCharging;
             _lastTrayAlertThreshold = threshold;
+            _lastTrayUpdateAvailable = hasUpdate;
 
             try
             {
-                using var bmp = new Bitmap(32, 32);
-                using (var g = Graphics.FromImage(bmp))
-                {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-                    g.Clear(System.Drawing.Color.Transparent);
-
-                    System.Drawing.Color ringColor;
-                    if (!isOnline)
-                    {
-                        ringColor = System.Drawing.Color.FromArgb(0x64, 0x74, 0x8B); // Slate gray when offline
-                    }
-                    else if (isCharging)
-                    {
-                        ringColor = System.Drawing.Color.FromArgb(0x38, 0xBD, 0xF8); // Sky blue when charging
-                    }
-                    else if (batteryPercent > 0 && batteryPercent <= threshold)
-                    {
-                        ringColor = System.Drawing.Color.FromArgb(0xF5, 0x9E, 0x0B); // Amber/Orange warning at <= 30%
-                    }
-                    else
-                    {
-                        ringColor = System.Drawing.Color.FromArgb(0x00, 0xE5, 0xFF); // Neon Cyan when > 30%
-                    }
-
-                    using var bgBrush = new SolidBrush(System.Drawing.Color.FromArgb(0x11, 0x13, 0x17));
-                    g.FillEllipse(bgBrush, 1, 1, 30, 30);
-
-                    using var ringPen = new Pen(ringColor, 3f);
-                    g.DrawEllipse(ringPen, 2, 2, 28, 28);
-
-                    string label = !isOnline || batteryPercent <= 0 ? "--" : batteryPercent.ToString(CultureInfo.InvariantCulture);
-                    using var font = new Font("Segoe UI", label.Length > 2 ? 10f : 11f, System.Drawing.FontStyle.Bold, GraphicsUnit.Pixel);
-                    using var textBrush = new SolidBrush(ringColor);
-                    using var sf = new StringFormat
-                    {
-                        Alignment = StringAlignment.Center,
-                        LineAlignment = StringAlignment.Center
-                    };
-                    g.DrawString(label, font, textBrush, new RectangleF(0, 1, 32, 31), sf);
-                }
-
+                using var bmp = RenderTrayIconBitmap(isOnline, batteryPercent, isCharging, threshold, hasUpdate);
                 IntPtr hIcon = bmp.GetHicon();
                 try
                 {
@@ -691,7 +736,60 @@ namespace NovaSonics
             catch { }
         }
 
-        internal static string FormatTrayTooltip(HeadsetStatusModel hs)
+        internal static Bitmap RenderTrayIconBitmap(bool isOnline, int batteryPercent, bool isCharging, int threshold, bool hasUpdate)
+        {
+            var bmp = new Bitmap(32, 32);
+            using var g = Graphics.FromImage(bmp);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.Clear(System.Drawing.Color.Transparent);
+
+            System.Drawing.Color ringColor;
+            if (!isOnline)
+            {
+                ringColor = System.Drawing.Color.FromArgb(0x64, 0x74, 0x8B); // Slate gray when offline
+            }
+            else if (isCharging)
+            {
+                ringColor = System.Drawing.Color.FromArgb(0x38, 0xBD, 0xF8); // Sky blue when charging
+            }
+            else if (batteryPercent > 0 && batteryPercent <= threshold)
+            {
+                ringColor = System.Drawing.Color.FromArgb(0xF5, 0x9E, 0x0B); // Amber/Orange warning at <= threshold
+            }
+            else
+            {
+                ringColor = System.Drawing.Color.FromArgb(0x00, 0xE5, 0xFF); // Neon Cyan when > threshold
+            }
+
+            using var bgBrush = new SolidBrush(System.Drawing.Color.FromArgb(0x11, 0x13, 0x17));
+            g.FillEllipse(bgBrush, 1, 1, 30, 30);
+
+            using var ringPen = new Pen(ringColor, 3f);
+            g.DrawEllipse(ringPen, 2, 2, 28, 28);
+
+            string label = !isOnline || batteryPercent <= 0 ? "--" : batteryPercent.ToString(CultureInfo.InvariantCulture);
+            using var font = new Font("Segoe UI", label.Length > 2 ? 10f : 11f, System.Drawing.FontStyle.Bold, GraphicsUnit.Pixel);
+            using var textBrush = new SolidBrush(ringColor);
+            using var sf = new StringFormat
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center
+            };
+            g.DrawString(label, font, textBrush, new RectangleF(0, 1, 32, 31), sf);
+
+            if (hasUpdate)
+            {
+                using var haloBrush = new SolidBrush(System.Drawing.Color.FromArgb(0x11, 0x13, 0x17));
+                using var badgeBrush = new SolidBrush(System.Drawing.Color.FromArgb(0xFF, 0xB2, 0x64));
+                g.FillEllipse(haloBrush, 20.5f, 0.5f, 11f, 11f);
+                g.FillEllipse(badgeBrush, 22f, 2f, 8f, 8f);
+            }
+
+            return bmp;
+        }
+
+        internal static string FormatTrayTooltip(HeadsetStatusModel hs, string? availableUpdateVersion = null)
         {
             string tip;
             if (!hs.IsDeviceConnected)
@@ -709,6 +807,22 @@ namespace NovaSonics
                 string micMuted = hs.IsHardwareMicMuted ? " | Mic muted" : string.Empty;
                 tip = $"NovaSonics: Online{batt}{charging}{micMuted}";
             }
+
+            if (!string.IsNullOrWhiteSpace(availableUpdateVersion))
+            {
+                string cleanVer = availableUpdateVersion.Trim().TrimStart('v', 'V');
+                string updateSuffix = $" | Update v{cleanVer}";
+                if (tip.Length + updateSuffix.Length <= 63)
+                {
+                    tip += updateSuffix;
+                }
+                else
+                {
+                    int maxBase = Math.Max(0, 63 - updateSuffix.Length);
+                    tip = string.Concat(tip.AsSpan(0, maxBase).TrimEnd(" |"), updateSuffix);
+                }
+            }
+
             return tip.Length > 63 ? tip[..63] : tip;
         }
 
@@ -718,12 +832,14 @@ namespace NovaSonics
             try
             {
                 var hs = _viewModel.HeadsetStatus;
-                string tip = FormatTrayTooltip(hs);
+                bool hasUpdate = _viewModel.HardwareVM.IsUpdateAvailable;
+                string? updateVersion = hasUpdate ? _viewModel.HardwareVM.AvailableVersion : null;
+                string tip = FormatTrayTooltip(hs, updateVersion);
                 if (_notifyIcon.Text != tip)
                 {
                     _notifyIcon.Text = tip;
                 }
-                RenderTrayIcon(hs.IsHeadsetOnline, hs.BatteryPercent, hs.IsCharging);
+                RenderTrayIcon(hs.IsHeadsetOnline, hs.BatteryPercent, hs.IsCharging, hasUpdate);
             }
             catch { }
         }
@@ -762,6 +878,8 @@ namespace NovaSonics
 
         private void DisposeTrayIcon()
         {
+            _viewModel.PropertyChanged -= OnMainViewModelPropertyChanged;
+            _viewModel.HardwareVM.PropertyChanged -= OnHardwareViewModelPropertyChanged;
             _notificationService.AttachNotifyIcon(null);
             if (_notifyIcon != null)
             {
@@ -775,6 +893,8 @@ namespace NovaSonics
                 try { _notifyIcon.Dispose(); } catch { }
                 _notifyIcon = null;
             }
+            try { _trayBoldFont?.Dispose(); } catch { }
+            _trayBoldFont = null;
         }
 
         public void PrepareForExit()

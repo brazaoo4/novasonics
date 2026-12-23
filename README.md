@@ -68,8 +68,8 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
   One-click cleanup of Windows Volume Mixer ghost sliders, legacy Sonar keys, and persisted per-app routing (`HKCU\...\PropertyStore` + `ClearAllPersistedApplicationEndpoints`).
 - **🔋 Live Dynamic Battery Tray Icon**:
   Pixel-perfect GDI battery gauge rendered live in the system tray with distinct charging colors and configurable Windows toast notifications (default `30%`, range `10%–50%`).
-- **🔄 One-Click Verified In-App Updates**:
-  Built-in GitHub Release updater in the Settings tab supporting both Installed (Inno Setup) and Portable (ZIP) editions with SHA-256 (`SHA256SUMS.txt`) verification, automatic obsolete-file cleanup, Settings update indicator badge, and a standalone `update-portable.ps1` CLI script.
+- **🔄 Periodic & One-Click Verified In-App Updates**:
+  Built-in GitHub Release updater that checks automatically on startup and every 8 hours (with offline boot retry, sleep/wake-aware checks, and ETag `304` caching), surfacing updates via a dismissible in-app banner, Settings & section badges, release notes preview, a top-right amber system tray icon badge, bold tray menu actions (`Update Available` / `Check for Updates`), clickable update toasts, SHA-256 (`SHA256SUMS.txt`) verification for both Installed (Inno Setup) and Portable (ZIP) editions, automatic obsolete-file cleanup, and a standalone `update-portable.ps1` CLI script.
 - **⌨️ Customizable Global Hotkeys & Switch Feedback** *(rebindable in Settings with duplicate prevention, live per-action conflict detection & optional toast feedback)*:
   - `Ctrl + Alt + Up`: Switch to Previous Playback Device
   - `Ctrl + Alt + Down`: Switch to Next Playback Device

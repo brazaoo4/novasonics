@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -44,14 +47,29 @@ namespace NovaSonics.ViewModels
         }
     }
 
-    public partial class HardwareViewModel : ObservableObject
+    public partial class HardwareViewModel : ObservableObject, IDisposable
     {
+        internal static readonly TimeSpan InitialCheckDelay = TimeSpan.FromSeconds(8);
+        internal static readonly TimeSpan PeriodicCheckInterval = TimeSpan.FromHours(8);
+        internal static readonly TimeSpan OfflineRetryDelay = TimeSpan.FromMinutes(5);
+        internal static readonly TimeSpan WakeCheckDelay = TimeSpan.FromSeconds(15);
+
         private readonly IHeadsetService _headsetService;
         private readonly IConfigService _configService;
         private readonly INotificationService _notificationService;
         private readonly IUpdateService _updateService;
         private readonly IStartupService _startupService;
+        private readonly SystemPowerMonitor? _powerMonitor;
+        private readonly Func<DateTime> _utcNow;
+        private readonly Lock _updateTimerLock = new();
+        private System.Threading.Timer? _updateCheckTimer;
         private UpdateInfoModel? _latestUpdateInfo;
+        private DateTime _lastSuccessfulCheckUtc = DateTime.MinValue;
+        private string? _lastNotifiedVersion;
+        private int _isCheckingUpdates;
+        private bool _periodicChecksStarted;
+        private bool _startupRetryScheduled;
+        private bool _disposed;
         private bool _isSyncingFromDevice;
         private bool _isReloadingConfig;
 
@@ -112,16 +130,50 @@ namespace NovaSonics.ViewModels
             HotkeyItems.FirstOrDefault(h => h.ActionKey == HotkeyActions.NextDevice)?.DisplayBinding ?? "Ctrl+Alt+Down";
 
         [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(UpdateBannerText))]
         private string _updateStatusText = string.Empty;
 
         [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(ShowUpdateBanner))]
         private bool _isUpdateAvailable;
 
         [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(ShowUpdateBanner))]
+        [NotifyPropertyChangedFor(nameof(UpdateBannerText))]
+        [NotifyPropertyChangedFor(nameof(UpdateBannerSubtitle))]
         private bool _isBusyUpdating;
 
         [ObservableProperty]
         private double _downloadProgress;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(UpdateBannerText))]
+        private string _availableVersion = string.Empty;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(HasReleaseNotes))]
+        private string _releaseNotes = string.Empty;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(CanOpenReleasePage))]
+        private string _releaseUrl = string.Empty;
+
+        [ObservableProperty]
+        private string _lastCheckedText = "Not checked yet";
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(ShowUpdateBanner))]
+        private bool _isUpdateBannerDismissed;
+
+        public bool ShowUpdateBanner => IsUpdateAvailable && (!IsUpdateBannerDismissed || IsBusyUpdating);
+        public bool HasReleaseNotes => !string.IsNullOrWhiteSpace(ReleaseNotes);
+        public bool CanOpenReleasePage => UpdateService.IsAllowedReleasePageUrl(ReleaseUrl);
+        public string UpdateBannerText => IsBusyUpdating
+            ? UpdateStatusText
+            : $"NovaSonics v{AvailableVersion} is available";
+        public string UpdateBannerSubtitle => IsBusyUpdating
+            ? "NovaSonics will restart automatically when ready."
+            : "Verified release ready to install.";
 
         public string CurrentVersionDisplay => _updateService.CurrentVersionDisplay;
         public string InstallationMode => _updateService.IsInstalledVersion ? "Installed version" : "Portable version";
@@ -146,15 +198,22 @@ namespace NovaSonics.ViewModels
             IConfigService configService,
             INotificationService notificationService,
             IUpdateService updateService,
-            IStartupService? startupService = null)
+            IStartupService? startupService = null,
+            SystemPowerMonitor? powerMonitor = null,
+            Func<DateTime>? utcNow = null)
         {
             _headsetService = headsetService;
             _configService = configService;
             _notificationService = notificationService;
             _updateService = updateService;
             _startupService = startupService ?? WindowsStartupService.Instance;
+            _powerMonitor = powerMonitor;
+            _utcNow = utcNow ?? (() => DateTime.UtcNow);
 
-            _ = DelayedSilentUpdateCheckAsync();
+            if (_powerMonitor != null)
+            {
+                _powerMonitor.Resumed += OnSystemResumed;
+            }
 
             bool? configuredStartup;
             Dictionary<string, HotkeyBinding> initialHotkeys;
@@ -671,58 +730,288 @@ namespace NovaSonics.ViewModels
             _notificationService.ShowCustomToast("NovaSonics", "Settings successfully imported!");
         }
 
-        private async Task DelayedSilentUpdateCheckAsync()
+        public void StartPeriodicUpdateChecks()
         {
-            try
+            lock (_updateTimerLock)
             {
-                await Task.Delay(8000);
-                var info = await _updateService.CheckForUpdateAsync();
-                if (info != null && info.IsUpdateAvailable)
+                if (_disposed) return;
+                _periodicChecksStarted = true;
+                _updateCheckTimer ??= new System.Threading.Timer(_ => _ = RunScheduledUpdateCheckAsync(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                ArmUpdateTimerLocked(InitialCheckDelay);
+            }
+        }
+
+        internal void OnSystemResumed(object? sender, EventArgs e)
+        {
+            lock (_updateTimerLock)
+            {
+                if (_disposed || !_periodicChecksStarted) return;
+                bool isDue = _lastSuccessfulCheckUtc == DateTime.MinValue || (_utcNow() - _lastSuccessfulCheckUtc) >= PeriodicCheckInterval;
+                if (isDue)
                 {
-                    Application.Current?.Dispatcher?.BeginInvoke(() =>
-                    {
-                        if (IsBusyUpdating) return;
-                        _latestUpdateInfo = info;
-                        IsUpdateAvailable = true;
-                        UpdateStatusText = $"Update available: v{info.LatestVersion}";
-                    });
-                    if (!IsBusyUpdating)
-                    {
-                        _notificationService.ShowCustomToast(
-                            "NovaSonics Update Available",
-                            $"Version v{info.LatestVersion} is ready to install in Settings.");
-                    }
+                    _startupRetryScheduled = false;
+                    ArmUpdateTimerLocked(WakeCheckDelay);
                 }
             }
+        }
+
+        private void ReschedulePeriodicUpdateCheck()
+        {
+            lock (_updateTimerLock)
+            {
+                if (_disposed || !_periodicChecksStarted) return;
+                ArmUpdateTimerLocked(PeriodicCheckInterval);
+            }
+        }
+
+        private void ArmUpdateTimerLocked(TimeSpan dueTime)
+        {
+            if (_disposed || _updateCheckTimer == null) return;
+            try
+            {
+                _updateCheckTimer.Change(dueTime, Timeout.InfiniteTimeSpan);
+            }
             catch { }
+        }
+
+        internal async Task<bool> RunScheduledUpdateCheckAsync()
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            bool succeeded = await CheckForUpdatesInternalAsync(isManual: false, showResultToast: false);
+
+            lock (_updateTimerLock)
+            {
+                if (_disposed || !_periodicChecksStarted) return succeeded;
+                if (succeeded)
+                {
+                    _startupRetryScheduled = false;
+                    ArmUpdateTimerLocked(PeriodicCheckInterval);
+                }
+                else if (!_startupRetryScheduled)
+                {
+                    _startupRetryScheduled = true;
+                    ArmUpdateTimerLocked(OfflineRetryDelay);
+                }
+                else
+                {
+                    ArmUpdateTimerLocked(PeriodicCheckInterval);
+                }
+            }
+
+            return succeeded;
         }
 
         [RelayCommand]
         public async Task CheckForUpdatesAsync()
         {
-            if (IsBusyUpdating) return;
+            bool succeeded = await CheckForUpdatesInternalAsync(isManual: true, showResultToast: false);
+            if (succeeded)
+            {
+                ReschedulePeriodicUpdateCheck();
+            }
+        }
 
-            UpdateStatusText = "Checking for updates...";
+        public async Task CheckForUpdatesFromTrayAsync()
+        {
+            bool succeeded = await CheckForUpdatesInternalAsync(isManual: true, showResultToast: true);
+            if (succeeded)
+            {
+                ReschedulePeriodicUpdateCheck();
+            }
+        }
+
+        private async Task<bool> CheckForUpdatesInternalAsync(bool isManual, bool showResultToast)
+        {
+            if (IsBusyUpdating) return false;
+            if (Interlocked.CompareExchange(ref _isCheckingUpdates, 1, 0) != 0)
+            {
+                return false;
+            }
+
             try
             {
+                if (isManual)
+                {
+                    RunOnUiThread(() => UpdateStatusText = "Checking for updates...");
+                }
+
                 var info = await _updateService.CheckForUpdateAsync();
                 if (info == null)
                 {
-                    UpdateStatusText = "Could not check for updates.";
-                    return;
+                    RunOnUiThread(() =>
+                    {
+                        if (isManual && !IsBusyUpdating)
+                        {
+                            UpdateStatusText = "Could not check for updates.";
+                        }
+                    });
+                    if (showResultToast)
+                    {
+                        _notificationService.ShowCustomToast("NovaSonics", "Could not check for updates. Check your internet connection.");
+                    }
+                    return false;
                 }
 
-                _latestUpdateInfo = info;
-                IsUpdateAvailable = info.IsUpdateAvailable;
-                UpdateStatusText = info.IsUpdateAvailable
-                    ? $"Update available: v{info.LatestVersion}"
-                    : "NovaSonics is up to date.";
+                var checkedUtc = _utcNow();
+                _lastSuccessfulCheckUtc = checkedUtc;
+                string checkedDisplay = FormatLastChecked(checkedUtc.ToLocalTime());
+
+                bool shouldNotifyUpdate = false;
+                string notifyVersion = string.Empty;
+
+                RunOnUiThread(() =>
+                {
+                    LastCheckedText = checkedDisplay;
+                    if (IsBusyUpdating) return;
+
+                    _latestUpdateInfo = info;
+                    if (info.IsUpdateAvailable)
+                    {
+                        string cleanVersion = info.LatestVersion.Trim().TrimStart('v', 'V');
+                        AvailableVersion = cleanVersion;
+                        ReleaseNotes = info.ReleaseNotes?.Trim() ?? string.Empty;
+                        ReleaseUrl = info.ReleaseUrl ?? string.Empty;
+                        IsUpdateAvailable = true;
+                        UpdateStatusText = $"Update available: v{cleanVersion}";
+
+                        string? dismissedVersion;
+                        lock (_configService.SyncRoot)
+                        {
+                            dismissedVersion = _configService.Config.DismissedUpdateVersion;
+                            if (isManual && string.Equals(dismissedVersion, cleanVersion, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _configService.Config.DismissedUpdateVersion = null;
+                                dismissedVersion = null;
+                            }
+                        }
+                        if (isManual)
+                        {
+                            _configService.Save();
+                        }
+
+                        bool isDismissed = !isManual && string.Equals(dismissedVersion, cleanVersion, StringComparison.OrdinalIgnoreCase);
+                        IsUpdateBannerDismissed = isDismissed;
+
+                        if (showResultToast || (!isManual && !isDismissed && !string.Equals(_lastNotifiedVersion, cleanVersion, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            _lastNotifiedVersion = cleanVersion;
+                            shouldNotifyUpdate = true;
+                            notifyVersion = cleanVersion;
+                        }
+                    }
+                    else
+                    {
+                        IsUpdateAvailable = false;
+                        AvailableVersion = string.Empty;
+                        ReleaseNotes = string.Empty;
+                        ReleaseUrl = string.Empty;
+                        IsUpdateBannerDismissed = false;
+                        if (isManual)
+                        {
+                            UpdateStatusText = "NovaSonics is up to date.";
+                        }
+                    }
+                });
+
+                if (shouldNotifyUpdate)
+                {
+                    _notificationService.ShowUpdateAvailableToast(notifyVersion);
+                }
+                else if (showResultToast && !info.IsUpdateAvailable)
+                {
+                    _notificationService.ShowCustomToast("NovaSonics", $"NovaSonics is up to date (v{_updateService.CurrentVersion.ToString(3)}).");
+                }
+
+                return true;
             }
             catch (Exception ex)
             {
-                UpdateStatusText = "Failed to check for updates.";
+                RunOnUiThread(() =>
+                {
+                    if (isManual && !IsBusyUpdating)
+                    {
+                        UpdateStatusText = "Failed to check for updates.";
+                    }
+                });
+                if (showResultToast)
+                {
+                    _notificationService.ShowCustomToast("NovaSonics", "Failed to check for updates.");
+                }
                 App.LogCrash("CheckForUpdates", ex);
+                return false;
             }
+            finally
+            {
+                Interlocked.Exchange(ref _isCheckingUpdates, 0);
+            }
+        }
+
+        private static string FormatLastChecked(DateTime localTime) =>
+            string.Create(CultureInfo.CurrentCulture, $"Last checked at {localTime:t}");
+
+        private static void RunOnUiThread(Action action)
+        {
+            var disp = Application.Current?.Dispatcher;
+            if (disp != null && !disp.HasShutdownStarted && !disp.CheckAccess())
+            {
+                disp.Invoke(action);
+            }
+            else
+            {
+                action();
+            }
+        }
+
+        [RelayCommand]
+        public void DismissUpdateBanner()
+        {
+            if (!IsUpdateAvailable) return;
+            IsUpdateBannerDismissed = true;
+            string? versionToDismiss = string.IsNullOrWhiteSpace(AvailableVersion) ? null : AvailableVersion;
+            if (versionToDismiss != null)
+            {
+                _lastNotifiedVersion = versionToDismiss;
+                lock (_configService.SyncRoot)
+                {
+                    _configService.Config.DismissedUpdateVersion = versionToDismiss;
+                }
+                _configService.Save();
+            }
+        }
+
+        [RelayCommand]
+        public void OpenReleasePage()
+        {
+            if (!UpdateService.IsAllowedReleasePageUrl(ReleaseUrl)) return;
+            try
+            {
+                Process.Start(new ProcessStartInfo(ReleaseUrl) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                App.LogCrash("OpenReleasePage", ex);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_updateTimerLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try { _updateCheckTimer?.Dispose(); } catch { }
+                _updateCheckTimer = null;
+            }
+
+            if (_powerMonitor != null)
+            {
+                _powerMonitor.Resumed -= OnSystemResumed;
+            }
+            GC.SuppressFinalize(this);
         }
 
         [RelayCommand]

@@ -39,7 +39,8 @@ namespace NovaSonics.ViewModels
             IConfigService configService,
             INotificationService notificationService,
             IAudioRoutingService routingService,
-            IUpdateService updateService)
+            IUpdateService updateService,
+            SystemPowerMonitor? powerMonitor = null)
         {
             _headsetService = headsetService;
             _mixerService = mixerService;
@@ -52,7 +53,7 @@ namespace NovaSonics.ViewModels
             MixerVM = new MixerViewModel(_mixerService, _deviceService, _configService, routingService);
             DeviceManagerVM = new DeviceManagerViewModel(_deviceService, _configService, _notificationService, routingService);
             EqualizerVM = new EqualizerViewModel(_headsetService, _configService, _notificationService);
-            HardwareVM = new HardwareViewModel(_headsetService, _configService, _notificationService, updateService);
+            HardwareVM = new HardwareViewModel(_headsetService, _configService, _notificationService, updateService, powerMonitor: powerMonitor);
 
             EqualizerVM.MicGainReset += () => HardwareVM.SyncHardwareMicVolumeFromReset(7);
 
@@ -93,6 +94,7 @@ namespace NovaSonics.ViewModels
         public void StartServices()
         {
             UpdateUiTimerState();
+            HardwareVM.StartPeriodicUpdateChecks();
 
             // Start device discovery and HID polling on background task so UI startup is sub-second
             System.Threading.Tasks.Task.Run(() =>

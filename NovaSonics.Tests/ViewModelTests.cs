@@ -123,11 +123,32 @@ public sealed partial class ViewModelTests
 
     private sealed class FakeNotificationService : INotificationService
     {
+        private ToastAction _lastAction = ToastAction.ShowWindow;
         public List<(string Title, string Message)> CustomToasts { get; } = new();
         public List<int> BatteryAlerts { get; } = new();
+        public List<string> UpdateToasts { get; } = new();
         public void AttachNotifyIcon(NotifyIcon? notifyIcon) { }
-        public void ShowLowBatteryToast(int batteryPercent) => BatteryAlerts.Add(batteryPercent);
-        public void ShowCustomToast(string title, string message) => CustomToasts.Add((title, message));
+        public void ShowLowBatteryToast(int batteryPercent)
+        {
+            _lastAction = ToastAction.ShowWindow;
+            BatteryAlerts.Add(batteryPercent);
+        }
+        public void ShowCustomToast(string title, string message)
+        {
+            _lastAction = ToastAction.ShowWindow;
+            CustomToasts.Add((title, message));
+        }
+        public void ShowUpdateAvailableToast(string version)
+        {
+            _lastAction = ToastAction.OpenUpdates;
+            UpdateToasts.Add(version);
+        }
+        public ToastAction ConsumeLastToastAction()
+        {
+            var action = _lastAction;
+            _lastAction = ToastAction.ShowWindow;
+            return action;
+        }
     }
 
     private sealed class FakeRoutingService : IAudioRoutingService
@@ -263,8 +284,13 @@ public sealed partial class ViewModelTests
         public string CurrentVersionDisplay => "v1.2.3 (Installed)";
         public UpdateInfoModel? Release { get; set; }
         public TaskCompletionSource<bool> Download { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int CheckCalls { get; private set; }
         public int Requests { get; private set; }
-        public Task<UpdateInfoModel?> CheckForUpdateAsync(CancellationToken cancellationToken = default) => Task.FromResult(Release);
+        public Task<UpdateInfoModel?> CheckForUpdateAsync(CancellationToken cancellationToken = default)
+        {
+            CheckCalls++;
+            return Task.FromResult(Release);
+        }
         public Task DownloadAndApplyUpdateAsync(UpdateInfoModel updateInfo, IProgress<double>? progress = null, CancellationToken cancellationToken = default)
         {
             Requests++;
@@ -696,5 +722,87 @@ public sealed partial class ViewModelTests
         vm.ShowHotkeyNotifications = false;
         Assert.False(cfg.Config.RememberVolumePerDevice);
         Assert.False(cfg.Config.ShowHotkeyNotifications);
+    }
+
+    [Fact]
+    public async Task HardwareViewModel_PeriodicUpdates_DeduplicatesToastsPersistsDismissalAndSupportsTrayChecks()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        var notif = new FakeNotificationService();
+        var updater = new FakeUpdateService
+        {
+            Release = new UpdateInfoModel
+            {
+                IsUpdateAvailable = true,
+                LatestVersion = "2.3.0",
+                ReleaseUrl = "https://github.com/brazaoo4/novasonics/releases/tag/v2.3.0",
+                ReleaseNotes = "Added periodic update checks and tray badge."
+            }
+        };
+        var startup = new FakeStartupService();
+        var now = new DateTime(2026, 12, 23, 14, 30, 0, DateTimeKind.Utc);
+
+        using var vm = new HardwareViewModel(headset, cfg, notif, updater, startup, utcNow: () => now);
+
+        Assert.Equal(TimeSpan.FromHours(8), HardwareViewModel.PeriodicCheckInterval);
+        Assert.False(vm.ShowUpdateBanner);
+
+        // First scheduled background check finds v2.3.0, shows banner, and toasts once
+        Assert.True(await vm.RunScheduledUpdateCheckAsync());
+        Assert.True(vm.IsUpdateAvailable);
+        Assert.Equal("2.3.0", vm.AvailableVersion);
+        Assert.True(vm.ShowUpdateBanner);
+        Assert.True(vm.HasReleaseNotes);
+        Assert.True(vm.CanOpenReleasePage);
+        Assert.StartsWith("Last checked at ", vm.LastCheckedText);
+        Assert.Equal(["2.3.0"], notif.UpdateToasts);
+
+        // Repeat scheduled check for the same version must NOT spam another toast
+        Assert.True(await vm.RunScheduledUpdateCheckAsync());
+        Assert.Equal(["2.3.0"], notif.UpdateToasts);
+
+        // Dismissing the banner hides it and persists DismissedUpdateVersion, while keeping IsUpdateAvailable true
+        vm.DismissUpdateBannerCommand.Execute(null);
+        Assert.True(vm.IsUpdateAvailable);
+        Assert.False(vm.ShowUpdateBanner);
+        Assert.Equal("2.3.0", cfg.Config.DismissedUpdateVersion);
+
+        // Simulating app restart: fresh ViewModel respects DismissedUpdateVersion (no banner, no toast)
+        using var vmRestarted = new HardwareViewModel(headset, cfg, notif, updater, startup, utcNow: () => now.AddHours(12));
+        Assert.True(await vmRestarted.RunScheduledUpdateCheckAsync());
+        Assert.True(vmRestarted.IsUpdateAvailable);
+        Assert.False(vmRestarted.ShowUpdateBanner);
+        Assert.Equal(["2.3.0"], notif.UpdateToasts);
+
+        // A newer release (2.3.1) overrides dismissal, re-shows banner, and emits a fresh toast
+        updater.Release = new UpdateInfoModel
+        {
+            IsUpdateAvailable = true,
+            LatestVersion = "2.3.1",
+            ReleaseUrl = "https://github.com/brazaoo4/novasonics/releases/tag/v2.3.1"
+        };
+        Assert.True(await vmRestarted.RunScheduledUpdateCheckAsync());
+        Assert.True(vmRestarted.ShowUpdateBanner);
+        Assert.Equal("2.3.1", vmRestarted.AvailableVersion);
+        Assert.Equal(["2.3.0", "2.3.1"], notif.UpdateToasts);
+
+        // Manual check re-shows banner even if the version was previously dismissed
+        vmRestarted.DismissUpdateBannerCommand.Execute(null);
+        Assert.False(vmRestarted.ShowUpdateBanner);
+        await vmRestarted.CheckForUpdatesAsync();
+        Assert.True(vmRestarted.ShowUpdateBanner);
+        Assert.Null(cfg.Config.DismissedUpdateVersion);
+
+        // Tray manual check reports up-to-date and offline errors cleanly via toast
+        updater.Release = new UpdateInfoModel { IsUpdateAvailable = false, LatestVersion = "1.2.3" };
+        await vmRestarted.CheckForUpdatesFromTrayAsync();
+        Assert.False(vmRestarted.IsUpdateAvailable);
+        Assert.Contains(notif.CustomToasts, t => t.Message.Contains("up to date", StringComparison.OrdinalIgnoreCase));
+
+        updater.Release = null;
+        await vmRestarted.CheckForUpdatesFromTrayAsync();
+        Assert.Contains(notif.CustomToasts, t => t.Message.Contains("Could not check", StringComparison.OrdinalIgnoreCase));
+        Assert.True(updater.CheckCalls >= 6);
     }
 }

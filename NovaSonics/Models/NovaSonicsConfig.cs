@@ -42,6 +42,7 @@ namespace NovaSonics.Models
         public bool? LaunchAtStartup { get; set; }
         public bool GlobalHotkeysEnabled { get; set; } = true;
         public bool ShowHotkeyNotifications { get; set; } = true;
+        public string? DismissedUpdateVersion { get; set; }
         public Dictionary<string, HotkeyBinding>? HotkeyBindings { get; set; }
 
         public Dictionary<string, float> DeviceMasterVolumes { get; set; } = new();
@@ -81,6 +82,9 @@ namespace NovaSonics.Models
             ChatMixBalance = System.Math.Clamp(float.IsFinite(ChatMixBalance) ? ChatMixBalance : 0.0f, -1.0f, 1.0f);
 
             BatteryAlertThreshold = System.Math.Clamp(BatteryAlertThreshold, 5, 90);
+            DismissedUpdateVersion = string.IsNullOrWhiteSpace(DismissedUpdateVersion)
+                ? null
+                : DismissedUpdateVersion.Trim().TrimStart('v', 'V');
             SidetoneLevel = System.Math.Clamp(SidetoneLevel, 0, 3);
             InactiveTimerMinutes = System.Math.Clamp(InactiveTimerMinutes, 0, 255);
             MicMuteBrightness = System.Math.Clamp(MicMuteBrightness, 0, 3);

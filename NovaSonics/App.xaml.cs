@@ -36,6 +36,7 @@ namespace NovaSonics
         private ConfigService? _configService;
         private ToastNotificationService? _notificationService;
         private UpdateService? _updateService;
+        private MainViewModel? _mainViewModel;
         private MainWindow? _mainWindow;
 
         public bool IsSessionEnding { get; private set; }
@@ -158,16 +159,17 @@ namespace NovaSonics
                 StartupHelper.SetEnabled(configuredLaunchAtStartup.Value);
             }
 
-            var mainVm = new MainViewModel(
+            _mainViewModel = new MainViewModel(
                 _headsetService,
                 _mixerService,
                 _deviceService,
                 _configService,
                 _notificationService,
                 _routingService,
-                _updateService);
+                _updateService,
+                _powerMonitor);
 
-            _mainWindow = new MainWindow(mainVm, _configService, _notificationService);
+            _mainWindow = new MainWindow(_mainViewModel, _configService, _notificationService);
 
             bool launchedMinimized = e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
             if (launchedMinimized)
@@ -177,7 +179,7 @@ namespace NovaSonics
                 // Ensure the Win32 HWND exists even when launched hidden so global hotkeys,
                 // WM_DEVICECHANGE hardware notifications, and single-instance wake messages work in tray.
                 try { new System.Windows.Interop.WindowInteropHelper(_mainWindow).EnsureHandle(); } catch { }
-                mainVm.SetUiActive(false);
+                _mainViewModel.SetUiActive(false);
             }
             else
             {
@@ -185,7 +187,7 @@ namespace NovaSonics
             }
 
             // Initialize background timers and USB HID polling AFTER MainWindow is rendered
-            mainVm.StartServices();
+            _mainViewModel.StartServices();
             Task.Run(() =>
             {
                 try { _mixerService.Initialize(); } catch { }
@@ -205,6 +207,7 @@ namespace NovaSonics
             try { _showWindowEvent?.Dispose(); } catch { }
             _showWindowEvent = null;
             try { _configService?.SaveImmediate(); } catch { }
+            _mainViewModel?.HardwareVM.Dispose();
             _headsetService?.Dispose();
             try { HidSharp.Utility.HidSharpLibrary.ManualShutdown(); } catch { }
             _mixerService?.Dispose();
