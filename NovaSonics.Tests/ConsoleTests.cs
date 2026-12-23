@@ -369,7 +369,9 @@ public sealed partial class ViewModelTests
         manager.ExcludeDeviceCommand.Execute(monitor);
         Assert.Equal([monitor.Name], config.Config.ExcludedDevices);
         Assert.DoesNotContain(monitor.Name, config.Config.PriorityDevices);
+        int savesBeforeDrop = config.SaveCount;
         manager.ReorderPriorityDevice(monitor, first);
+        Assert.Equal(savesBeforeDrop + 1, config.SaveCount);
         Assert.Empty(config.Config.ExcludedDevices);
         Assert.Equal(monitor.Name, config.Config.PriorityDevices[0]);
         Assert.False(config.Config.AutoSwitchAtBoot);

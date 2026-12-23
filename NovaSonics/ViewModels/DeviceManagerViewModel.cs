@@ -209,13 +209,16 @@ namespace NovaSonics.ViewModels
         public void ReorderPriorityDevice(AudioDeviceModel source, AudioDeviceModel target)
         {
             if (source == null || target == null || ReferenceEquals(source, target)) return;
+            int newIndex = PriorityDevices.IndexOf(target);
+            if (newIndex < 0) return;
             if (source.IsExcluded)
             {
-                RestoreDevice(source);
+                // Save and evaluate Auto-switch only once, at the actual drop position.
+                RestoreAt(source, newIndex);
+                return;
             }
             int oldIndex = PriorityDevices.IndexOf(source);
-            int newIndex = PriorityDevices.IndexOf(target);
-            if (oldIndex >= 0 && newIndex >= 0 && oldIndex != newIndex)
+            if (oldIndex >= 0 && oldIndex != newIndex)
             {
                 PriorityDevices.Move(oldIndex, newIndex);
                 SavePriorityList();
@@ -241,12 +244,13 @@ namespace NovaSonics.ViewModels
         }
 
         [RelayCommand]
-        public void RestoreDevice(AudioDeviceModel device)
+        public void RestoreDevice(AudioDeviceModel device) => RestoreAt(device, PriorityDevices.Count);
+
+        private void RestoreAt(AudioDeviceModel device, int index)
         {
-            if (device == null || !device.IsExcluded) return;
+            if (device == null || !device.IsExcluded || !ExcludedDevices.Remove(device)) return;
             device.IsExcluded = false;
-            ExcludedDevices.Remove(device);
-            PriorityDevices.Add(device);
+            PriorityDevices.Insert(index, device);
 
             lock (_configService.SyncRoot)
             {

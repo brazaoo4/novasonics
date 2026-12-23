@@ -113,6 +113,33 @@ public sealed partial class ViewModelTests
         }
     }
 
+    private static void CheckDeviceLayout(DeviceManagerView page, bool expanded)
+    {
+        Assert.Equal(expanded, page.ExcludedList.IsVisible);
+        Assert.Equal(expanded ? "Expanded" : "Collapsed", AutomationProperties.GetItemStatus(page.ShowExcluded));
+        Assert.Empty(Children<ScrollViewer>(page.DeviceList));
+        Assert.All(Children<ScrollViewer>(page), viewer => Assert.Equal(0, viewer.ScrollableHeight));
+        var rows = Children<Border>(page.DeviceList).Where(b => b.Name == "Row" && b.IsVisible).ToArray();
+        Assert.Equal(expanded ? 7 : 4, rows.Length);
+        Assert.All(rows, row =>
+        {
+            double y = row.TranslatePoint(default, page.DeviceList).Y;
+            Assert.InRange(y, 0, page.DeviceList.ViewportHeight - row.ActualHeight + 1);
+            var device = Assert.IsType<AudioDeviceModel>(row.DataContext);
+            var texts = Children<TextBlock>(row).Where(t => t.IsVisible).ToArray();
+            Assert.Equal(!device.IsExcluded, texts.Any(t => t.Name == "Rank"));
+            Assert.Contains(texts, t => t.Name == "Title" && t.Text == device.DisplayName);
+            Assert.Contains(texts, t => t.Name == "Detail" && t.Text == device.DisplayDetail);
+            var buttons = Children<Button>(row).Where(b => b.IsVisible).ToArray();
+            Assert.Equal(device.IsExcluded, buttons.Any(b => b.Content is "Restore"));
+            Assert.Equal(!device.IsExcluded && device.IsOnline && !device.IsDefault, buttons.Any(b => b.Content is "Switch"));
+            Assert.Contains(buttons, b => b.Tag is "More" && b.Focusable);
+        });
+        var cycle = Children<Button>(page).Where(b => b.Tag is "Up" or "Down").ToArray();
+        Assert.Equal(2, cycle.Length);
+        Assert.InRange(Math.Abs(cycle[0].ActualWidth - cycle[1].ActualWidth), 0, 1);
+    }
+
     private static void CheckBattery(ProgressBar battery, int percent)
     {
         Assert.Equal(percent > 0, battery.IsVisible);
@@ -425,11 +452,11 @@ public sealed partial class ViewModelTests
                 CheckBattery(batteryIcon, percent);
             }
 
-            void Save(string name, bool variants = false)
+            void Save(string name, bool variants = false, Action? checkLayout = null)
             {
                 Pump();
-                if (string.IsNullOrEmpty(output)) return;
-                Directory.CreateDirectory(output);
+                if (string.IsNullOrEmpty(output) && checkLayout == null) return;
+                if (!string.IsNullOrEmpty(output)) Directory.CreateDirectory(output);
                 var root = window.Root;
                 var previousDpi = VisualTreeHelper.GetDpi(window);
                 foreach (double scale in variants ? new[] { 1, 1.25, 1.5 } : new[] { 1d })
@@ -443,6 +470,8 @@ public sealed partial class ViewModelTests
                     Assert.All(Children<CheckBox>(root).Where(c => c.IsVisible), CheckSwitch);
                     foreach (var gauge in Children<ProgressBar>(root).Where(p => p.IsVisible && AutomationProperties.GetName(p) == "Headset battery"))
                         CheckBattery(gauge, hs.BatteryPercent);
+                    checkLayout?.Invoke();
+                    if (string.IsNullOrEmpty(output)) continue;
                     var bitmap = new RenderTargetBitmap((int)Math.Round(root.ActualWidth * scale),
                         (int)Math.Round(root.ActualHeight * scale), scale * 96, scale * 96, PixelFormats.Pbgra32);
                     bitmap.Render(root);
@@ -507,7 +536,6 @@ public sealed partial class ViewModelTests
                 Save("backup" + suffix, true);
                 hs.IsHeadsetOnline = false;
                 devices.PlaybackDevices[0].IsOnline = false;
-                devices.PlaybackDevices[2].IsNextDevice = true;
                 devices.PublishDefault(devices.PlaybackDevices[1]);
                 Go("Devices");
                 Save("devices" + suffix, true);
@@ -678,6 +706,40 @@ public sealed partial class ViewModelTests
             WaitForSwitch(vm.MixerVM);
             Assert.Equal(["Speakers", "Speakers", "Arctis Nova 7"], devices.SwitchedDeviceIds);
             devices.SwitchedDeviceIds.Clear();
+
+            // Quick switches use the same Master operation, without promoting a device.
+            Go("Devices");
+            var devicePage = Children<DeviceManagerView>(window).Single();
+            var orderBeforeSwitch = vm.DeviceManagerVM.PriorityDevices.Select(d => d.Name).ToArray();
+            var savedOrder = cfg.PriorityDevices.ToArray();
+            Assert.DoesNotContain(Children<Button>(devicePage), b => b.IsVisible &&
+                AutomationProperties.GetName(b) is "Switch to Arctis Nova 7" or "Switch to JBL Flip 6");
+            devices.SwitchResult = false;
+            Go("Switch to Speakers");
+            WaitForSwitch(vm.MixerVM);
+            Assert.NotEmpty(vm.MixerVM.SwitchError);
+            Assert.Contains(Children<TextBlock>(devicePage), t => t.IsVisible && t.Text == vm.MixerVM.SwitchError);
+            Assert.Same(original, vm.MixerVM.SelectedMasterDevice);
+            devices.SwitchResult = true;
+            devices.SwitchedDeviceIds.Clear();
+            Go("Switch to Speakers");
+            WaitForSwitch(vm.MixerVM);
+            Assert.Empty(vm.MixerVM.SwitchError);
+            Assert.Same(speakers, vm.MixerVM.SelectedMasterDevice);
+            Assert.Same(speakers, master.SelectedItem);
+            Assert.Same(speakers, Assert.Single(Children<TextBlock>(devicePage), t => t.IsVisible && t.Text == "Current").DataContext);
+            Assert.Same(devices.PlaybackDevices[2], Assert.Single(Children<TextBlock>(devicePage), t => t.IsVisible && t.Text == "Next up").DataContext);
+            Assert.DoesNotContain(Children<TextBlock>(devicePage), t => t.Text == "Current output");
+            Go("Switch to Arctis Nova 7");
+            WaitForSwitch(vm.MixerVM);
+            Assert.Equal(["Speakers", "Arctis Nova 7"], devices.SwitchedDeviceIds);
+            Assert.Equal(orderBeforeSwitch, vm.DeviceManagerVM.PriorityDevices.Select(d => d.Name));
+            Assert.Equal(savedOrder, cfg.PriorityDevices);
+            devices.SwitchedDeviceIds.Clear();
+            Assert.Empty(Children<Slider>(devicePage));
+            Assert.DoesNotContain(Children<Button>(devicePage), b => AutomationProperties.GetName(b) is "Mute Master" or "Unmute Master");
+            Assert.DoesNotContain(Children<CheckBox>(devicePage), b => AutomationProperties.GetName(b) == "Remember volume per device");
+            Go("Mixer");
             original.IsExcluded = true;
             devices.ActivePlaybackDevices.Remove(original);
             devices.PublishDevices();
@@ -875,6 +937,12 @@ public sealed partial class ViewModelTests
             Assert.Equal(3, cfg.SidetoneLevel);
             Assert.Equal(3, Children<ComboBox>(strips[4]).Single(c => c.Name != "Picker").SelectedIndex);
             Go("Windows");
+            var rememberVolume = Children<CheckBox>(window).Single(b => b.IsVisible && AutomationProperties.GetName(b) == "Remember volume per device");
+            rememberVolume.SetCurrentValue(CheckBox.IsCheckedProperty, false);
+            Assert.False(cfg.RememberVolumePerDevice);
+            vm.HardwareVM.RememberVolumePerDevice = true;
+            Pump();
+            Assert.True(rememberVolume.IsChecked);
             vm.HardwareVM.SetHotkeyRegistrationStatus(true, ["Ctrl+Alt+M"]);
             Save("conflict");
             Go("Backup & updates");
@@ -1051,6 +1119,71 @@ public sealed partial class ViewModelTests
             Save("routing-overflow");
             Go("Done");
             CheckTrayMenuAndTooltips(window, vm, headset, devices, audio);
+
+            // Exercise full Windows endpoint labels and both lists in a single viewport.
+            window.Width = 1140;
+            window.Height = 780;
+            hs.IsCharging = hs.IsHardwareMicMuted = false;
+            hs.BatteryPercent = 62;
+            original.Name = "Headphones (Arctis Nova 7)";
+            original.Description = "Arctis Nova 7";
+            speakers.Name = "Speakers (Realtek(R) Audio)";
+            speakers.PriorityOrder = 3;
+            devices.PlaybackDevices[2].Name = "L29w-30 (NVIDIA High Definition Audio)";
+            devices.PlaybackDevices[3].Name = "Speakers (JBL Flip 6)";
+            devices.PlaybackDevices[3].PriorityOrder = 1;
+            devices.PlaybackDevices[3].Description = "Disconnected / Offline";
+            devices.PlaybackDevices[4].Name = "Headphones (Realtek(R) Audio)";
+            devices.PlaybackDevices[5].Name = "NVIDIA Output (NVIDIA High Definition Audio)";
+            devices.PlaybackDevices.Add(new AudioDeviceModel { Name = "Digital Audio (S/PDIF)", IsExcluded = true, IsOnline = false });
+            devices.PublishDefault(original);
+            devices.PublishDevices();
+            Go("Devices");
+            Go("Excluded devices");
+            Save("devices-current", true, () => CheckDeviceLayout(devicePage, false));
+            Go("Excluded devices");
+            Save("devices-expanded", true, () => CheckDeviceLayout(devicePage, true));
+            Assert.DoesNotContain(Children<TextBlock>(devicePage), t => t.IsVisible && t.Text == "Disconnected / Offline");
+            window.Width = 1080;
+            window.Height = 740;
+            Save("devices-breakpoint");
+            Assert.Equal(0, devicePage.DeviceList.ScrollableHeight);
+            window.Width = 980;
+            window.Height = 650;
+            Save("devices-expanded-minimum", true, () => CheckDeviceLayout(devicePage, true));
+            var excluded = devices.PlaybackDevices[4];
+            excluded.Name = "USB display (HDMI)";
+            excluded.IsOnline = true;
+            Pump();
+            Assert.Contains(Children<TextBlock>(devicePage.ExcludedList), t => t.DataContext == excluded && t.Text == "Available");
+            Assert.Contains(Children<Glyph>(devicePage.ExcludedList), g => g.DataContext == excluded && g.Kind == "Monitor");
+            excluded.Name = "Headphones (Realtek(R) Audio)";
+            excluded.IsOnline = false;
+            Go("Excluded devices");
+            Save("devices-current-minimum", true, () => CheckDeviceLayout(devicePage, false));
+            var previousOutput = Find("Previous output");
+            var previousBinding = vm.HardwareVM.HotkeyItems.Single(h => h.ActionKey == HotkeyActions.PreviousDevice);
+            Assert.True(vm.HardwareVM.TryAssignHotkey(previousBinding, HotkeyBinding.ModMask, 0x21));
+            Save("devices-custom-shortcut");
+            Assert.Contains(Children<TextBlock>(previousOutput), t => t.IsVisible && t.Text == "Ctrl+Alt+Shift+Win+PageUp");
+            Assert.Equal(vm.HardwareVM.PreviousDeviceHotkeyText, previousOutput.ToolTip);
+            Assert.Equal(vm.HardwareVM.PreviousDeviceHotkeyText, AutomationProperties.GetAcceleratorKey(previousOutput));
+            vm.HardwareVM.GlobalHotkeysEnabled = false;
+            Pump();
+            Assert.DoesNotContain(Children<TextBlock>(previousOutput), t => t.IsVisible && t.Text == vm.HardwareVM.PreviousDeviceHotkeyText);
+            Assert.Empty(AutomationProperties.GetAcceleratorKey(previousOutput));
+            Assert.True(previousOutput.IsEnabled && Find("Next output").IsEnabled);
+            vm.HardwareVM.ResetDefaultHotkeys();
+            vm.HardwareVM.GlobalHotkeysEnabled = true;
+            for (int i = 0; i < 10; i++)
+                devices.PlaybackDevices.Add(new AudioDeviceModel { Name = $"Extra output {i}", IsExcluded = true, IsOnline = false });
+            devices.PublishDevices();
+            Go("Excluded devices");
+            Save("devices-overflow");
+            Assert.True(devicePage.DeviceList.ScrollableHeight > 0);
+            Assert.InRange(devicePage.ShowExcluded.TranslatePoint(default, devicePage.DeviceList).Y, 0, 15);
+            Go("Restore Digital Audio (S/PDIF) to priority");
+            Assert.Equal("Digital Audio (S/PDIF)", cfg.PriorityDevices.Last());
             audio.ActiveSessions.Clear();
             audio.RefreshSessions();
             devices.ActivePlaybackDevices.Clear();
@@ -1059,6 +1192,10 @@ public sealed partial class ViewModelTests
             devices.CurrentDefaultDevice = null;
             devices.PublishDevices();
             hs.IsDeviceConnected = false;
+            Save("devices-empty");
+            Assert.False(previousOutput.IsEnabled);
+            Assert.Contains(Children<TextBlock>(devicePage), t => t.IsVisible && t.Text.StartsWith("No priority outputs", StringComparison.Ordinal));
+            Go("Mixer");
             Save("empty");
             Go("App routing");
             Save("routing-empty");

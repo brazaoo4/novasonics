@@ -174,7 +174,9 @@ public sealed partial class ViewModelTests
 
         public void PublishDefault(AudioDeviceModel target)
         {
-            foreach (var d in ActivePlaybackDevices) d.IsDefault = d.Equals(target);
+            foreach (var d in PlaybackDevices) d.IsDefault = d.Equals(target);
+            CoreAudioHelper.UpdateNextDeviceBadge(PlaybackDevices.Where(d => d.IsOnline && !d.IsExcluded)
+                .OrderBy(d => d.PriorityOrder).ToList());
             CurrentDefaultDevice = target;
             DefaultDeviceChanged?.Invoke(this, target);
         }

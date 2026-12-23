@@ -44,7 +44,7 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
 | 🔄 Device Priority & Auto-Switching | ⚙️ Hardware Settings & Telemetry |
 | :---: | :---: |
 | ![Device Manager](docs/screenshots/02_devices.png) | ![Settings & Hardware](docs/screenshots/04_settings.png) |
-| *Intelligent wireless fallback and one-click Volume Mixer cleanup* | *Live battery %, sidetone monitoring, pre-beep alert & backup* |
+| *Switch outputs, set fallback priority or [restore excluded devices](docs/screenshots/02_devices_expanded.png)* | *Live battery %, sidetone monitoring, pre-beep alert & backup* |
 
 ---
 
@@ -61,7 +61,7 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
 - **🛡️ EEPROM Flash Wear Protection**:
   Slider adjustments coalesce per target (60ms latest-value-wins) and execute in volatile RAM with firmware-compliant `35ms` command spacing. An intelligent 2.5-second debounce timer commits to EEPROM (`0x09`) only when adjustments settle, protecting headset flash memory from premature wear.
 - **🔄 Intelligent Endpoint Auto-Switching, Per-Device Volume Memory & Durable Routing**:
-  Monitors physical wireless power state (`PowerStateChanged`) for seamless headset/speaker fallback, remembers each output device's last Master volume across switches (toggleable in Settings), and automatically heals channel routing across Windows MMDevice GUID changes via normalized device name matching.
+  In **Devices**, use **Switch** to change outputs while keeping your priority order. Drag an output to change its rank, or use **… → Make default and move to top**. Set headset fallback under **Switching rules** and per-device volume memory in **Settings → Windows**. NovaSonics matches saved device names to restore channel routes when Windows changes an endpoint ID.
 - **📋 Rich System Tray Quick Menu**:
   On-demand tray menu populated from cached state with live headset & output status, **Output Device**, **Input Mic**, and **EQ Profile** (including saved custom presets) submenus, plus checkable **Mute Master** and **Mute Mic** toggles—all at 0.0% idle CPU.
 - **🧹 Volume Mixer Cache Purge**:

@@ -1,5 +1,6 @@
 using System;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
@@ -12,7 +13,6 @@ namespace NovaSonics.Views
     public partial class DeviceManagerView : UserControl
     {
         private Point _dragStartPoint;
-        private bool _isDragCandidate;
 
         public DeviceManagerView()
         {
@@ -32,6 +32,23 @@ namespace NovaSonics.Views
             bool open = ExcludedList.Visibility != Visibility.Visible;
             ExcludedList.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
             ShowExcluded.Tag = open ? "Chevron" : "Right";
+            AutomationProperties.SetItemStatus(ShowExcluded, open ? "Expanded" : "Collapsed");
+            if (open)
+            {
+                // Reveal the expanded group without scrolling past its heading on long lists.
+                DeviceList.UpdateLayout();
+                double top = ExcludedGroup.TranslatePoint(default, DeviceList).Y;
+                double overflow = top + ExcludedGroup.ActualHeight - DeviceList.ViewportHeight;
+                if (overflow > 0) DeviceList.ScrollToVerticalOffset(DeviceList.VerticalOffset + Math.Min(top, overflow));
+            }
+        }
+
+        private void DeviceList_PreviewDragOver(object sender, DragEventArgs e)
+        {
+            if (DeviceList.ScrollableHeight <= 0 || !e.Data.GetDataPresent("AudioDeviceModel")) return;
+            double y = e.GetPosition(DeviceList).Y;
+            if (y < 28) DeviceList.LineUp();
+            else if (y > DeviceList.ActualHeight - 28) DeviceList.LineDown();
         }
 
         private void Shortcuts_Click(object sender, RoutedEventArgs e) => Shell.OpenSettings("Windows");
@@ -58,20 +75,23 @@ namespace NovaSonics.Views
 
         private void DeviceCard_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
-            if (IsInsideButton(e.OriginalSource as DependencyObject))
-            {
-                _isDragCandidate = false;
-                return;
-            }
+            if (IsInsideButton(e.OriginalSource as DependencyObject)) return;
             _dragStartPoint = e.GetPosition(null);
-            _isDragCandidate = true;
+            // Keep the original row even when a fast drag crosses a row boundary.
+            ((UIElement)sender).CaptureMouse();
+        }
+
+        private void DeviceCard_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            ((UIElement)sender).ReleaseMouseCapture();
         }
 
         private void DeviceCard_MouseMove(object sender, MouseEventArgs e)
         {
-            if (!_isDragCandidate || e.LeftButton != MouseButtonState.Pressed)
+            if (sender is not FrameworkElement { IsMouseCaptured: true } element) return;
+            if (e.LeftButton != MouseButtonState.Pressed)
             {
-                _isDragCandidate = false;
+                element.ReleaseMouseCapture();
                 return;
             }
 
@@ -82,15 +102,15 @@ namespace NovaSonics.Views
                 return;
             }
 
-            _isDragCandidate = false;
-            if (sender is FrameworkElement element && element.DataContext is AudioDeviceModel dev)
+            element.ReleaseMouseCapture();
+            if (element.DataContext is AudioDeviceModel dev)
             {
                 try
                 {
                     var data = new DataObject("AudioDeviceModel", dev);
                     DragDrop.DoDragDrop(element, data, DragDropEffects.Move);
                 }
-                catch { }
+                catch (System.Runtime.InteropServices.COMException ex) { App.LogCrash("Device drag", ex); }
             }
         }
 

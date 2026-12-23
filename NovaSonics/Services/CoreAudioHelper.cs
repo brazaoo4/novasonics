@@ -89,7 +89,7 @@ namespace NovaSonics.Services
                 activePriority[i].IsNextDevice = false;
             }
 
-            if (activePriority.Count <= 1) return;
+            if (activePriority.Count == 0) return;
 
             int currentIdx = -1;
             for (int i = 0; i < activePriority.Count; i++)
@@ -101,9 +101,10 @@ namespace NovaSonics.Services
                 }
             }
 
-            int badgeRefIdx = currentIdx >= 0 ? currentIdx : 0;
-            int nextIdx = (badgeRefIdx + 1) % activePriority.Count;
-            activePriority[nextIdx].IsNextDevice = true;
+            // SwitchNextDevice starts at the first eligible output if the Windows
+            // default is offline or excluded. Never badge the current output.
+            int nextIdx = (currentIdx + 1) % activePriority.Count;
+            if (nextIdx != currentIdx) activePriority[nextIdx].IsNextDevice = true;
         }
     }
 }

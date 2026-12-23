@@ -161,8 +161,9 @@ namespace NovaSonics.ViewModels
             RefreshCategorizedLists();
         }
 
-        // Only a committed picker choice reaches here. Notifications and passive
-        // collection refreshes must never initiate an endpoint switch.
+        // The Master picker and Devices page share this explicit switch action.
+        // Notifications and passive refreshes must never initiate a switch.
+        [RelayCommand]
         public async Task SwitchMasterDeviceAsync(AudioDeviceModel? device)
         {
             if (IsSwitchingMaster || device == null || !device.IsOnline || string.IsNullOrWhiteSpace(device.Id)

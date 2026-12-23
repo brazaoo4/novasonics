@@ -15,6 +15,23 @@ public sealed class RankConverter : IValueConverter
         throw new NotSupportedException();
 }
 
+public sealed class PriorityListHeightConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (values is not [int count, double area, System.Windows.Thickness padding, double heading, double excluded])
+            return double.NaN;
+
+        // Share the remaining space equally. Below 57 DIPs per row, let the
+        // single list scroll. Reserve the card border, group margins and DPI rounding.
+        double available = area - padding.Top - padding.Bottom - heading - excluded - 6;
+        return Math.Clamp(Math.Floor(available), 57d * count, 81d * count);
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture) =>
+        throw new NotSupportedException();
+}
+
 public sealed class MatchesConverter : IMultiValueConverter
 {
     public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture) =>
@@ -24,20 +41,30 @@ public sealed class MatchesConverter : IMultiValueConverter
         throw new NotSupportedException();
 }
 
-public sealed partial class DeviceIconConverter : IValueConverter
+public sealed partial class DeviceIconConverter : IValueConverter, IMultiValueConverter
 {
     [GeneratedRegex(@"\b(?:mic(?:rophone)?|input)\b", RegexOptions.IgnoreCase)]
     private static partial Regex CaptureDevicePattern();
 
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
+        value is AudioDeviceModel device ? IconFor(device.Name, device.Description) : "Devices";
+
+    // The Devices list keeps row instances across endpoint refreshes. Observe
+    // both labels there so a renamed or reconnected device gets the right icon.
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture) =>
+        values is [string name, string description] ? IconFor(name, description) : "Devices";
+
+    private static string IconFor(string name, string description)
     {
-        if (value is not AudioDeviceModel device) return "Devices";
-        string text = $"{device.Name} {device.Description}";
+        string text = $"{name} {description}";
         bool Has(string part) => text.Contains(part, StringComparison.OrdinalIgnoreCase);
         if (CaptureDevicePattern().IsMatch(text)) return "Mic";
-        if (device.IsNovaHeadset || Has("head")) return "Headphones";
+        if (AudioDeviceModel.IsNovaHeadsetName(name, description) || Has("head") || Has("earphone")) return "Headphones";
         return Has("display") || Has("HDMI") || Has("monitor") || Has("NVIDIA") ? "Monitor" : "Devices";
     }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture) =>
+        throw new NotSupportedException();
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
         throw new NotSupportedException();

@@ -11,6 +11,26 @@ namespace NovaSonics.Tests;
 public sealed class DeviceAndAudioHelpersTests
 {
     [Theory]
+    [InlineData("Headphones (Arctis Nova 7)", "Arctis Nova 7", true, "Arctis Nova 7", "Headphones")]
+    [InlineData("Speakers (Realtek(R) Audio)", "Realtek(R) Audio", true, "Realtek(R) Audio", "Speakers")]
+    [InlineData("L29w-30 (NVIDIA High Definition Audio)", "NVIDIA High Definition Audio", true, "L29w-30", "NVIDIA High Definition Audio")]
+    [InlineData("Speakers (JBL Flip 6)", "Disconnected / Offline", false, "JBL Flip 6", "Speakers")]
+    [InlineData("HEADPHONES ( USB DAC ) ", "USB DAC", true, "USB DAC", "HEADPHONES")]
+    [InlineData("Desktop (Desktop)", "Desktop", true, "Desktop", "")]
+    [InlineData("USB DAC", "Disconnected / Offline ", false, "USB DAC", "")]
+    [InlineData("Headphones", "Headset Powered Off / Offline", false, "Headphones", "")]
+    [InlineData("Speakers", "Speakers", true, "Speakers", "")]
+    [InlineData("Desktop speakers", "USB DAC", true, "Desktop speakers", "USB DAC")]
+    public void DeviceLabels_PreserveEndpointNamesAndOmitRepeatedDetails(
+        string name, string description, bool online, string title, string detail)
+    {
+        var device = new AudioDeviceModel { Name = name, Description = description, IsOnline = online };
+        Assert.Equal(title, device.DisplayName);
+        Assert.Equal(detail, device.DisplayDetail);
+        Assert.Equal(name, device.Name);
+    }
+
+    [Theory]
     [InlineData("NovaSonics.Tests", "NovaSonics.Tests")]
     [InlineData("Music.Player.Desktop", "Music.Player.Desktop")]
     [InlineData(@"C:\Apps\Music.Player.Desktop.EXE", "Music.Player.Desktop")]
@@ -81,6 +101,22 @@ public sealed class DeviceAndAudioHelpersTests
     public void DeviceSwitchService_NormalizesWindowsUsbNumericPrefixes(string actual, string saved, bool expected)
     {
         Assert.Equal(expected, DeviceSwitchService.DeviceNameMatches(actual, saved));
+    }
+
+    [Fact]
+    public void NextDeviceBadge_DefaultOutsidePriority_StartsAtFirstEligibleOutput()
+    {
+        var first = new AudioDeviceModel { Id = "one" };
+        var second = new AudioDeviceModel { Id = "two", IsNextDevice = true };
+        CoreAudioHelper.UpdateNextDeviceBadge([first, second]);
+        Assert.True(first.IsNextDevice);
+        Assert.False(second.IsNextDevice);
+
+        CoreAudioHelper.UpdateNextDeviceBadge([first]);
+        Assert.True(first.IsNextDevice);
+        first.IsDefault = true;
+        CoreAudioHelper.UpdateNextDeviceBadge([first]);
+        Assert.False(first.IsNextDevice);
     }
 
     [Fact]
