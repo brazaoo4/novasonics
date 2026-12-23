@@ -382,4 +382,109 @@ public sealed class DeviceAndAudioHelpersTests
         Assert.Equal(15000, WasapiSessionMixer.InactiveSessionRefreshIntervalMs);
         Assert.Equal(10000, DeviceSwitchService.WatchdogIntervalMs);
     }
+
+    [Fact]
+    public void HealChannelDeviceGuids_MatchesNormalizedNameAndAliases_WithoutOverridingLinkMode()
+    {
+        var cfg = new NovaSonicsConfig
+        {
+            UseSameDeviceOnAllChannels = false,
+            MasterDeviceId = "{old-nova}",
+            MasterDeviceName = "Headphones (Arctis Nova 7)",
+            GameDeviceId = "{old-nova}",
+            GameDeviceName = "Headphones (Arctis Nova 7)",
+            MediaDeviceId = "{old-jbl}",
+            MediaDeviceName = "Speakers (Bruno's JBL Flip 6)",
+            ChatDeviceId = "{valid-speakers}",
+            ChatDeviceName = "Speakers (Realtek)",
+            MicDeviceId = "{old-mic}",
+            MicDeviceName = "Microphone (Arctis Nova 7)"
+        };
+
+        var onlinePlayback = new List<AudioDeviceModel>
+        {
+            new() { Id = "{new-nova}", Name = "Headphones (2- Arctis Nova 7)", IsOnline = true },
+            new()
+            {
+                Id = "{new-jbl}",
+                Name = "Speakers (JBL Flip 6 de Daniel)",
+                IsOnline = true,
+                AliasNames = new[] { "Speakers (JBL Flip 6 de Daniel)", "Speakers (Bruno's JBL Flip 6)" }
+            },
+            new() { Id = "{valid-speakers}", Name = "Speakers (Realtek)", IsOnline = true }
+        };
+        var onlineCapture = new List<AudioDeviceModel>
+        {
+            new() { Id = "{new-mic}", Name = "Microphone (3- Arctis Nova 7)", IsOnline = true }
+        };
+
+        bool healed = DeviceSwitchService.HealChannelDeviceGuids(cfg, onlinePlayback, onlineCapture);
+
+        Assert.True(healed);
+        Assert.False(cfg.UseSameDeviceOnAllChannels); // Never auto-override!
+        Assert.Equal("{new-nova}", cfg.MasterDeviceId);
+        Assert.Equal("{new-nova}", cfg.GameDeviceId);
+        Assert.Equal("{new-jbl}", cfg.MediaDeviceId);
+        Assert.Equal("{valid-speakers}", cfg.ChatDeviceId);
+        Assert.Equal("{new-mic}", cfg.MicDeviceId);
+    }
+
+    [Fact]
+    public void AutoEqParser_ParsesGraphicEq_WithLogFrequencyInterpolationClampingAndRounding()
+    {
+        const string graphicEq = "GraphicEQ: 20 12.0; 100 0.0; 1000 -4.2; 10000 3.3; 20000 -15.0";
+        Assert.True(AutoEqParser.TryParse(graphicEq, out float[] bands, out string error));
+        Assert.Equal(string.Empty, error);
+        Assert.Equal(10, bands.Length);
+
+        // At 1000 Hz exact match: -4.2 -> rounded to 0.5 dB step = -4.0 dB
+        Assert.Equal(-4.0f, bands[5]);
+        // At 31 Hz (between 20 and 100 in log10 space): log10(31/20)/log10(100/20) ~= 0.272 -> 12*(1-0.272)=8.73 -> 8.5 dB
+        Assert.Equal(8.5f, bands[0]);
+        // All bands strictly clamped to [-10, +10] in 0.5 dB steps
+        Assert.All(bands, b =>
+        {
+            Assert.InRange(b, -10f, 10f);
+            Assert.Equal(0f, System.MathF.Abs((b * 2f) - System.MathF.Round(b * 2f)), 4);
+        });
+    }
+
+    [Fact]
+    public void AutoEqParser_ParsesEqualizerApoFilters_BiquadResponseAndGuardsSizeAndErrors()
+    {
+        const string apo = """
+            Preamp: -4.5 dB
+            Filter 1: ON PK Fc 1000 Hz Gain 6.0 dB Q 1.41
+            Filter 2: ON LS Fc 100 Hz Gain 4.0 dB Q 0.71
+            Filter 3: ON HS Fc 8000 Hz Gain -3.0 dB Q 0.71
+            Filter 4: OFF PK Fc 500 Hz Gain -10.0 dB Q 1.0
+            """;
+
+        Assert.True(AutoEqParser.TryParse(apo, out float[] bands, out string error));
+        Assert.Equal(string.Empty, error);
+        Assert.Equal(10, bands.Length);
+        // 31 Hz deep in low shelf -> ~ +4.0 dB
+        Assert.InRange(bands[0], 3.5f, 4.5f);
+        // 1000 Hz center of +6 dB peaking filter -> ~ +6.0 dB
+        Assert.InRange(bands[5], 5.5f, 6.5f);
+        // 16000 Hz above 8 kHz high shelf -> ~ -3.0 dB
+        Assert.InRange(bands[9], -3.5f, -2.0f);
+
+        // Malformed / unsupported text fails cleanly
+        Assert.False(AutoEqParser.TryParse("Not an EQ file at all", out _, out string badErr));
+        Assert.NotEmpty(badErr);
+
+        // Oversized (>256 KB) file rejected
+        string tempFile = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "NovaSonics_HugeAutoEq_" + System.IO.Path.GetRandomFileName() + ".txt");
+        try
+        {
+            System.IO.File.WriteAllBytes(tempFile, new byte[AutoEqParser.MaxFileSizeBytes + 64]);
+            Assert.False(AutoEqParser.TryParseFile(tempFile, out _, out string sizeErr));
+            Assert.Contains("256 KB", sizeErr);
+        }
+        finally
+        {
+            try { System.IO.File.Delete(tempFile); } catch { }
+        }
+    }
 }

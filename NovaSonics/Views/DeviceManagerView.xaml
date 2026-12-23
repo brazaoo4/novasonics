@@ -139,10 +139,20 @@
                         <StackPanel>
                             <TextBlock Style="{StaticResource Heading}" Text="Keyboard shortcuts" Margin="0,0,0,12"/>
                             <Button Style="{StaticResource Cycle}" AutomationProperties.Name="Previous output" Command="{Binding SwitchPreviousDeviceCommand}">
-                                <HeaderedContentControl Style="{StaticResource Shortcut}" Header="Previous output" Content="↑"/>
+                                <HeaderedContentControl Style="{StaticResource Row}" Padding="0,12" Header="Previous output">
+                                    <Border Style="{StaticResource Keycap}">
+                                        <TextBlock Text="{Binding DataContext.HardwareVM.PreviousDeviceHotkeyText, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                   Foreground="#D9DDE7" FontWeight="SemiBold" FontSize="12.5"/>
+                                    </Border>
+                                </HeaderedContentControl>
                             </Button>
                             <Button Style="{StaticResource Cycle}" AutomationProperties.Name="Next output" Command="{Binding SwitchNextDeviceCommand}">
-                                <HeaderedContentControl Style="{StaticResource Shortcut}" Header="Next output" Content="↓" BorderThickness="0"/>
+                                <HeaderedContentControl Style="{StaticResource Row}" Padding="0,12" BorderThickness="0" Header="Next output">
+                                    <Border Style="{StaticResource Keycap}">
+                                        <TextBlock Text="{Binding DataContext.HardwareVM.NextDeviceHotkeyText, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                   Foreground="#D9DDE7" FontWeight="SemiBold" FontSize="12.5"/>
+                                    </Border>
+                                </HeaderedContentControl>
                             </Button>
                             <Button Style="{StaticResource LinkButton}" Tag="Keyboard" Content="Manage shortcuts" Margin="-3,8,0,0" Click="Shortcuts_Click"/>
                         </StackPanel>

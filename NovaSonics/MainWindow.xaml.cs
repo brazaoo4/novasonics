@@ -6,11 +6,13 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Globalization;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Input;
+using NovaSonics.Models;
 using NovaSonics.Services;
 using NovaSonics.ViewModels;
 using NovaSonics.Views;
@@ -99,13 +101,22 @@ namespace NovaSonics
         private const int DBT_DEVNODES_CHANGED = 0x0007;
         private const int DBT_DEVICEARRIVAL = 0x8000;
         private const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
-        private const uint MOD_ALT = 0x0001;
-        private const uint MOD_CONTROL = 0x0002;
         private const int HOTKEY_PREV_DEVICE = 9001;
         private const int HOTKEY_NEXT_DEVICE = 9002;
         private const int HOTKEY_VOL_UP = 9003;
         private const int HOTKEY_VOL_DOWN = 9004;
         private const int HOTKEY_MUTE = 9005;
+        private const int HOTKEY_MIC_MUTE = 9006;
+
+        private static readonly (int Id, string ActionKey)[] HotkeyActionIds =
+        {
+            (HOTKEY_PREV_DEVICE, HotkeyActions.PreviousDevice),
+            (HOTKEY_NEXT_DEVICE, HotkeyActions.NextDevice),
+            (HOTKEY_VOL_UP, HotkeyActions.VolumeUp),
+            (HOTKEY_VOL_DOWN, HotkeyActions.VolumeDown),
+            (HOTKEY_MUTE, HotkeyActions.ToggleMasterMute),
+            (HOTKEY_MIC_MUTE, HotkeyActions.ToggleMicMute)
+        };
 
         [LibraryImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -161,6 +172,7 @@ namespace NovaSonics
                 };
                 SourceInitialized += MainWindow_SourceInitialized;
                 _configService.GlobalHotkeysEnabledChanged += OnGlobalHotkeysEnabledChanged;
+                _configService.HotkeyBindingsChanged += OnHotkeyBindingsChanged;
             }
 
             IsVisibleChanged += (s, e) => UpdateUiActiveState();
@@ -205,42 +217,59 @@ namespace NovaSonics
             }
         }
 
+        private void OnHotkeyBindingsChanged(object? sender, EventArgs e)
+        {
+            bool enabled;
+            lock (_configService.SyncRoot) { enabled = _configService.Config.GlobalHotkeysEnabled; }
+            OnGlobalHotkeysEnabledChanged(sender, enabled);
+        }
+
         private void ApplyGlobalHotkeyRegistration(bool enabled)
         {
             if (_hwnd == IntPtr.Zero) return;
 
             // Clear existing bindings first so re-applying is always idempotent
             UnregisterHotkeyIdsOnly();
+            ApplyGlobalHotkeyRegistrationCore(enabled, (id, mods, vk) => RegisterHotKey(_hwnd, id, mods, vk));
+        }
 
+        internal void ApplyGlobalHotkeyRegistrationCore(bool enabled, Func<int, uint, uint, bool> registerFunc)
+        {
             if (!enabled)
             {
                 _viewModel.HardwareVM.SetHotkeyRegistrationStatus(false, Array.Empty<string>());
                 return;
             }
 
-            // Register global shortcuts: Ctrl+Alt+Up (Prev Device), Ctrl+Alt+Down (Next Device),
-            // Ctrl+Alt+OemPlus (Vol+), Ctrl+Alt+OemMinus (Vol-), Ctrl+Alt+M (Mute)
-            uint mod = MOD_CONTROL | MOD_ALT;
-            var bindings = new (int Id, uint Vk, string Label)[]
+            Dictionary<string, HotkeyBinding> snapshot;
+            lock (_configService.SyncRoot)
             {
-                (HOTKEY_PREV_DEVICE, 0x26, "Ctrl+Alt+Up"),
-                (HOTKEY_NEXT_DEVICE, 0x28, "Ctrl+Alt+Down"),
-                (HOTKEY_VOL_UP, 0xBB, "Ctrl+Alt+Plus"),
-                (HOTKEY_VOL_DOWN, 0xBD, "Ctrl+Alt+Minus"),
-                (HOTKEY_MUTE, 0x4D, "Ctrl+Alt+M")
-            };
+                _configService.Config.ValidateAndSanitize();
+                snapshot = _configService.Config.HotkeyBindings != null
+                    ? _configService.Config.HotkeyBindings.ToDictionary(k => k.Key, v => v.Value.Clone(), StringComparer.OrdinalIgnoreCase)
+                    : HotkeyActions.CreateDefaults();
+            }
 
             var conflicts = new List<string>();
-            foreach (var (id, vk, label) in bindings)
+            var actionConflicts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var (id, actionKey) in HotkeyActionIds)
             {
-                if (!RegisterHotKey(_hwnd, id, mod, vk))
+                if (!snapshot.TryGetValue(actionKey, out var binding) || binding.IsEmpty || !binding.IsValid)
+                {
+                    continue;
+                }
+
+                string label = binding.ToDisplayString();
+                if (!registerFunc(id, binding.Modifiers, binding.VirtualKey))
                 {
                     conflicts.Add(label);
-                    System.Diagnostics.Debug.WriteLine($"Global hotkey conflict: {label} is already registered by another application.");
+                    actionConflicts[actionKey] = $"{label} is in use by another app";
+                    System.Diagnostics.Debug.WriteLine($"Global hotkey conflict: {label} ({actionKey}) is already registered by another application.");
                 }
             }
 
-            _viewModel.HardwareVM.SetHotkeyRegistrationStatus(true, conflicts);
+            _viewModel.HardwareVM.SetHotkeyRegistrationStatus(true, conflicts, actionConflicts);
         }
 
         internal IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -264,15 +293,18 @@ namespace NovaSonics
 
             if (msg == WM_HOTKEY)
             {
+                bool showNotifications;
+                lock (_configService.SyncRoot) { showNotifications = _configService.Config.ShowHotkeyNotifications; }
+
                 int id = wParam.ToInt32();
                 switch (id)
                 {
                     case HOTKEY_PREV_DEVICE:
-                        _viewModel.DeviceManagerVM.SwitchPreviousDevice();
+                        _viewModel.DeviceManagerVM.SwitchPreviousDeviceFromHotkey(showNotifications);
                         handled = true;
                         break;
                     case HOTKEY_NEXT_DEVICE:
-                        _viewModel.DeviceManagerVM.SwitchNextDevice();
+                        _viewModel.DeviceManagerVM.SwitchNextDeviceFromHotkey(showNotifications);
                         handled = true;
                         break;
                     case HOTKEY_VOL_UP:
@@ -285,6 +317,16 @@ namespace NovaSonics
                         break;
                     case HOTKEY_MUTE:
                         _viewModel.MixerVM.ToggleMasterMute();
+                        handled = true;
+                        break;
+                    case HOTKEY_MIC_MUTE:
+                        _viewModel.MixerVM.ToggleMicMute();
+                        if (showNotifications)
+                        {
+                            _notificationService.ShowCustomToast(
+                                "Microphone",
+                                _viewModel.MixerVM.MicMuted ? "Microphone muted." : "Microphone unmuted.");
+                        }
                         handled = true;
                         break;
                 }
@@ -315,17 +357,189 @@ namespace NovaSonics
                 _notifyIcon.BalloonTipClicked += (s, e) => ShowWindow();
 
                 var contextMenu = new System.Windows.Forms.ContextMenuStrip();
-                contextMenu.Items.Add("Open NovaSonics", null, (s, e) => ShowWindow());
-                contextMenu.Items.Add("Next Audio Device", null, (s, e) => _viewModel.DeviceManagerVM.SwitchNextDevice());
-                contextMenu.Items.Add("Mute Master", null, (s, e) => _viewModel.MixerVM.ToggleMasterMute());
-                contextMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
-                contextMenu.Items.Add("Exit", null, (s, e) => ExitApplication());
+                contextMenu.Opening += (s, e) => PopulateTrayMenu(contextMenu);
                 _notifyIcon.ContextMenuStrip = contextMenu;
                 _notificationService.AttachNotifyIcon(_notifyIcon);
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Failed to init tray icon: {ex.Message}");
+            }
+        }
+
+        internal static void DisposeToolStripItems(System.Windows.Forms.ToolStripItemCollection items)
+        {
+            if (items.Count == 0) return;
+            var existing = new System.Windows.Forms.ToolStripItem[items.Count];
+            items.CopyTo(existing, 0);
+            items.Clear();
+            foreach (var item in existing)
+            {
+                if (item is System.Windows.Forms.ToolStripDropDownItem dropDown)
+                {
+                    if (dropDown.HasDropDownItems)
+                    {
+                        DisposeToolStripItems(dropDown.DropDownItems);
+                    }
+                    if (dropDown.HasDropDown)
+                    {
+                        try { dropDown.DropDown.Dispose(); } catch { }
+                    }
+                }
+                try { item.Dispose(); } catch { }
+            }
+        }
+
+        internal void PopulateTrayMenu(System.Windows.Forms.ContextMenuStrip menu)
+        {
+            menu.SuspendLayout();
+            try
+            {
+                DisposeToolStripItems(menu.Items);
+
+                // Read-only status header from cached in-memory state (never run blocking COM enumeration here)
+                var hs = _viewModel.HeadsetStatus;
+                string headsetLine;
+                if (!hs.IsDeviceConnected)
+                {
+                    headsetLine = "Receiver disconnected";
+                }
+                else if (!hs.IsHeadsetOnline)
+                {
+                    headsetLine = $"{hs.DeviceModelName} · Offline";
+                }
+                else
+                {
+                    string batt = hs.BatteryPercent > 0 ? $" · {hs.BatteryPercent}%" : string.Empty;
+                    string charging = hs.IsCharging ? " · Charging" : string.Empty;
+                    string hwMuted = hs.IsHardwareMicMuted ? " · Mic muted" : string.Empty;
+                    headsetLine = $"Online{batt}{charging}{hwMuted}";
+                }
+
+                var selectedMaster = _viewModel.MixerVM.SelectedMasterDevice;
+                string outputName = selectedMaster?.Name ?? "None";
+
+                menu.Items.Add(new System.Windows.Forms.ToolStripMenuItem(headsetLine) { Enabled = false });
+                menu.Items.Add(new System.Windows.Forms.ToolStripMenuItem($"Output: {outputName}") { Enabled = false });
+                menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+
+                // Output Device submenu
+                var outputMenu = new System.Windows.Forms.ToolStripMenuItem("Output Device");
+                var activeOutputs = _viewModel.MixerVM.ActivePlaybackDevices.Where(d => d.IsOnline).ToList();
+                if (activeOutputs.Count == 0)
+                {
+                    outputMenu.DropDownItems.Add(new System.Windows.Forms.ToolStripMenuItem("No active output devices") { Enabled = false });
+                }
+                else
+                {
+                    foreach (var dev in activeOutputs)
+                    {
+                        var capturedDev = dev;
+                        bool isSelected = selectedMaster != null &&
+                            string.Equals(selectedMaster.Id, capturedDev.Id, StringComparison.OrdinalIgnoreCase);
+                        var devItem = new System.Windows.Forms.ToolStripMenuItem(capturedDev.Name)
+                        {
+                            Checked = isSelected
+                        };
+                        devItem.Click += (_, _) => _ = _viewModel.MixerVM.SwitchMasterDeviceAsync(capturedDev);
+                        outputMenu.DropDownItems.Add(devItem);
+                    }
+                }
+                outputMenu.DropDownItems.Add(new System.Windows.Forms.ToolStripSeparator());
+                var nextOutputItem = new System.Windows.Forms.ToolStripMenuItem("Next Output Device");
+                nextOutputItem.Click += (_, _) => _viewModel.DeviceManagerVM.SwitchNextDevice();
+                outputMenu.DropDownItems.Add(nextOutputItem);
+                menu.Items.Add(outputMenu);
+
+                // Input Mic submenu
+                var micMenu = new System.Windows.Forms.ToolStripMenuItem("Input Mic");
+                var selectedMic = _viewModel.MixerVM.SelectedMicDevice;
+                var captureDevices = _viewModel.MixerVM.CaptureDevices.ToList();
+                if (captureDevices.Count == 0)
+                {
+                    micMenu.DropDownItems.Add(new System.Windows.Forms.ToolStripMenuItem("No input microphones") { Enabled = false });
+                }
+                else
+                {
+                    foreach (var mic in captureDevices)
+                    {
+                        var capturedMic = mic;
+                        bool isSelected = selectedMic != null &&
+                            string.Equals(selectedMic.Id, capturedMic.Id, StringComparison.OrdinalIgnoreCase);
+                        var micItem = new System.Windows.Forms.ToolStripMenuItem(capturedMic.Name)
+                        {
+                            Checked = isSelected
+                        };
+                        micItem.Click += (_, _) => _viewModel.MixerVM.SelectedMicDevice = capturedMic;
+                        micMenu.DropDownItems.Add(micItem);
+                    }
+                }
+                menu.Items.Add(micMenu);
+
+                // EQ Profile submenu (built-in profiles + saved named custom presets)
+                var eqMenu = new System.Windows.Forms.ToolStripMenuItem("EQ Profile");
+                var eqVm = _viewModel.EqualizerVM;
+                bool activeIsCustomNamed = eqVm.IsNamedCustomPreset(eqVm.SelectedPreset);
+                foreach (var profile in new[] { "Game", "Media", "Voice", "Custom" })
+                {
+                    string capturedProfile = profile;
+                    var profItem = new System.Windows.Forms.ToolStripMenuItem(capturedProfile)
+                    {
+                        Checked = !activeIsCustomNamed &&
+                                  string.Equals(eqVm.SelectedProfile, capturedProfile, StringComparison.OrdinalIgnoreCase)
+                    };
+                    profItem.Click += (_, _) => eqVm.SelectProfile(capturedProfile);
+                    eqMenu.DropDownItems.Add(profItem);
+                }
+
+                var customPresets = eqVm.GetCustomPresetNames();
+                if (customPresets.Count > 0)
+                {
+                    eqMenu.DropDownItems.Add(new System.Windows.Forms.ToolStripSeparator());
+                    foreach (var preset in customPresets)
+                    {
+                        string capturedPreset = preset;
+                        var presetItem = new System.Windows.Forms.ToolStripMenuItem(capturedPreset)
+                        {
+                            Checked = activeIsCustomNamed &&
+                                      string.Equals(eqVm.SelectedPreset, capturedPreset, StringComparison.OrdinalIgnoreCase)
+                        };
+                        presetItem.Click += (_, _) => eqVm.SelectNamedPresetFromTray(capturedPreset);
+                        eqMenu.DropDownItems.Add(presetItem);
+                    }
+                }
+                menu.Items.Add(eqMenu);
+
+                menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+
+                // Checkable mute toggles
+                var muteMasterItem = new System.Windows.Forms.ToolStripMenuItem("Mute Master")
+                {
+                    Checked = _viewModel.MixerVM.MasterMuted
+                };
+                muteMasterItem.Click += (_, _) => _viewModel.MixerVM.ToggleMasterMute();
+                menu.Items.Add(muteMasterItem);
+
+                var muteMicItem = new System.Windows.Forms.ToolStripMenuItem("Mute Mic")
+                {
+                    Checked = _viewModel.MixerVM.MicMuted
+                };
+                muteMicItem.Click += (_, _) => _viewModel.MixerVM.ToggleMicMute();
+                menu.Items.Add(muteMicItem);
+
+                menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+
+                var openItem = new System.Windows.Forms.ToolStripMenuItem("Open NovaSonics");
+                openItem.Click += (_, _) => ShowWindow();
+                menu.Items.Add(openItem);
+
+                var exitItem = new System.Windows.Forms.ToolStripMenuItem("Exit");
+                exitItem.Click += (_, _) => ExitApplication();
+                menu.Items.Add(exitItem);
+            }
+            finally
+            {
+                menu.ResumeLayout();
             }
         }
 
@@ -407,18 +621,34 @@ namespace NovaSonics
             catch { }
         }
 
+        internal static string FormatTrayTooltip(HeadsetStatusModel hs)
+        {
+            string tip;
+            if (!hs.IsDeviceConnected)
+            {
+                tip = "NovaSonics: Receiver disconnected";
+            }
+            else if (!hs.IsHeadsetOnline)
+            {
+                tip = "NovaSonics: Offline";
+            }
+            else
+            {
+                string batt = hs.BatteryPercent > 0 ? $" | {hs.BatteryPercent}%" : string.Empty;
+                string charging = hs.IsCharging ? " [⚡]" : string.Empty;
+                string micMuted = hs.IsHardwareMicMuted ? " | Mic muted" : string.Empty;
+                tip = $"NovaSonics: Online{batt}{charging}{micMuted}";
+            }
+            return tip.Length > 63 ? tip[..63] : tip;
+        }
+
         private void UpdateTrayIconAndTooltip()
         {
             if (_notifyIcon == null) return;
             try
             {
                 var hs = _viewModel.HeadsetStatus;
-                string state = hs.IsHeadsetOnline ? "Online" : "Offline";
-                string charging = hs.IsCharging ? " [⚡]" : "";
-                string tip = hs.IsHeadsetOnline && hs.BatteryPercent > 0
-                    ? $"NovaSonics: {state} | {hs.BatteryPercent}%{charging}"
-                    : $"NovaSonics: {(hs.IsDeviceConnected ? state : "Receiver disconnected")}";
-                if (tip.Length > 63) tip = tip[..63];
+                string tip = FormatTrayTooltip(hs);
                 if (_notifyIcon.Text != tip)
                 {
                     _notifyIcon.Text = tip;
@@ -460,13 +690,28 @@ namespace NovaSonics
             ShowWindow();
         }
 
+        private void DisposeTrayIcon()
+        {
+            _notificationService.AttachNotifyIcon(null);
+            if (_notifyIcon != null)
+            {
+                if (_notifyIcon.ContextMenuStrip is { } menu)
+                {
+                    DisposeToolStripItems(menu.Items);
+                    _notifyIcon.ContextMenuStrip = null;
+                    try { menu.Dispose(); } catch { }
+                }
+                try { _notifyIcon.Icon?.Dispose(); } catch { }
+                try { _notifyIcon.Dispose(); } catch { }
+                _notifyIcon = null;
+            }
+        }
+
         public void PrepareForExit()
         {
             _isExplicitExit = true;
             UnregisterHotkeys();
-            _notificationService.AttachNotifyIcon(null);
-            _notifyIcon?.Dispose();
-            _notifyIcon = null;
+            DisposeTrayIcon();
         }
 
         private void ShowWindow()
@@ -497,17 +742,17 @@ namespace NovaSonics
         {
             if (_hwnd != IntPtr.Zero)
             {
-                UnregisterHotKey(_hwnd, HOTKEY_PREV_DEVICE);
-                UnregisterHotKey(_hwnd, HOTKEY_NEXT_DEVICE);
-                UnregisterHotKey(_hwnd, HOTKEY_VOL_UP);
-                UnregisterHotKey(_hwnd, HOTKEY_VOL_DOWN);
-                UnregisterHotKey(_hwnd, HOTKEY_MUTE);
+                foreach (var (id, _) in HotkeyActionIds)
+                {
+                    UnregisterHotKey(_hwnd, id);
+                }
             }
         }
 
         private void UnregisterHotkeys()
         {
             _configService.GlobalHotkeysEnabledChanged -= OnGlobalHotkeysEnabledChanged;
+            _configService.HotkeyBindingsChanged -= OnHotkeyBindingsChanged;
 
             if (_hwndSource != null)
             {
@@ -538,9 +783,7 @@ namespace NovaSonics
             else
             {
                 UnregisterHotkeys();
-                _notificationService.AttachNotifyIcon(null);
-                _notifyIcon?.Dispose();
-                _notifyIcon = null;
+                DisposeTrayIcon();
                 base.OnClosing(e);
 
                 // App uses ShutdownMode=OnExplicitShutdown; ensure closing the window without tray-minimize exits cleanly

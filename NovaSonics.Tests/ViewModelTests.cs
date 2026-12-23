@@ -26,6 +26,8 @@ public sealed partial class ViewModelTests
         public event EventHandler? ConfigImported;
         public event EventHandler<bool>? UseSameDeviceOnAllChannelsChanged;
         public event EventHandler<bool>? GlobalHotkeysEnabledChanged;
+        public event EventHandler? HotkeyBindingsChanged;
+        public int HotkeyBindingsChangedCount { get; private set; }
 
         public void NotifyUseSameDeviceChanged(bool value)
         {
@@ -37,6 +39,12 @@ public sealed partial class ViewModelTests
         {
             LastNotifiedHotkeysEnabled = value;
             GlobalHotkeysEnabledChanged?.Invoke(this, value);
+        }
+
+        public void NotifyHotkeyBindingsChanged()
+        {
+            HotkeyBindingsChangedCount++;
+            HotkeyBindingsChanged?.Invoke(this, EventArgs.Empty);
         }
 
         public void RaiseConfigImported() => ConfigImported?.Invoke(this, EventArgs.Empty);
@@ -52,6 +60,8 @@ public sealed partial class ViewModelTests
     {
         public HeadsetStatusModel Status { get; } = new();
         public float[]? LastEqBands { get; private set; }
+        public EqualizerTarget LastEqTarget { get; private set; } = EqualizerTarget.Wireless24G;
+        public List<(EqualizerTarget Target, float[] Bands)> EqWrites { get; } = new();
         public int? LastMicVolumeLevel { get; private set; }
         public int CommitCalls { get; private set; }
         public int MicResetCalls { get; private set; }
@@ -88,9 +98,11 @@ public sealed partial class ViewModelTests
         }
         public Task SetVolumeLimiterAsync(bool enabled) => Record("limiter", enabled ? 1 : 0);
 
-        public Task SetEqualizerBandsAsync(float[] bands)
+        public Task SetEqualizerBandsAsync(float[] bands, EqualizerTarget target = EqualizerTarget.Wireless24G)
         {
             LastEqBands = bands.ToArray();
+            LastEqTarget = target;
+            EqWrites.Add((target, bands.ToArray()));
             return Task.CompletedTask;
         }
 
@@ -530,5 +542,157 @@ public sealed partial class ViewModelTests
 
         vm.SelectedTabIndex = 0;
         Assert.Equal(new[] { false, true, false, true }, mixer.SetActiveCalls);
+    }
+
+    [Fact]
+    public void EqualizerViewModel_PersistsSelectedProfile_CustomPresetCrud_AutoEqAndGen2Targets()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        var notif = new FakeNotificationService();
+
+        // Pre-select Media profile before construction -> must restore WITHOUT writing HID at startup
+        cfg.Config.SelectedEqualizerProfile = "Media";
+        var vm = new EqualizerViewModel(headset, cfg, notif);
+        Assert.Equal("Media", vm.SelectedProfile);
+        Assert.Empty(headset.EqWrites);
+
+        // Switching profile persists SelectedEqualizerProfile
+        vm.SelectProfile("Voice");
+        Assert.Equal("Voice", cfg.Config.SelectedEqualizerProfile);
+        Assert.Single(headset.EqWrites);
+        Assert.Equal(EqualizerTarget.Wireless24G, headset.LastEqTarget);
+
+        // Save named custom preset & guard built-in/blank names
+        Assert.False(vm.SaveCustomPreset("Flat", out string builtInErr));
+        Assert.NotEmpty(builtInErr);
+        Assert.False(vm.SaveCustomPreset("   ", out _));
+
+        vm.Bands[0].GainDb = 4.5f;
+        vm.Bands[5].GainDb = -2.0f;
+        Assert.True(vm.SaveCustomPreset("Competitive Footsteps", out string saveErr));
+        Assert.Equal(string.Empty, saveErr);
+        Assert.Contains("Competitive Footsteps", vm.AvailablePresets);
+        Assert.Equal("Competitive Footsteps", vm.SelectedPreset);
+        Assert.True(vm.CanDeleteSelectedPreset);
+        Assert.True(cfg.Config.CustomEqualizerPresets.ContainsKey("Competitive Footsteps"));
+
+        // Built-in preset cannot be deleted
+        vm.SelectedPreset = "Flat";
+        Assert.False(vm.CanDeleteSelectedPreset);
+        Assert.False(vm.DeleteSelectedPresetCommand.CanExecute(null));
+
+        // Recall custom preset restores saved bands and enables Delete
+        vm.SelectedPreset = "Competitive Footsteps";
+        Assert.Equal(4.5f, vm.Bands[0].GainDb);
+        Assert.Equal(-2.0f, vm.Bands[5].GainDb);
+        Assert.True(vm.CanDeleteSelectedPreset);
+
+        vm.DeleteSelectedPresetCommand.Execute(null);
+        Assert.DoesNotContain("Competitive Footsteps", vm.AvailablePresets);
+        Assert.False(cfg.Config.CustomEqualizerPresets.ContainsKey("Competitive Footsteps"));
+        Assert.Equal("Custom", vm.SelectedPreset);
+
+        // AutoEQ import captures Undo and applies parsed curve
+        string autoEqPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "NovaSonics_AutoEq_" + System.IO.Path.GetRandomFileName() + ".txt");
+        try
+        {
+            System.IO.File.WriteAllText(autoEqPath, "GraphicEQ: 31 3.0; 1000 -2.5; 16000 1.5");
+            Assert.True(vm.ImportAutoEqFromFile(autoEqPath));
+            Assert.Equal(3.0f, vm.Bands[0].GainDb);
+            Assert.Equal(-2.5f, vm.Bands[5].GainDb);
+            Assert.Equal(1.5f, vm.Bands[9].GainDb);
+            Assert.True(vm.CanUndo);
+
+            vm.UndoCommand.Execute(null);
+            Assert.Equal(4.5f, vm.Bands[0].GainDb);
+
+            System.IO.File.WriteAllText(autoEqPath, "garbage");
+            Assert.False(vm.ImportAutoEqFromFile(autoEqPath));
+            Assert.Contains("Unsupported", vm.StatusMessage);
+            Assert.Equal(4.5f, vm.Bands[0].GainDb);
+        }
+        finally
+        {
+            try { System.IO.File.Delete(autoEqPath); } catch { }
+        }
+
+        // Gen 2 BT & Mic targets are gated on IsGen2PeqSupported
+        vm.SelectTarget("Bluetooth");
+        Assert.Equal(EqualizerTarget.Wireless24G, vm.SelectedTarget);
+
+        headset.Status.IsGen2PeqSupported = true;
+        vm.SelectTarget("Bluetooth");
+        Assert.Equal(EqualizerTarget.Bluetooth, vm.SelectedTarget);
+        vm.Bands[1].GainDb = 5.0f;
+        Assert.Equal(EqualizerTarget.Bluetooth, headset.LastEqTarget);
+        Assert.Equal(5.0f, cfg.Config.TargetEqualizerBands["Bluetooth"][1]);
+
+        vm.SelectTarget("Mic");
+        Assert.Equal(EqualizerTarget.Microphone, vm.SelectedTarget);
+        vm.Bands[4].GainDb = 2.5f;
+        Assert.Equal(EqualizerTarget.Microphone, headset.LastEqTarget);
+        Assert.Equal(2.5f, cfg.Config.TargetEqualizerBands["Mic"][4]);
+
+        // Losing Gen 2 support cleanly falls back to 2.4 GHz
+        headset.Status.IsGen2PeqSupported = false;
+        Assert.Equal(EqualizerTarget.Wireless24G, vm.SelectedTarget);
+    }
+
+    [Fact]
+    public void HardwareViewModel_CustomHotkeys_ValidateDuplicatesClearResetAndPerActionConflicts()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        var notif = new FakeNotificationService();
+        var updater = new FakeUpdateService();
+        var startup = new FakeStartupService();
+
+        var vm = new HardwareViewModel(headset, cfg, notif, updater, startup);
+
+        Assert.Equal(6, vm.HotkeyItems.Count);
+        var micItem = vm.HotkeyItems.Single(h => h.ActionKey == HotkeyActions.ToggleMicMute);
+        var masterItem = vm.HotkeyItems.Single(h => h.ActionKey == HotkeyActions.ToggleMasterMute);
+        Assert.Equal("Ctrl+Alt+Shift+M", micItem.DisplayBinding);
+
+        // Must require at least one modifier
+        Assert.False(vm.TryAssignHotkey(micItem, 0, 0x4B));
+        Assert.NotEmpty(vm.HotkeyEditError);
+
+        // Must prevent duplicate assignment inside NovaSonics
+        Assert.False(vm.TryAssignHotkey(micItem, masterItem.Binding.Modifiers, masterItem.Binding.VirtualKey));
+        Assert.Contains("already assigned", vm.HotkeyEditError);
+
+        // Valid unique chord persists & notifies MainWindow
+        Assert.True(vm.TryAssignHotkey(micItem, HotkeyBinding.ModControl | HotkeyBinding.ModShift, 0x4B)); // Ctrl+Shift+K
+        Assert.Equal("Ctrl+Shift+K", micItem.DisplayBinding);
+        Assert.Equal("Ctrl+Shift+K", cfg.Config.HotkeyBindings![HotkeyActions.ToggleMicMute].ToDisplayString());
+        Assert.Equal(1, cfg.HotkeyBindingsChangedCount);
+
+        // Clear single action
+        vm.ClearHotkeyCommand.Execute(micItem);
+        Assert.True(micItem.Binding.IsEmpty);
+        Assert.Equal("Not set", micItem.DisplayBinding);
+        Assert.Equal(2, cfg.HotkeyBindingsChangedCount);
+
+        // Per-action OS registration conflict reporting
+        vm.SetHotkeyRegistrationStatus(true, new[] { "Ctrl+Alt+M" }, new Dictionary<string, string>
+        {
+            [HotkeyActions.ToggleMasterMute] = "Ctrl+Alt+M is in use by another app"
+        });
+        Assert.True(masterItem.HasConflict);
+        Assert.False(micItem.HasConflict);
+
+        // Reset defaults restores all 6 defaults and clears conflicts
+        vm.ResetDefaultHotkeysCommand.Execute(null);
+        Assert.Equal("Ctrl+Alt+Shift+M", micItem.DisplayBinding);
+        Assert.False(masterItem.HasConflict);
+        Assert.Equal(3, cfg.HotkeyBindingsChangedCount);
+
+        // RememberVolumePerDevice & ShowHotkeyNotifications toggles persist
+        vm.RememberVolumePerDevice = false;
+        vm.ShowHotkeyNotifications = false;
+        Assert.False(cfg.Config.RememberVolumePerDevice);
+        Assert.False(cfg.Config.ShowHotkeyNotifications);
     }
 }

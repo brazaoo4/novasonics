@@ -16,6 +16,20 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="EqTarget" TargetType="Button" BasedOn="{StaticResource Segment}">
+            <Setter Property="Command" Value="{Binding SelectTargetCommand}"/>
+            <Setter Property="CommandParameter" Value="{Binding Content, RelativeSource={RelativeSource Self}}"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="Padding" Value="11,0"/>
+            <Setter Property="Selector.IsSelected">
+                <Setter.Value>
+                    <MultiBinding Converter="{StaticResource Matches}" Mode="OneWay">
+                        <Binding Path="SelectedTargetLabel" Mode="OneWay"/>
+                        <Binding RelativeSource="{RelativeSource Self}" Path="Content" Mode="OneWay"/>
+                    </MultiBinding>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="Axis" TargetType="TextBlock" BasedOn="{StaticResource Hint}">
             <Setter Property="TextAlignment" Value="Right"/>
             <Setter Property="Margin" Value="0,-9,12,-9"/>
@@ -27,6 +41,15 @@
         <Grid Style="{StaticResource PageHeader}">
             <DockPanel>
                 <TextBlock Text="Equalizer" Style="{StaticResource Title}"/>
+                <Border Style="{StaticResource SegmentGroup}" Margin="18,0,0,0"
+                        Visibility="{Binding DataContext.HeadsetStatus.IsGen2PeqSupported, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource Visible}}"
+                        ToolTip="Select which Gen 2 hardware EQ bank to edit">
+                    <StackPanel Orientation="Horizontal">
+                        <Button Content="2.4 GHz" Style="{StaticResource EqTarget}"/>
+                        <Button Content="Bluetooth" Style="{StaticResource EqTarget}"/>
+                        <Button Content="Mic" Style="{StaticResource EqTarget}"/>
+                    </StackPanel>
+                </Border>
                 <Button Command="{Binding ApplyToHeadsetCommand}" DockPanel.Dock="Right" Margin="16,0,0,0" IsEnabled="{Binding IsSaving, Converter={StaticResource Inverse}}">
                     <Button.Style>
                         <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
@@ -70,7 +93,7 @@
         <Border Grid.Row="1" Style="{StaticResource Card}">
             <DockPanel>
                 <DockPanel DockPanel.Dock="Top">
-                    <Border Style="{StaticResource SegmentGroup}">
+                    <Border Style="{StaticResource SegmentGroup}" Visibility="{Binding IsWireless24GTarget, Converter={StaticResource Visible}}">
                         <StackPanel Orientation="Horizontal">
                             <Button Tag="Game" Content="Game" Style="{StaticResource Profile}"/>
                             <Button Tag="Media" Content="Media" Style="{StaticResource Profile}"/>
@@ -78,16 +101,24 @@
                             <Button Tag="Sliders" Content="Custom" Style="{StaticResource Profile}"/>
                         </StackPanel>
                     </Border>
-                    <ComboBox DockPanel.Dock="Right" AutomationProperties.Name="Equalizer preset" Width="200" Height="39"
+                    <Button DockPanel.Dock="Right" Content="Delete" Padding="12,0" Margin="8,0,0,0" Height="39"
+                            Command="{Binding DeleteSelectedPresetCommand}"
+                            ToolTip="Delete selected custom preset" AutomationProperties.Name="Delete custom preset"/>
+                    <Button DockPanel.Dock="Right" Content="Save…" Padding="12,0" Margin="8,0,0,0" Height="39"
+                            Click="SavePreset_Click"
+                            ToolTip="Save current curve as a named custom preset" AutomationProperties.Name="Save preset"/>
+                    <ComboBox DockPanel.Dock="Right" AutomationProperties.Name="Equalizer preset" Width="188" Height="39"
                               ItemsSource="{Binding AvailablePresets}" SelectedItem="{Binding SelectedPreset, Mode=OneWay}" SelectionChanged="Preset_Changed"/>
-                    <TextBlock Style="{StaticResource Hint}" Text="Preset" HorizontalAlignment="Right" Margin="0,0,12,0"/>
+                    <TextBlock Style="{StaticResource Hint}" Text="Preset" HorizontalAlignment="Right" Margin="0,0,10,0"/>
                 </DockPanel>
                 <DockPanel DockPanel.Dock="Bottom">
                     <Button DockPanel.Dock="Right" Content="Undo" Command="{Binding UndoCommand}" ToolTip="Undo the last EQ change only" AutomationProperties.Name="Undo EQ edit"/>
                     <Button DockPanel.Dock="Right" Content="Reset to flat" Tag="Reset" Margin="0,0,10,0" Click="Reset_Click"
                             ToolTip="Reset EQ, headset microphone DSP and hardware mic gain"/>
+                    <Button DockPanel.Dock="Right" Content="Import AutoEQ…" Tag="Up" Margin="0,0,10,0" Click="ImportAutoEq_Click"
+                            ToolTip="Import a GraphicEQ or EqualizerAPO Filter .txt file (max 256 KB)" AutomationProperties.Name="Import AutoEQ"/>
                     <v:Glyph Kind="Headphones" Foreground="{StaticResource Secondary}" Margin="0,0,8,0"/>
-                    <TextBlock Style="{StaticResource Hint}" Text="One EQ for all sound on your headset."/>
+                    <TextBlock Style="{StaticResource Hint}" Text="{Binding TargetDescription}"/>
                 </DockPanel>
                 <Border Background="#13161B" CornerRadius="12" BorderBrush="{StaticResource Line}" BorderThickness="1" Margin="0,24">
                     <Grid Margin="0,0,16,0">

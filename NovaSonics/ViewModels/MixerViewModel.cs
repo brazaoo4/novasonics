@@ -248,6 +248,7 @@ namespace NovaSonics.ViewModels
             string? prevChatId = SelectedChatDevice?.Id;
 
             string? cfgMasterId, cfgGameId, cfgMediaId, cfgChatId, cfgMicId;
+            string? cfgMasterName, cfgGameName, cfgMediaName, cfgChatName, cfgMicName;
             bool syncAll;
             lock (_configService.SyncRoot)
             {
@@ -257,6 +258,11 @@ namespace NovaSonics.ViewModels
                 cfgMediaId = cfg.MediaDeviceId;
                 cfgChatId = cfg.ChatDeviceId;
                 cfgMicId = cfg.MicDeviceId;
+                cfgMasterName = cfg.MasterDeviceName;
+                cfgGameName = cfg.GameDeviceName;
+                cfgMediaName = cfg.MediaDeviceName;
+                cfgChatName = cfg.ChatDeviceName;
+                cfgMicName = cfg.MicDeviceName;
                 syncAll = cfg.UseSameDeviceOnAllChannels;
             }
 
@@ -275,17 +281,24 @@ namespace NovaSonics.ViewModels
                 var liveMaster = confirmedDefault == null ? ActivePlaybackDevices.FirstOrDefault(d => d.IsDefault) : null;
                 liveMaster ??= Find(ActivePlaybackDevices, current?.Id) ?? current;
                 var targetMaster = liveMaster
-                    ?? Find(ActivePlaybackDevices, cfgMasterId)
+                    ?? DeviceSwitchService.ResolveEndpointWithFallback(ActivePlaybackDevices, cfgMasterId, cfgMasterName, out _)
                     ?? ActivePlaybackDevices.FirstOrDefault();
 
-                AudioDeviceModel? ChannelOutput(string? id) => syncAll ? targetMaster : Find(ActivePlaybackDevices, id) ?? targetMaster;
-                var targetGame = ChannelOutput(cfgGameId);
-                var targetMedia = ChannelOutput(cfgMediaId);
-                var targetChat = ChannelOutput(cfgChatId);
+                AudioDeviceModel? ChannelOutput(string? id, string? savedName, out bool healed)
+                {
+                    healed = false;
+                    if (syncAll) return targetMaster;
+                    return DeviceSwitchService.ResolveEndpointWithFallback(ActivePlaybackDevices, id, savedName, out healed) ?? targetMaster;
+                }
 
+                var targetGame = ChannelOutput(cfgGameId, cfgGameName, out bool healedGame);
+                var targetMedia = ChannelOutput(cfgMediaId, cfgMediaName, out bool healedMedia);
+                var targetChat = ChannelOutput(cfgChatId, cfgChatName, out bool healedChat);
+
+                bool healedMic = false;
                 var targetMic = CaptureDevices.FirstOrDefault(d => d.IsDefault)
                     ?? Find(CaptureDevices, _deviceService.CurrentDefaultCaptureDevice?.Id)
-                    ?? Find(CaptureDevices, cfgMicId)
+                    ?? DeviceSwitchService.ResolveEndpointWithFallback(CaptureDevices, cfgMicId, cfgMicName, out healedMic)
                     ?? CaptureDevices.FirstOrDefault();
 
                 bool devicesChanged = !_lastBoundLinkMode.HasValue ||
@@ -293,6 +306,11 @@ namespace NovaSonics.ViewModels
                     !string.Equals(prevGameId, targetGame?.Id, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(prevMediaId, targetMedia?.Id, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(prevChatId, targetChat?.Id, StringComparison.OrdinalIgnoreCase);
+
+                bool masterSwitched = !imported &&
+                    !string.IsNullOrEmpty(prevMasterId) &&
+                    targetMaster != null &&
+                    !string.Equals(prevMasterId, targetMaster.Id, StringComparison.OrdinalIgnoreCase);
 
 #pragma warning disable MVVMTK0034
                 _selectedMasterDevice = targetMaster;
@@ -311,9 +329,14 @@ namespace NovaSonics.ViewModels
                 OnPropertyChanged(nameof(SelectedMicDevice));
 #pragma warning restore MVVMTK0034
 
+                bool healedAny = false;
+                float? recalledMasterVolume = null;
                 lock (_configService.SyncRoot)
                 {
                     var cfg = _configService.Config;
+                    static string? Norm(AudioDeviceModel? dev) =>
+                        dev == null || string.IsNullOrWhiteSpace(dev.Name) ? null : DeviceSwitchService.NormalizeDeviceName(dev.Name);
+
                     // SetAppChannel and the session worker read the stored
                     // Master ID. Align it with Windows when loading a backup
                     // or starting up, without switching or rewriting split IDs.
@@ -321,19 +344,87 @@ namespace NovaSonics.ViewModels
                         && cfg.MasterDeviceId == cfgMasterId)
                     {
                         cfg.MasterDeviceId = liveMaster.Id;
+                        cfg.MasterDeviceName = Norm(liveMaster) ?? cfg.MasterDeviceName;
                         if (syncAll)
+                        {
                             cfg.GameDeviceId = cfg.MediaDeviceId = cfg.ChatDeviceId = liveMaster.Id;
+                            cfg.GameDeviceName = cfg.MediaDeviceName = cfg.ChatDeviceName = cfg.MasterDeviceName;
+                        }
                     }
                     else if (SelectedMasterDevice != null && string.IsNullOrEmpty(cfg.MasterDeviceId))
+                    {
                         cfg.MasterDeviceId = SelectedMasterDevice.Id;
-                    if (SelectedGameDevice != null && string.IsNullOrEmpty(cfg.GameDeviceId))
+                        cfg.MasterDeviceName = Norm(SelectedMasterDevice);
+                    }
+
+                    if (SelectedGameDevice != null && (string.IsNullOrEmpty(cfg.GameDeviceId) || healedGame))
+                    {
                         cfg.GameDeviceId = SelectedGameDevice.Id;
-                    if (SelectedMediaDevice != null && string.IsNullOrEmpty(cfg.MediaDeviceId))
+                        cfg.GameDeviceName = Norm(SelectedGameDevice);
+                        if (healedGame) healedAny = true;
+                    }
+                    else if (SelectedGameDevice != null && string.IsNullOrEmpty(cfg.GameDeviceName))
+                    {
+                        cfg.GameDeviceName = Norm(SelectedGameDevice);
+                    }
+
+                    if (SelectedMediaDevice != null && (string.IsNullOrEmpty(cfg.MediaDeviceId) || healedMedia))
+                    {
                         cfg.MediaDeviceId = SelectedMediaDevice.Id;
-                    if (SelectedChatDevice != null && string.IsNullOrEmpty(cfg.ChatDeviceId))
+                        cfg.MediaDeviceName = Norm(SelectedMediaDevice);
+                        if (healedMedia) healedAny = true;
+                    }
+                    else if (SelectedMediaDevice != null && string.IsNullOrEmpty(cfg.MediaDeviceName))
+                    {
+                        cfg.MediaDeviceName = Norm(SelectedMediaDevice);
+                    }
+
+                    if (SelectedChatDevice != null && (string.IsNullOrEmpty(cfg.ChatDeviceId) || healedChat))
+                    {
                         cfg.ChatDeviceId = SelectedChatDevice.Id;
-                    if (SelectedMicDevice != null && string.IsNullOrEmpty(cfg.MicDeviceId))
+                        cfg.ChatDeviceName = Norm(SelectedChatDevice);
+                        if (healedChat) healedAny = true;
+                    }
+                    else if (SelectedChatDevice != null && string.IsNullOrEmpty(cfg.ChatDeviceName))
+                    {
+                        cfg.ChatDeviceName = Norm(SelectedChatDevice);
+                    }
+
+                    if (SelectedMicDevice != null && (string.IsNullOrEmpty(cfg.MicDeviceId) || healedMic))
+                    {
                         cfg.MicDeviceId = SelectedMicDevice.Id;
+                        cfg.MicDeviceName = Norm(SelectedMicDevice);
+                        if (healedMic) healedAny = true;
+                    }
+                    else if (SelectedMicDevice != null && string.IsNullOrEmpty(cfg.MicDeviceName))
+                    {
+                        cfg.MicDeviceName = Norm(SelectedMicDevice);
+                    }
+
+                    if (masterSwitched && targetMaster != null && cfg.TryGetRememberedDeviceVolume(targetMaster.Name, out float remembered))
+                    {
+                        recalledMasterVolume = remembered;
+                        cfg.MasterVolume = remembered;
+                    }
+                }
+
+                if (recalledMasterVolume.HasValue)
+                {
+                    _isExternalUpdate = true;
+                    try
+                    {
+                        MasterVolume = recalledMasterVolume.Value;
+                        _mixerService.MasterVolume = recalledMasterVolume.Value;
+                    }
+                    finally
+                    {
+                        _isExternalUpdate = false;
+                    }
+                }
+
+                if (healedAny)
+                {
+                    QueueSave();
                 }
 
                 // A backup can change app assignments without moving any of
@@ -455,15 +546,18 @@ namespace NovaSonics.ViewModels
                     // A linked config may have been imported with old split IDs.
                     // Start an explicit split from what the pickers actually show.
                     cfg.GameDeviceId = cfg.MediaDeviceId = cfg.ChatDeviceId = SelectedMasterDevice.Id;
+                    string normMaster = DeviceSwitchService.NormalizeDeviceName(SelectedMasterDevice.Name);
+                    cfg.GameDeviceName = cfg.MediaDeviceName = cfg.ChatDeviceName = string.IsNullOrEmpty(normMaster) ? null : normMaster;
                     currentSaved = SelectedMasterDevice.Id;
                 }
                 if (string.Equals(currentSaved, value.Id, StringComparison.OrdinalIgnoreCase)) return;
 
+                string? normalizedValName = string.IsNullOrWhiteSpace(value.Name) ? null : DeviceSwitchService.NormalizeDeviceName(value.Name);
                 switch (channel)
                 {
-                    case AppChannel.Game: cfg.GameDeviceId = value.Id; break;
-                    case AppChannel.Media: cfg.MediaDeviceId = value.Id; break;
-                    case AppChannel.Chat: cfg.ChatDeviceId = value.Id; break;
+                    case AppChannel.Game: cfg.GameDeviceId = value.Id; cfg.GameDeviceName = normalizedValName; break;
+                    case AppChannel.Media: cfg.MediaDeviceId = value.Id; cfg.MediaDeviceName = normalizedValName; break;
+                    case AppChannel.Chat: cfg.ChatDeviceId = value.Id; cfg.ChatDeviceName = normalizedValName; break;
                 }
 
                 string? masterId = SelectedMasterDevice?.Id ?? cfg.MasterDeviceId;
@@ -530,12 +624,16 @@ namespace NovaSonics.ViewModels
             // A saved preference may already name this input even though the
             // live input differs. Only an explicit change invokes this setter.
             string micId = value.Id;
+            string? micName = string.IsNullOrWhiteSpace(value.Name) ? null : DeviceSwitchService.NormalizeDeviceName(value.Name);
             string? previousMicId;
+            string? previousMicName;
             SwitchError = string.Empty;
             lock (_configService.SyncRoot)
             {
                 previousMicId = _configService.Config.MicDeviceId;
+                previousMicName = _configService.Config.MicDeviceName;
                 _configService.Config.MicDeviceId = micId;
+                _configService.Config.MicDeviceName = micName;
             }
             QueueSave();
 
@@ -554,7 +652,9 @@ namespace NovaSonics.ViewModels
                     {
                         if (string.Equals(_configService.Config.MicDeviceId, micId, StringComparison.OrdinalIgnoreCase))
                         {
-                            _configService.Config.MicDeviceId = _deviceService.CurrentDefaultCaptureDevice?.Id ?? previousMicId;
+                            var liveCap = _deviceService.CurrentDefaultCaptureDevice;
+                            _configService.Config.MicDeviceId = liveCap?.Id ?? previousMicId;
+                            _configService.Config.MicDeviceName = liveCap != null ? DeviceSwitchService.NormalizeDeviceName(liveCap.Name) : previousMicName;
                         }
                     }
                     _deviceService.RefreshDevices();
@@ -640,7 +740,15 @@ namespace NovaSonics.ViewModels
         {
             if (_isExternalUpdate) return;
             _mixerService.MasterVolume = value;
-            lock (_configService.SyncRoot) { _configService.Config.MasterVolume = value; }
+            string? activeName = !IsSwitchingMaster ? SelectedMasterDevice?.Name : null;
+            lock (_configService.SyncRoot)
+            {
+                _configService.Config.MasterVolume = value;
+                if (!string.IsNullOrWhiteSpace(activeName))
+                {
+                    _configService.Config.SetRememberedDeviceVolume(activeName, value);
+                }
+            }
             QueueSave();
         }
 

@@ -166,4 +166,86 @@ public sealed class ConfigAndValidationTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void ValidateAndSanitize_SanitizesPresetsPerDeviceVolumesAndHotkeys_AndMigratesLegacyJson()
+    {
+        var cfg = new NovaSonicsConfig
+        {
+            SelectedEqualizerProfile = "media",
+            CustomEqualizerPresets = new()
+            {
+                ["My FPS"] = new float[] { 12f, -15f, float.NaN, 0f, 0f, 0f, 0f, 0f, 0f, 2.5f },
+                ["Flat"] = new float[10], // built-in name must be rejected
+                ["Broken"] = new float[] { 1f, 2f }
+            },
+            TargetEqualizerBands = new()
+            {
+                ["Bluetooth"] = new float[] { 15f, -15f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f },
+                ["Bad"] = new float[] { 1f }
+            },
+            DeviceMasterVolumes = new()
+            {
+                ["Headphones (2- Arctis Nova 7)"] = 1.4f,
+                ["Speakers (Realtek)"] = -0.3f,
+                ["   "] = 0.5f
+            },
+            GameDeviceName = "  Headphones (3- Arctis Nova 7) ",
+            HotkeyBindings = new()
+            {
+                [HotkeyActions.PreviousDevice] = new HotkeyBinding { Modifiers = 0, VirtualKey = 0x26 }, // no modifier -> cleared
+                [HotkeyActions.NextDevice] = new HotkeyBinding { Modifiers = HotkeyBinding.ModControl, VirtualKey = 0x4E }, // valid Ctrl+N
+                [HotkeyActions.VolumeUp] = new HotkeyBinding { Modifiers = HotkeyBinding.ModControl, VirtualKey = 0x4E }, // duplicate -> cleared
+                [HotkeyActions.ToggleMasterMute] = new HotkeyBinding { Modifiers = 0, VirtualKey = 0 } // explicitly cleared
+                // VolumeDown & ToggleMicMute missing -> migrated to defaults!
+            }
+        };
+
+        cfg.ValidateAndSanitize();
+
+        Assert.Equal("Media", cfg.SelectedEqualizerProfile);
+        Assert.Single(cfg.CustomEqualizerPresets);
+        Assert.True(cfg.CustomEqualizerPresets.ContainsKey("My FPS"));
+        Assert.Equal(10f, cfg.CustomEqualizerPresets["My FPS"][0]);
+        Assert.Equal(-10f, cfg.CustomEqualizerPresets["My FPS"][1]);
+        Assert.Equal(0f, cfg.CustomEqualizerPresets["My FPS"][2]);
+
+        Assert.Single(cfg.TargetEqualizerBands);
+        Assert.Equal(10f, cfg.TargetEqualizerBands["Bluetooth"][0]);
+        Assert.Equal(-10f, cfg.TargetEqualizerBands["Bluetooth"][1]);
+
+        Assert.True(cfg.TryGetRememberedDeviceVolume("Headphones (Arctis Nova 7)", out float novaVol));
+        Assert.Equal(1.0f, novaVol);
+        Assert.True(cfg.TryGetRememberedDeviceVolume("Speakers (Realtek)", out float spkVol));
+        Assert.Equal(0.0f, spkVol);
+        Assert.Equal("Headphones (Arctis Nova 7)", cfg.GameDeviceName);
+
+        Assert.NotNull(cfg.HotkeyBindings);
+        Assert.Equal(6, cfg.HotkeyBindings!.Count);
+        Assert.True(cfg.HotkeyBindings[HotkeyActions.PreviousDevice].IsEmpty);
+        Assert.Equal("Ctrl+N", cfg.HotkeyBindings[HotkeyActions.NextDevice].ToDisplayString());
+        Assert.True(cfg.HotkeyBindings[HotkeyActions.VolumeUp].IsEmpty);
+        Assert.Equal("Ctrl+Alt+Minus", cfg.HotkeyBindings[HotkeyActions.VolumeDown].ToDisplayString());
+        Assert.True(cfg.HotkeyBindings[HotkeyActions.ToggleMasterMute].IsEmpty);
+        Assert.Equal("Ctrl+Alt+Shift+M", cfg.HotkeyBindings[HotkeyActions.ToggleMicMute].ToDisplayString());
+
+        // Legacy JSON backup without any new properties deserializes cleanly with defaults
+        string tempDir = Path.Combine(Path.GetTempPath(), "NovaSonics_Legacy_" + Path.GetRandomFileName());
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            File.WriteAllText(Path.Combine(tempDir, "config.json"), """{"MasterVolume":0.55,"EqualizerPreset":"Flat","UseSameDeviceOnAllChannels":false}""");
+            using var svc = new ConfigService(tempDir);
+            Assert.Equal(0.55f, svc.Config.MasterVolume, 3);
+            Assert.False(svc.Config.UseSameDeviceOnAllChannels);
+            Assert.Equal("Game", svc.Config.SelectedEqualizerProfile);
+            Assert.True(svc.Config.RememberVolumePerDevice);
+            Assert.True(svc.Config.ShowHotkeyNotifications);
+            Assert.Equal("Ctrl+Alt+Shift+M", svc.Config.HotkeyBindings![HotkeyActions.ToggleMicMute].ToDisplayString());
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

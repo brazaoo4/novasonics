@@ -342,6 +342,30 @@ namespace NovaSonics.ViewModels
             Task.Run(() => _deviceService.SwitchPreviousDevice());
         }
 
+        internal void SwitchNextDeviceFromHotkey(bool showNotification)
+        {
+            Task.Run(() =>
+            {
+                if (_deviceService.SwitchNextDevice() && showNotification)
+                {
+                    string name = _deviceService.CurrentDefaultDevice?.Name ?? "next output";
+                    _notificationService?.ShowCustomToast("Audio Output", $"Switched to {name}.");
+                }
+            });
+        }
+
+        internal void SwitchPreviousDeviceFromHotkey(bool showNotification)
+        {
+            Task.Run(() =>
+            {
+                if (_deviceService.SwitchPreviousDevice() && showNotification)
+                {
+                    string name = _deviceService.CurrentDefaultDevice?.Name ?? "previous output";
+                    _notificationService?.ShowCustomToast("Audio Output", $"Switched to {name}.");
+                }
+            });
+        }
+
         private void SavePriorityList()
         {
             SyncPriorityOrdersAcrossCollections();
@@ -437,10 +461,20 @@ namespace NovaSonics.ViewModels
                 if (value && _deviceService.CurrentDefaultDevice != null)
                 {
                     string defId = _deviceService.CurrentDefaultDevice.Id;
+                    string? defName = string.IsNullOrWhiteSpace(_deviceService.CurrentDefaultDevice.Name)
+                        ? null
+                        : DeviceSwitchService.NormalizeDeviceName(_deviceService.CurrentDefaultDevice.Name);
                     _configService.Config.MasterDeviceId = defId;
                     _configService.Config.GameDeviceId = defId;
                     _configService.Config.MediaDeviceId = defId;
                     _configService.Config.ChatDeviceId = defId;
+                    if (!string.IsNullOrEmpty(defName))
+                    {
+                        _configService.Config.MasterDeviceName = defName;
+                        _configService.Config.GameDeviceName = defName;
+                        _configService.Config.MediaDeviceName = defName;
+                        _configService.Config.ChatDeviceName = defName;
+                    }
                 }
             }
             if (value)

@@ -11,9 +11,11 @@ namespace NovaSonics.Services
         event EventHandler? ConfigImported;
         event EventHandler<bool>? UseSameDeviceOnAllChannelsChanged;
         event EventHandler<bool>? GlobalHotkeysEnabledChanged;
+        event EventHandler? HotkeyBindingsChanged;
 
         void NotifyUseSameDeviceChanged(bool value);
         void NotifyGlobalHotkeysEnabledChanged(bool value);
+        void NotifyHotkeyBindingsChanged();
         void Load();
         void Save();
         void SaveImmediate();

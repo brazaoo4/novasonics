@@ -159,6 +159,15 @@
                                         </ItemsControl>
                                         <Button Grid.Row="2" x:Name="Empty" Style="{StaticResource QuietButton}" FontSize="12.5"
                                                 Content="Drop or add an app" Click="Assign_Click" Visibility="Collapsed"/>
+                                        <Border x:Name="HardwareMicMuteBadge" Grid.Row="2" VerticalAlignment="Top" Margin="0,6,0,0"
+                                                Padding="9,6" CornerRadius="8" Background="#36281A" BorderBrush="#8A6335" BorderThickness="1"
+                                                Visibility="Collapsed"
+                                                ToolTip="Physical microphone mute button on your headset is active (separate from Windows mute).">
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                                <v:Glyph Kind="MicOff" Width="14" Height="14" Foreground="{StaticResource Media}" Margin="0,0,6,0"/>
+                                                <TextBlock Text="Headset muted" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Media}" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Border>
                                     </Grid>
                                 </Border>
                             </Grid>
@@ -208,6 +217,14 @@
                                 <MultiTrigger.Conditions><Condition Property="Tag" Value="Mic"/><Condition Property="Muted" Value="True"/></MultiTrigger.Conditions>
                                 <Setter TargetName="Mute" Property="Tag" Value="MicOff"/>
                             </MultiTrigger>
+                            <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                    <Condition Binding="{Binding Tag, RelativeSource={RelativeSource Self}}" Value="Mic"/>
+                                    <Condition Binding="{Binding DataContext.HeadsetStatus.IsHeadsetOnline, RelativeSource={RelativeSource AncestorType=Window}}" Value="True"/>
+                                    <Condition Binding="{Binding DataContext.HeadsetStatus.IsHardwareMicMuted, RelativeSource={RelativeSource AncestorType=Window}}" Value="True"/>
+                                </MultiDataTrigger.Conditions>
+                                <Setter TargetName="HardwareMicMuteBadge" Property="Visibility" Value="Visible"/>
+                            </MultiDataTrigger>
                             <DataTrigger Binding="{Binding IsTight, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
                                 <Setter TargetName="StripHeader" Property="Margin" Value="0,12,0,0"/>
                                 <Setter TargetName="Badge" Property="Width" Value="23"/>

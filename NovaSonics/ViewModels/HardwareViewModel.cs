@@ -11,6 +11,39 @@ using NovaSonics.Services;
 
 namespace NovaSonics.ViewModels
 {
+    public partial class HotkeyItemViewModel : ObservableObject
+    {
+        public string ActionKey { get; }
+        public string DisplayName { get; }
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayBinding))]
+        [NotifyPropertyChangedFor(nameof(ButtonText))]
+        [NotifyPropertyChangedFor(nameof(CanClear))]
+        private HotkeyBinding _binding;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(ButtonText))]
+        private bool _isCapturing;
+
+        [ObservableProperty]
+        private bool _hasConflict;
+
+        [ObservableProperty]
+        private string _conflictMessage = string.Empty;
+
+        public string DisplayBinding => Binding.ToDisplayString();
+        public string ButtonText => IsCapturing ? "Press keys…" : DisplayBinding;
+        public bool CanClear => !Binding.IsEmpty;
+
+        public HotkeyItemViewModel(string actionKey, HotkeyBinding binding)
+        {
+            ActionKey = actionKey;
+            DisplayName = HotkeyActions.GetDisplayName(actionKey);
+            _binding = binding.Clone();
+        }
+    }
+
     public partial class HardwareViewModel : ObservableObject
     {
         private readonly IHeadsetService _headsetService;
@@ -20,6 +53,7 @@ namespace NovaSonics.ViewModels
         private readonly IStartupService _startupService;
         private UpdateInfoModel? _latestUpdateInfo;
         private bool _isSyncingFromDevice;
+        private bool _isReloadingConfig;
 
         [ObservableProperty]
         private string _section = "Headset";
@@ -52,13 +86,30 @@ namespace NovaSonics.ViewModels
         private bool _launchAtStartup;
 
         [ObservableProperty]
+        private bool _rememberVolumePerDevice;
+
+        [ObservableProperty]
         private bool _globalHotkeysEnabled;
 
         [ObservableProperty]
-        private string _hotkeyStatusText = "Global hotkeys active (Ctrl+Alt+Up/Down/+/-/M)";
+        private bool _showHotkeyNotifications;
+
+        [ObservableProperty]
+        private string _hotkeyStatusText = "Global shortcuts active";
 
         [ObservableProperty]
         private bool _hasHotkeyConflict;
+
+        [ObservableProperty]
+        private string _hotkeyEditError = string.Empty;
+
+        public ObservableCollection<HotkeyItemViewModel> HotkeyItems { get; } = new();
+
+        public string PreviousDeviceHotkeyText =>
+            HotkeyItems.FirstOrDefault(h => h.ActionKey == HotkeyActions.PreviousDevice)?.DisplayBinding ?? "Ctrl+Alt+Up";
+
+        public string NextDeviceHotkeyText =>
+            HotkeyItems.FirstOrDefault(h => h.ActionKey == HotkeyActions.NextDevice)?.DisplayBinding ?? "Ctrl+Alt+Down";
 
         [ObservableProperty]
         private string _updateStatusText = string.Empty;
@@ -106,9 +157,11 @@ namespace NovaSonics.ViewModels
             _ = DelayedSilentUpdateCheckAsync();
 
             bool? configuredStartup;
+            Dictionary<string, HotkeyBinding> initialHotkeys;
             lock (_configService.SyncRoot)
             {
                 var cfg = _configService.Config;
+                cfg.ValidateAndSanitize();
                 _batteryAlertThreshold = cfg.BatteryAlertThreshold;
                 _sidetoneLevel = cfg.SidetoneLevel;
                 EnsureSleepTimerOptionExists(cfg.InactiveTimerMinutes);
@@ -117,14 +170,24 @@ namespace NovaSonics.ViewModels
                 _hardwareMicVolume = cfg.HardwareMicVolume;
                 _volumeLimiterEnabled = cfg.VolumeLimiterEnabled;
                 _startMinimizedToTray = cfg.StartMinimizedToTray;
+                _rememberVolumePerDevice = cfg.RememberVolumePerDevice;
                 configuredStartup = cfg.LaunchAtStartup;
                 _globalHotkeysEnabled = cfg.GlobalHotkeysEnabled;
-                if (!_globalHotkeysEnabled)
-                {
-                    _hotkeyStatusText = "Global hotkeys disabled";
-                }
+                _showHotkeyNotifications = cfg.ShowHotkeyNotifications;
+                initialHotkeys = CloneHotkeys(cfg.HotkeyBindings);
             }
             _launchAtStartup = configuredStartup ?? _startupService.IsEnabled();
+
+            LoadHotkeyItems(initialHotkeys);
+            if (!_globalHotkeysEnabled)
+            {
+                _hotkeyStatusText = "Global hotkeys disabled";
+            }
+            else
+            {
+                int active = HotkeyItems.Count(h => !h.Binding.IsEmpty);
+                _hotkeyStatusText = $"All {active} global hotkeys active";
+            }
 
             _headsetService.SettingsSyncedFromDevice += (s, e) =>
             {
@@ -138,6 +201,197 @@ namespace NovaSonics.ViewModels
                     SyncSettingsFromHeadsetStatus();
                 }
             };
+        }
+
+        private static Dictionary<string, HotkeyBinding> CloneHotkeys(Dictionary<string, HotkeyBinding>? source)
+        {
+            var defaults = HotkeyActions.CreateDefaults();
+            var result = new Dictionary<string, HotkeyBinding>(StringComparer.OrdinalIgnoreCase);
+            foreach (var action in HotkeyActions.OrderedKeys)
+            {
+                if (source != null && source.TryGetValue(action, out var b) && b != null)
+                {
+                    result[action] = b.Clone();
+                }
+                else
+                {
+                    result[action] = defaults[action].Clone();
+                }
+            }
+            return result;
+        }
+
+        private void LoadHotkeyItems(Dictionary<string, HotkeyBinding> bindings)
+        {
+            if (HotkeyItems.Count == 0)
+            {
+                foreach (var action in HotkeyActions.OrderedKeys)
+                {
+                    var binding = bindings.TryGetValue(action, out var b) ? b : new HotkeyBinding();
+                    HotkeyItems.Add(new HotkeyItemViewModel(action, binding));
+                }
+            }
+            else
+            {
+                foreach (var item in HotkeyItems)
+                {
+                    if (bindings.TryGetValue(item.ActionKey, out var b))
+                    {
+                        item.Binding = b.Clone();
+                    }
+                    item.IsCapturing = false;
+                }
+            }
+
+            OnPropertyChanged(nameof(PreviousDeviceHotkeyText));
+            OnPropertyChanged(nameof(NextDeviceHotkeyText));
+        }
+
+        public void BeginCaptureHotkey(HotkeyItemViewModel item)
+        {
+            if (item == null) return;
+            HotkeyEditError = string.Empty;
+            foreach (var other in HotkeyItems)
+            {
+                other.IsCapturing = ReferenceEquals(other, item);
+            }
+        }
+
+        public void CancelCaptureHotkey()
+        {
+            foreach (var item in HotkeyItems)
+            {
+                item.IsCapturing = false;
+            }
+        }
+
+        public bool TryAssignHotkey(HotkeyItemViewModel item, uint modifiers, uint virtualKey)
+        {
+            if (item == null) return false;
+            uint cleanMods = modifiers & HotkeyBinding.ModMask;
+
+            if (virtualKey == 0 || HotkeyBinding.IsModifierVirtualKey(virtualKey))
+            {
+                return false;
+            }
+
+            if (cleanMods == 0)
+            {
+                HotkeyEditError = "Include at least one modifier key (Ctrl, Alt, Shift, or Win).";
+                return false;
+            }
+
+            var candidate = new HotkeyBinding { Modifiers = cleanMods, VirtualKey = virtualKey };
+            var duplicate = HotkeyItems.FirstOrDefault(other => !ReferenceEquals(other, item) && other.Binding.Matches(candidate));
+            if (duplicate != null)
+            {
+                HotkeyEditError = $"{candidate.ToDisplayString()} is already assigned to {duplicate.DisplayName}.";
+                return false;
+            }
+
+            HotkeyEditError = string.Empty;
+            item.Binding = candidate;
+            item.IsCapturing = false;
+            item.HasConflict = false;
+            item.ConflictMessage = string.Empty;
+
+            PersistAndNotifyHotkeys();
+            return true;
+        }
+
+        [RelayCommand]
+        public void ClearHotkey(HotkeyItemViewModel? item)
+        {
+            if (item == null) return;
+            HotkeyEditError = string.Empty;
+            item.IsCapturing = false;
+            item.Binding = new HotkeyBinding();
+            item.HasConflict = false;
+            item.ConflictMessage = string.Empty;
+
+            PersistAndNotifyHotkeys();
+        }
+
+        [RelayCommand]
+        public void ResetDefaultHotkeys()
+        {
+            HotkeyEditError = string.Empty;
+            var defaults = HotkeyActions.CreateDefaults();
+            LoadHotkeyItems(defaults);
+            foreach (var item in HotkeyItems)
+            {
+                item.HasConflict = false;
+                item.ConflictMessage = string.Empty;
+            }
+
+            PersistAndNotifyHotkeys();
+        }
+
+        private void PersistAndNotifyHotkeys()
+        {
+            lock (_configService.SyncRoot)
+            {
+                var map = new Dictionary<string, HotkeyBinding>(StringComparer.OrdinalIgnoreCase);
+                foreach (var item in HotkeyItems)
+                {
+                    map[item.ActionKey] = item.Binding.Clone();
+                }
+                _configService.Config.HotkeyBindings = map;
+            }
+            _configService.Save();
+            OnPropertyChanged(nameof(PreviousDeviceHotkeyText));
+            OnPropertyChanged(nameof(NextDeviceHotkeyText));
+            _configService.NotifyHotkeyBindingsChanged();
+        }
+
+        public void ReloadFromConfig()
+        {
+            int batt, sidetone, inactive, led, micVol;
+            bool limiter, tray, hotkeys, rememberVol, showNotif;
+            bool? startup;
+            Dictionary<string, HotkeyBinding> bindings;
+
+            lock (_configService.SyncRoot)
+            {
+                var cfg = _configService.Config;
+                batt = cfg.BatteryAlertThreshold;
+                sidetone = cfg.SidetoneLevel;
+                inactive = cfg.InactiveTimerMinutes;
+                led = cfg.MicMuteBrightness;
+                micVol = cfg.HardwareMicVolume;
+                limiter = cfg.VolumeLimiterEnabled;
+                tray = cfg.StartMinimizedToTray;
+                rememberVol = cfg.RememberVolumePerDevice;
+                startup = cfg.LaunchAtStartup;
+                hotkeys = cfg.GlobalHotkeysEnabled;
+                showNotif = cfg.ShowHotkeyNotifications;
+                bindings = CloneHotkeys(cfg.HotkeyBindings);
+            }
+
+            _isReloadingConfig = true;
+            try
+            {
+                EnsureSleepTimerOptionExists(inactive);
+                BatteryAlertThreshold = batt;
+                SidetoneLevel = sidetone;
+                InactiveTimerMinutes = inactive;
+                MicMuteBrightness = led;
+                HardwareMicVolume = micVol;
+                VolumeLimiterEnabled = limiter;
+                StartMinimizedToTray = tray;
+                RememberVolumePerDevice = rememberVol;
+                if (startup.HasValue) LaunchAtStartup = startup.Value;
+                GlobalHotkeysEnabled = hotkeys;
+                ShowHotkeyNotifications = showNotif;
+                LoadHotkeyItems(bindings);
+            }
+            finally
+            {
+                _isReloadingConfig = false;
+            }
+
+            _configService.NotifyGlobalHotkeysEnabledChanged(hotkeys);
+            _configService.NotifyHotkeyBindingsChanged();
         }
 
         private void SyncSettingsFromHeadsetStatus()
@@ -183,8 +437,25 @@ namespace NovaSonics.ViewModels
             }
         }
 
-        public void SetHotkeyRegistrationStatus(bool enabled, IReadOnlyList<string> failedHotkeys)
+        public void SetHotkeyRegistrationStatus(
+            bool enabled,
+            IReadOnlyList<string> failedHotkeys,
+            IReadOnlyDictionary<string, string>? actionConflicts = null)
         {
+            foreach (var item in HotkeyItems)
+            {
+                if (enabled && actionConflicts != null && actionConflicts.TryGetValue(item.ActionKey, out var msg))
+                {
+                    item.HasConflict = true;
+                    item.ConflictMessage = msg;
+                }
+                else
+                {
+                    item.HasConflict = false;
+                    item.ConflictMessage = string.Empty;
+                }
+            }
+
             if (!enabled)
             {
                 HasHotkeyConflict = false;
@@ -198,7 +469,10 @@ namespace NovaSonics.ViewModels
             else
             {
                 HasHotkeyConflict = false;
-                HotkeyStatusText = "All 5 global hotkeys active (Ctrl+Alt+Up/Down/+/-/M)";
+                int activeCount = HotkeyItems.Count(h => !h.Binding.IsEmpty);
+                HotkeyStatusText = activeCount == 0
+                    ? "No global hotkeys assigned"
+                    : $"All {activeCount} global hotkeys active";
             }
         }
 
@@ -223,12 +497,14 @@ namespace NovaSonics.ViewModels
 
         partial void OnBatteryAlertThresholdChanged(int value)
         {
+            if (_isReloadingConfig) return;
             lock (_configService.SyncRoot) { _configService.Config.BatteryAlertThreshold = value; }
             _configService.Save();
         }
 
         partial void OnSidetoneLevelChanged(int value)
         {
+            if (_isReloadingConfig) return;
             lock (_configService.SyncRoot) { _configService.Config.SidetoneLevel = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetSidetoneAsync(value);
@@ -236,6 +512,7 @@ namespace NovaSonics.ViewModels
 
         partial void OnInactiveTimerMinutesChanged(int value)
         {
+            if (_isReloadingConfig) return;
             lock (_configService.SyncRoot) { _configService.Config.InactiveTimerMinutes = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetInactiveTimerAsync(value);
@@ -243,6 +520,7 @@ namespace NovaSonics.ViewModels
 
         partial void OnMicMuteBrightnessChanged(int value)
         {
+            if (_isReloadingConfig) return;
             lock (_configService.SyncRoot) { _configService.Config.MicMuteBrightness = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetMicMuteBrightnessAsync(value);
@@ -250,6 +528,7 @@ namespace NovaSonics.ViewModels
 
         partial void OnHardwareMicVolumeChanged(int value)
         {
+            if (_isReloadingConfig) return;
             lock (_configService.SyncRoot) { _configService.Config.HardwareMicVolume = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetMicVolumeLevelAsync(value);
@@ -257,6 +536,7 @@ namespace NovaSonics.ViewModels
 
         partial void OnVolumeLimiterEnabledChanged(bool value)
         {
+            if (_isReloadingConfig) return;
             lock (_configService.SyncRoot) { _configService.Config.VolumeLimiterEnabled = value; }
             _configService.Save();
             if (!_isSyncingFromDevice) _ = _headsetService.SetVolumeLimiterAsync(value);
@@ -264,12 +544,21 @@ namespace NovaSonics.ViewModels
 
         partial void OnStartMinimizedToTrayChanged(bool value)
         {
+            if (_isReloadingConfig) return;
             lock (_configService.SyncRoot) { _configService.Config.StartMinimizedToTray = value; }
+            _configService.Save();
+        }
+
+        partial void OnRememberVolumePerDeviceChanged(bool value)
+        {
+            if (_isReloadingConfig) return;
+            lock (_configService.SyncRoot) { _configService.Config.RememberVolumePerDevice = value; }
             _configService.Save();
         }
 
         partial void OnLaunchAtStartupChanged(bool value)
         {
+            if (_isReloadingConfig) return;
             lock (_configService.SyncRoot) { _configService.Config.LaunchAtStartup = value; }
             _configService.Save();
             _startupService.SetEnabled(value);
@@ -277,9 +566,17 @@ namespace NovaSonics.ViewModels
 
         partial void OnGlobalHotkeysEnabledChanged(bool value)
         {
+            if (_isReloadingConfig) return;
             lock (_configService.SyncRoot) { _configService.Config.GlobalHotkeysEnabled = value; }
             _configService.Save();
             _configService.NotifyGlobalHotkeysEnabledChanged(value);
+        }
+
+        partial void OnShowHotkeyNotificationsChanged(bool value)
+        {
+            if (_isReloadingConfig) return;
+            lock (_configService.SyncRoot) { _configService.Config.ShowHotkeyNotifications = value; }
+            _configService.Save();
         }
 
         [RelayCommand]
@@ -335,8 +632,9 @@ namespace NovaSonics.ViewModels
             }
 
             int batt, sidetone, inactive, led, micVol;
-            bool limiter, tray, hotkeys;
+            bool limiter, tray, hotkeys, rememberVol, showNotif;
             bool? startup;
+            Dictionary<string, HotkeyBinding> bindings;
             lock (_configService.SyncRoot)
             {
                 var cfg = _configService.Config;
@@ -347,8 +645,11 @@ namespace NovaSonics.ViewModels
                 micVol = cfg.HardwareMicVolume;
                 limiter = cfg.VolumeLimiterEnabled;
                 tray = cfg.StartMinimizedToTray;
+                rememberVol = cfg.RememberVolumePerDevice;
                 startup = cfg.LaunchAtStartup;
                 hotkeys = cfg.GlobalHotkeysEnabled;
+                showNotif = cfg.ShowHotkeyNotifications;
+                bindings = CloneHotkeys(cfg.HotkeyBindings);
             }
 
             EnsureSleepTimerOptionExists(inactive);
@@ -359,8 +660,12 @@ namespace NovaSonics.ViewModels
             HardwareMicVolume = micVol;
             VolumeLimiterEnabled = limiter;
             StartMinimizedToTray = tray;
+            RememberVolumePerDevice = rememberVol;
             if (startup.HasValue) LaunchAtStartup = startup.Value;
             GlobalHotkeysEnabled = hotkeys;
+            ShowHotkeyNotifications = showNotif;
+            LoadHotkeyItems(bindings);
+            _configService.NotifyHotkeyBindingsChanged();
 
             BackupStatus = "Settings imported.";
             _notificationService.ShowCustomToast("NovaSonics", "Settings successfully imported!");

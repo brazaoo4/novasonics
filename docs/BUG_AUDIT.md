@@ -237,4 +237,21 @@ This document records all root causes discovered during the Phase 0A emergency c
       - Cached `AudioMeterInformation` on render/capture bind/rebind (invalidating on error, healing on refresh) and tracked live `TrackedSession.IsActive` via `SessionEventClient.OnStateChanged` to skip peak polling on inactive/paused and `Master` sessions.
       - Tuned `DeviceSwitchService._watchdogTimer` from `5000ms` to `10000ms` and added xUnit tests covering session identity keys, incremental reconciliation, snapshot diffing, tray UI gating, peak-poll filtering, and timer constants.
 
+---
+
+## Part 11: Hardware Controls, Tray Quick Menu, Routing Durability, AutoEQ & Customizable Hotkeys (v2.1.0)
+
+37. **QA-37: Protocol Safety & Concurrency Verification for Console Feature Additions (`ArctisNova7Device.cs`, `DeviceSwitchService.cs`, `WasapiSessionMixer.cs`, `EqualizerViewModel.cs`, `AutoEqParser.cs`, `HardwareViewModel.cs`, `MainWindow.xaml.cs`)** — `[VERIFIED]`
+    * **Hardware Safety & Protocol Parity**:
+      - Verified `0xB0[10]` (`mic_mute`, non-zero = muted) and `0x52[3]` (`micEnabled`, zero = muted) polarity consistency in `ArctisNova7Device`, clearing `IsHardwareMicMuted` on offline/disconnect and keeping physical headset mute visually distinct from Windows software `MicMuted`.
+      - Enforced firmware safety gate on `0xB0[8]` (`bt_power_default`) and `0xB0[9]` (`bt_call_default`): surfaced as read-only telemetry because write opcodes are not verified in `.edevice` specs.
+      - Per-target coalesced EQ queue (`Dictionary<EqualizerTarget, float[]>`) prevents concurrent 2.4 GHz (`0x00`), Bluetooth (`0x01`), and Microphone (`0x02`, Low Shelf `4` / Peaking `1` / High Shelf `5`) writes from clobbering one another while preserving 35ms spacing and 2.5s debounced `0x09` EEPROM commits.
+    * **Volume Feedback Loop & GUID Healing Guards**:
+      - Per-device Master volume recall applies target volume inside `WasapiSessionMixer.RebindEndpoint` before attaching `OnVolumeNotification` (with `_isUpdatingFromInternal = true`) and records external Windows changes against `_defaultRenderDeviceName` rather than a potentially stale UI selection, preventing previous-device clobbering or feedback loops.
+      - Durable channel routing healing (`HealChannelDeviceGuids`) matches missing MMDevice GUIDs via normalized names and `AliasNames` while strictly preserving `UseSameDeviceOnAllChannels`.
+    * **Tray Handle Safety, Input Bounds & Hotkey Validation**:
+      - Dynamic `ContextMenuStrip.Opening` rebuilds strictly from cached in-memory ViewModel state (zero COM calls on UI thread) and recursively disposes replaced `ToolStripItem` trees to guarantee zero WinForms/GDI handle leaks and 0.0% idle tray CPU.
+      - `AutoEqParser` enforces a `256 KB` file size cap, validates malformed `GraphicEQ:` and EqualizerAPO biquad filters, and clamps output to `[-10, +10] dB` in `0.5 dB` steps.
+      - Customizable `HotkeyBindings` migrate seamlessly from older `config.json` files (adding `ToggleMicMute` = `Ctrl+Alt+Shift+M`), require at least one modifier + non-modifier key, prevent duplicates, report per-action OS `RegisterHotKey` conflicts, and remain fully compatible with `NovaSonicsJsonContext` source-gen serialization.
+
 

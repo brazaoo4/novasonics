@@ -552,4 +552,82 @@ public sealed partial class ViewModelTests
     {
         Assert.Equal(expectedRows, NovaSonics.Views.MixerView.CalculateAppRowCount(channelsHeight, expanded));
     }
+
+    [Fact]
+    public async Task PerDeviceMasterVolume_RecallsOnSwitchWithoutOverwritingPreviousDevice()
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routes = new FakeRoutingService();
+
+        var cfg = config.Config;
+        cfg.RememberVolumePerDevice = true;
+        cfg.MasterVolume = 0.80f;
+        cfg.DeviceMasterVolumes["Arctis Nova 7"] = 0.80f;
+        cfg.DeviceMasterVolumes["Speakers"] = 0.35f;
+
+        var vm = new MixerViewModel(audio, devices, config, routes);
+        var nova = devices.PlaybackDevices[0];
+        var speakers = devices.PlaybackDevices[1];
+        var online = devices.ActivePlaybackDevices.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        devices.OnSwitch = id =>
+        {
+            var next = devices.PlaybackDevices.First(d => d.Id == id);
+            lock (config.SyncRoot)
+                DeviceSwitchService.ApplyPlaybackSwitch(cfg, id, online, next.Name);
+            devices.PublishDefault(next);
+        };
+
+        // Adjust Nova volume -> saved under Nova only
+        vm.MasterVolume = 0.75f;
+        Assert.Equal(0.75f, cfg.DeviceMasterVolumes["Arctis Nova 7"], 3);
+        Assert.Equal(0.35f, cfg.DeviceMasterVolumes["Speakers"], 3);
+
+        // Switch to Speakers -> recalls 0.35f and preserves Nova's 0.75f
+        await vm.SwitchMasterDeviceAsync(speakers);
+        Assert.Equal(0.35f, vm.MasterVolume, 3);
+        Assert.Equal(0.35f, audio.MasterVolume, 3);
+        Assert.Equal(0.75f, cfg.DeviceMasterVolumes["Arctis Nova 7"], 3);
+
+        // Switch back to Nova -> recalls 0.75f and preserves Speakers's 0.35f
+        await vm.SwitchMasterDeviceAsync(nova);
+        Assert.Equal(0.75f, vm.MasterVolume, 3);
+        Assert.Equal(0.75f, audio.MasterVolume, 3);
+        Assert.Equal(0.35f, cfg.DeviceMasterVolumes["Speakers"], 3);
+
+        // Opting out disables recall on subsequent switches
+        cfg.RememberVolumePerDevice = false;
+        await vm.SwitchMasterDeviceAsync(speakers);
+        Assert.Equal(0.75f, vm.MasterVolume, 3);
+    }
+
+    [Fact]
+    public void MixerViewModel_RebindHealsStaleChannelGuidsByNormalizedName_PreservingSplitMode()
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routes = new FakeRoutingService();
+
+        var cfg = config.Config;
+        cfg.UseSameDeviceOnAllChannels = false;
+        cfg.MediaDeviceId = "{stale-guid-speakers}";
+        cfg.MediaDeviceName = "Speakers";
+        cfg.MicDeviceId = "{stale-guid-mic2}";
+        cfg.MicDeviceName = "Mic array";
+
+        // Make Mic array the only capture device so fallback matches it
+        devices.CaptureDevices.RemoveAt(0);
+        devices.CaptureDevices[0].IsDefault = false;
+
+        var vm = new MixerViewModel(audio, devices, config, routes);
+
+        Assert.False(cfg.UseSameDeviceOnAllChannels);
+        Assert.Equal("Speakers", cfg.MediaDeviceId);
+        Assert.Same(devices.PlaybackDevices[1], vm.SelectedMediaDevice);
+        Assert.Equal("capture2", cfg.MicDeviceId);
+        Assert.Same(devices.CaptureDevices[0], vm.SelectedMicDevice);
+    }
 }

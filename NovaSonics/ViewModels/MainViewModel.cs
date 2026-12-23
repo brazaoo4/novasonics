@@ -76,6 +76,7 @@ namespace NovaSonics.ViewModels
                     MixerVM.ReloadFromConfig();
                     DeviceManagerVM.ReloadFromConfig();
                     EqualizerVM.ReloadFromConfig();
+                    HardwareVM.ReloadFromConfig();
                 });
             };
 

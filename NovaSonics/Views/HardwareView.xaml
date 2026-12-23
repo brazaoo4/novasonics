@@ -136,13 +136,29 @@
                         <HeaderedContentControl Style="{StaticResource Row}" Header="Volume limiter" Tag="Limit maximum output to 99 dB." BorderThickness="0" Padding="0,20,0,0">
                             <CheckBox AutomationProperties.Name="Volume limiter" ToolTip="Turning this off allows up to 105 dB." IsChecked="{Binding VolumeLimiterEnabled}"/>
                         </HeaderedContentControl>
+                        <Border BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Margin="0,20,0,0" Padding="0,18,0,0"
+                                DataContext="{Binding DataContext.HeadsetStatus, RelativeSource={RelativeSource AncestorType=Window}}">
+                            <StackPanel>
+                                <TextBlock Style="{StaticResource Label}" FontSize="15.5" Text="Bluetooth telemetry"/>
+                                <TextBlock Style="{StaticResource Hint}" FontSize="12.5" Margin="0,4,0,4"
+                                           Text="Read-only headset status from 0xB0 telemetry (configure in SteelSeries GG)."/>
+                                <HeaderedContentControl Style="{StaticResource Row}" Padding="0,14" Header="Bluetooth on startup" Tag="Power on Bluetooth automatically when turning on the headset.">
+                                    <TextBlock Style="{StaticResource Label}" Foreground="{StaticResource Aqua}" Text="{Binding BluetoothPowerDefaultText}"
+                                               AutomationProperties.Name="Bluetooth on startup status"/>
+                                </HeaderedContentControl>
+                                <HeaderedContentControl Style="{StaticResource Row}" Padding="0,14,0,0" BorderThickness="0" Header="Bluetooth call attenuation" Tag="How 2.4 GHz game audio behaves during a Bluetooth call.">
+                                    <TextBlock Style="{StaticResource Label}" Foreground="{StaticResource Aqua}" Text="{Binding BluetoothCallDefaultText}"
+                                               AutomationProperties.Name="Bluetooth call attenuation status"/>
+                                </HeaderedContentControl>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </Border>
             </Grid>
         </ScrollViewer>
         <ScrollViewer Grid.Row="1" Style="{StaticResource Section}" Tag="Windows">
             <Grid VerticalAlignment="Top">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="1.1*"/><ColumnDefinition Width="16"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="1.05*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="1.15*"/></Grid.ColumnDefinitions>
                 <Border Style="{StaticResource Card}" VerticalAlignment="Top">
                     <StackPanel>
                         <TextBlock Text="Windows" Style="{StaticResource Heading}" Margin="0,0,0,10"/>
@@ -152,20 +168,77 @@
                         <HeaderedContentControl Style="{StaticResource Row}" Header="Close to system tray" Tag="Keep mixing when you close the window.">
                             <CheckBox AutomationProperties.Name="Close to system tray" IsChecked="{Binding StartMinimizedToTray}"/>
                         </HeaderedContentControl>
-                        <HeaderedContentControl Style="{StaticResource Row}" Header="Global shortcuts" Tag="Control audio even when the window is hidden." BorderThickness="0" Padding="0,20,0,0">
+                        <HeaderedContentControl Style="{StaticResource Row}" Header="Remember volume per device" Tag="Restore each output's last master volume when switching.">
+                            <CheckBox AutomationProperties.Name="Remember volume per device" IsChecked="{Binding RememberVolumePerDevice}"/>
+                        </HeaderedContentControl>
+                        <HeaderedContentControl Style="{StaticResource Row}" Header="Global shortcuts" Tag="Control audio even when the window is hidden.">
                             <CheckBox AutomationProperties.Name="Global shortcuts" IsChecked="{Binding GlobalHotkeysEnabled}"/>
+                        </HeaderedContentControl>
+                        <HeaderedContentControl Style="{StaticResource Row}" Header="Shortcut notifications" Tag="Show a toast when cycling outputs or toggling mic mute via shortcut." BorderThickness="0" Padding="0,20,0,0">
+                            <CheckBox AutomationProperties.Name="Shortcut notifications" IsChecked="{Binding ShowHotkeyNotifications}"/>
                         </HeaderedContentControl>
                     </StackPanel>
                 </Border>
                 <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
                     <StackPanel>
-                        <TextBlock Style="{StaticResource Heading}" Text="Keyboard shortcuts" Margin="0,0,0,12"/>
-                        <HeaderedContentControl Style="{StaticResource Shortcut}" Header="Previous output" Content="↑"/>
-                        <HeaderedContentControl Style="{StaticResource Shortcut}" Header="Next output" Content="↓"/>
-                        <HeaderedContentControl Style="{StaticResource Shortcut}" Header="Volume up 5%" Content="+"/>
-                        <HeaderedContentControl Style="{StaticResource Shortcut}" Header="Volume down 5%" Content="−"/>
-                        <HeaderedContentControl Style="{StaticResource Shortcut}" Header="Toggle master mute" Content="M" BorderThickness="0"/>
-                        <TextBlock Margin="0,6,0,0" Text="{Binding HotkeyStatusText}" AutomationProperties.LiveSetting="Polite">
+                        <DockPanel Margin="0,0,0,10">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource LinkButton}" Content="Reset defaults"
+                                    Command="{Binding ResetDefaultHotkeysCommand}" AutomationProperties.Name="Reset default shortcuts"/>
+                            <TextBlock Style="{StaticResource Heading}" Text="Keyboard shortcuts"/>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource Hint}" FontSize="12.5" Margin="0,0,0,8"
+                                   Text="Click a shortcut, then press a modifier + key combination. Press Esc to cancel."/>
+                        <ItemsControl ItemsSource="{Binding HotkeyItems}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Padding="0,10" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
+                                        <DockPanel>
+                                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Button Height="32" MinWidth="132" Padding="10,0" FontSize="12.5"
+                                                        Content="{Binding ButtonText}"
+                                                        AutomationProperties.Name="{Binding DisplayName, StringFormat=Edit shortcut for {0}}"
+                                                        Click="HotkeyCapture_Click"
+                                                        PreviewKeyDown="HotkeyCapture_PreviewKeyDown"
+                                                        LostKeyboardFocus="HotkeyCapture_LostFocus">
+                                                    <Button.Style>
+                                                        <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsCapturing}" Value="True">
+                                                                    <Setter Property="BorderBrush" Value="{StaticResource Aqua}"/>
+                                                                    <Setter Property="Foreground" Value="{StaticResource Aqua}"/>
+                                                                    <Setter Property="Background" Value="#1B2E33"/>
+                                                                </DataTrigger>
+                                                                <DataTrigger Binding="{Binding HasConflict}" Value="True">
+                                                                    <Setter Property="BorderBrush" Value="{StaticResource Media}"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Button.Style>
+                                                </Button>
+                                                <Button Style="{StaticResource QuietButton}" Tag="Close" Width="30" Height="32" Margin="4,0,-4,0"
+                                                        Command="{Binding DataContext.ClearHotkeyCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        CommandParameter="{Binding}" IsEnabled="{Binding CanClear}"
+                                                        ToolTip="Clear shortcut"
+                                                        AutomationProperties.Name="{Binding DisplayName, StringFormat=Clear shortcut for {0}}"/>
+                                            </StackPanel>
+                                            <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                                                <TextBlock Style="{StaticResource Label}" Text="{Binding DisplayName}"/>
+                                                <TextBlock Style="{StaticResource Hint}" FontSize="12" Foreground="{StaticResource Media}" Margin="0,2,0,0"
+                                                           Text="{Binding ConflictMessage}" Visibility="{Binding HasConflict, Converter={StaticResource Visible}}"/>
+                                            </StackPanel>
+                                        </DockPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Margin="0,8,0,0" Text="{Binding HotkeyEditError}" Foreground="#FF9A9D" AutomationProperties.LiveSetting="Polite">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                                    <Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger></Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                        <TextBlock Margin="0,8,0,0" Text="{Binding HotkeyStatusText}" AutomationProperties.LiveSetting="Polite">
                             <TextBlock.Style>
                                 <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
                                     <Style.Triggers><DataTrigger Binding="{Binding HasHotkeyConflict}" Value="True"><Setter Property="Foreground" Value="{StaticResource Media}"/></DataTrigger></Style.Triggers>

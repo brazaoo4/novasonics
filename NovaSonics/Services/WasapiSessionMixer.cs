@@ -297,6 +297,7 @@ namespace NovaSonics.Services
         private MMDevice? _defaultRenderDevice;
         private AudioMeterInformation? _defaultRenderMeter;
         private string _defaultRenderDeviceId = string.Empty;
+        private string _defaultRenderDeviceName = string.Empty;
         private MMDevice? _defaultCaptureDevice;
         private AudioMeterInformation? _defaultCaptureMeter;
         private string _defaultCaptureDeviceId = string.Empty;
@@ -642,6 +643,43 @@ namespace NovaSonics.Services
             return neededIds;
         }
 
+        internal static bool TryGetRememberedVolumeForSwitch(
+            IConfigService configService,
+            string? previousDeviceId,
+            string? newDeviceId,
+            string? newDeviceName,
+            out float rememberedVolume)
+        {
+            rememberedVolume = 0f;
+            if (string.IsNullOrEmpty(previousDeviceId) ||
+                string.IsNullOrEmpty(newDeviceId) ||
+                string.Equals(previousDeviceId, newDeviceId, StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(newDeviceName))
+            {
+                return false;
+            }
+
+            lock (configService.SyncRoot)
+            {
+                return configService.Config.TryGetRememberedDeviceVolume(newDeviceName, out rememberedVolume);
+            }
+        }
+
+        internal static bool RecordDeviceMasterVolume(IConfigService configService, string? deviceName, float volume)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName)) return false;
+            bool changed;
+            lock (configService.SyncRoot)
+            {
+                changed = configService.Config.SetRememberedDeviceVolume(deviceName, volume);
+            }
+            if (changed)
+            {
+                configService.Save();
+            }
+            return changed;
+        }
+
         public void RebindEndpoint(string? targetDeviceId = null, bool force = false)
         {
             if (_disposed) return;
@@ -672,6 +710,7 @@ namespace NovaSonics.Services
 
                 try
                 {
+                    string previousRenderDeviceId = _defaultRenderDeviceId;
                     _endpointEpoch++;
                     _defaultRenderMeter = null;
                     _defaultCaptureMeter = null;
@@ -690,6 +729,7 @@ namespace NovaSonics.Services
                         devicesToDispose.Add(_defaultRenderDevice);
                         _defaultRenderDevice = null;
                         _defaultRenderDeviceId = string.Empty;
+                        _defaultRenderDeviceName = string.Empty;
                     }
                     if (_defaultCaptureDevice != null)
                     {
@@ -734,6 +774,12 @@ namespace NovaSonics.Services
                         }
                     }
 
+                    if (_defaultRenderDevice != null)
+                    {
+                        try { _defaultRenderDeviceName = DeviceSwitchService.NormalizeDeviceName(_defaultRenderDevice.FriendlyName); }
+                        catch { _defaultRenderDeviceName = string.Empty; }
+                    }
+
                     _defaultCaptureDevice = CoreAudioHelper.GetDefaultCaptureEndpoint(enumerator);
                     try { _defaultCaptureDeviceId = _defaultCaptureDevice?.ID ?? string.Empty; } catch { _defaultCaptureDeviceId = string.Empty; }
 
@@ -743,17 +789,37 @@ namespace NovaSonics.Services
                     if (_defaultRenderDevice != null)
                     {
                         try { _defaultRenderDevice.AudioSessionManager.OnSessionCreated += _onSessionCreatedHandler; } catch { }
-                        try { _defaultRenderDevice.AudioEndpointVolume.OnVolumeNotification += AudioEndpointVolume_OnVolumeNotification; } catch { }
 
                         try
                         {
-                            float currentVol = _defaultRenderDevice.AudioEndpointVolume.MasterVolumeLevelScalar;
                             bool currentMute = _defaultRenderDevice.AudioEndpointVolume.Mute;
-                            _masterVolume = currentVol;
+                            float resolvedVol;
+                            if (TryGetRememberedVolumeForSwitch(_configService, previousRenderDeviceId, _defaultRenderDeviceId, _defaultRenderDeviceName, out float rememberedVol))
+                            {
+                                _isUpdatingFromInternal = true;
+                                Interlocked.Exchange(ref _lastInternalVolumeUpdateTicks, DateTime.UtcNow.Ticks);
+                                try
+                                {
+                                    _defaultRenderDevice.AudioEndpointVolume.MasterVolumeLevelScalar = rememberedVol;
+                                }
+                                finally
+                                {
+                                    _isUpdatingFromInternal = false;
+                                }
+                                resolvedVol = rememberedVol;
+                            }
+                            else
+                            {
+                                resolvedVol = _defaultRenderDevice.AudioEndpointVolume.MasterVolumeLevelScalar;
+                            }
+
+                            _masterVolume = resolvedVol;
                             _masterMuted = currentMute;
-                            externalMasterSnapshot = (currentVol, currentMute);
+                            externalMasterSnapshot = (resolvedVol, currentMute);
                         }
                         catch { }
+
+                        try { _defaultRenderDevice.AudioEndpointVolume.OnVolumeNotification += AudioEndpointVolume_OnVolumeNotification; } catch { }
                     }
 
                     _lastRoutedDeviceByProcess.Clear();
@@ -919,8 +985,16 @@ namespace NovaSonics.Services
 
             if (Math.Abs(_masterVolume - newVol) > 0.002f || _masterMuted != newMute)
             {
+                bool volumeChanged = Math.Abs(_masterVolume - newVol) > 0.002f;
                 _masterVolume = newVol;
                 _masterMuted = newMute;
+
+                if (volumeChanged)
+                {
+                    string activeDeviceName;
+                    lock (_sessionLock) { activeDeviceName = _defaultRenderDeviceName; }
+                    RecordDeviceMasterVolume(_configService, activeDeviceName, newVol);
+                }
 
                 MasterVolumeExternalChanged?.Invoke(this, (newVol, newMute));
             }

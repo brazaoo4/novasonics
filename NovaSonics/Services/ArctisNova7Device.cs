@@ -74,7 +74,7 @@ namespace NovaSonics.Services
         // Latest-value-wins coalesced write queue: prevents slider drags from flooding _ioLock out of order
         private readonly Lock _writeQueueLock = new();
         private readonly Dictionary<byte, byte> _pendingRegisterWrites = new();
-        private float[]? _pendingEqBands;
+        private readonly Dictionary<EqualizerTarget, float[]> _pendingEqWrites = new();
         private TaskCompletionSource<bool>? _pendingWriteFlushTcs;
         private System.Threading.Timer? _writeCoalesceTimer;
         private int _isDrainingWrites;
@@ -338,7 +338,7 @@ namespace NovaSonics.Services
             bool hasPendingWrites;
             lock (_writeQueueLock)
             {
-                hasPendingWrites = _pendingRegisterWrites.Count > 0 || _pendingEqBands != null;
+                hasPendingWrites = _pendingRegisterWrites.Count > 0 || _pendingEqWrites.Count > 0;
             }
 
             if (!isDrainActive && !hasPendingWrites && !_hasPendingFlashCommit)
@@ -382,7 +382,7 @@ namespace NovaSonics.Services
             lock (_writeQueueLock)
             {
                 _pendingRegisterWrites.Clear();
-                _pendingEqBands = null;
+                _pendingEqWrites.Clear();
                 tcs = _pendingWriteFlushTcs;
                 _pendingWriteFlushTcs = null;
 
@@ -444,6 +444,9 @@ namespace NovaSonics.Services
             CloseStreams();
             Status.IsDeviceConnected = false;
             Status.IsCharging = false;
+            Status.IsHardwareMicMuted = false;
+            Status.IsGen2PeqSupported = false;
+            Status.HasBluetoothTelemetry = false;
             Interlocked.Increment(ref _settingsSyncGeneration);
             NotifyPowerState(false);
             StatusUpdated?.Invoke(this, Status);
@@ -466,6 +469,7 @@ namespace NovaSonics.Services
                 ClearPendingWrites(disposeTimer: false);
                 CancelPendingFlashCommit(disposeTimer: false);
                 Status.IsCharging = false;
+                Status.IsHardwareMicMuted = false;
             }
 
             PowerStateChanged?.Invoke(this, isOnline);
@@ -563,6 +567,8 @@ namespace NovaSonics.Services
                             _commandDevicePath = null;
                         }
                         Status.IsDeviceConnected = false;
+                        Status.IsGen2PeqSupported = false;
+                        Status.HasBluetoothTelemetry = false;
                         return false;
                     }
 
@@ -591,6 +597,7 @@ namespace NovaSonics.Services
                             _commandStream.ReadTimeout = 500;
                             _commandStream.WriteTimeout = 500;
                             Status.IsDeviceConnected = true;
+                            Status.IsGen2PeqSupported = IsGen2PeqPid(_activePid);
                             Status.DeviceModelName = _activePid switch
                             {
                                 0x22A1 or 0x227E or 0x2202 => "Nova 7",
@@ -649,6 +656,28 @@ namespace NovaSonics.Services
             return 0;
         }
 
+        internal static bool IsGen2PeqPid(int pid) => pid != 0 && !LegacyBatteryScalePids.Contains(pid);
+
+        internal static bool ParseMicMuteFromStatus(ReadOnlySpan<byte> resp) =>
+            resp.Length > 10 && resp[10] != 0;
+
+        // REA_FINDINGS.md §2.3: 0x52 micStatusEvent reports payload[3] = micEnabled (0 = muted, non-zero = active)
+        internal static bool ParseMicMuteFromSyncEvent(ReadOnlySpan<byte> payload) =>
+            payload.Length > 3 && payload[3] == 0;
+
+        internal static bool TryParseBluetoothTelemetry(ReadOnlySpan<byte> resp, out int btPowerDefault, out int btCallDefault)
+        {
+            if (resp.Length >= 10 && resp[8] <= 1 && resp[9] <= 2)
+            {
+                btPowerDefault = resp[8];
+                btCallDefault = resp[9];
+                return true;
+            }
+            btPowerDefault = 0;
+            btCallDefault = 0;
+            return false;
+        }
+
         internal static int DecodeBatteryPercent(int pid, byte rawBattery)
         {
             return LegacyBatteryScalePids.Contains(pid)
@@ -692,7 +721,7 @@ namespace NovaSonics.Services
             return true;
         }
 
-        private bool ApplyStatusResponse(byte[] resp, bool suppressPowerEvent = false)
+        internal bool ApplyStatusResponse(byte[] resp, bool suppressPowerEvent = false)
         {
             byte connByte = resp[2];      // [0] Not paired, [1] Searching, [2] Paired offline, [3] Paired connected
             byte battByte = resp[3];      // Gen2/Upgrade: 1..100%; Gen1: 0..4 (*25%)
@@ -710,6 +739,22 @@ namespace NovaSonics.Services
                 {
                     Status.BatteryPercent = pct;
                 }
+            }
+
+            if (TryParseBluetoothTelemetry(resp, out int btPower, out int btCall))
+            {
+                Status.BluetoothPowerDefault = btPower;
+                Status.BluetoothCallDefault = btCall;
+                Status.HasBluetoothTelemetry = true;
+            }
+
+            if (resp.Length > 10)
+            {
+                Status.IsHardwareMicMuted = isOnline && ParseMicMuteFromStatus(resp);
+            }
+            else if (!isOnline)
+            {
+                Status.IsHardwareMicMuted = false;
             }
 
             UpdateChatMixAttenuation(resp[5], resp[6], fromWheel: false);
@@ -945,73 +990,7 @@ namespace NovaSonics.Services
 
                     if (read >= 3)
                     {
-                        byte cmd = buffer[1];
-                        if (cmd == 0x45 && read >= 4) // Real-time ChatMix dial turn
-                        {
-                            if (UpdateChatMixAttenuation(buffer[2], buffer[3], fromWheel: true))
-                            {
-                                StatusUpdated?.Invoke(this, Status);
-                            }
-                        }
-                        else if (cmd == 0xB7) // Battery event (implies PAIRED_CONNECTED)
-                        {
-                            int pct = DecodeBatteryPercent(buffer[2]);
-                            if (pct > 0)
-                            {
-                                Status.BatteryPercent = pct;
-                            }
-                            if (_lastNotifiedOnline != true)
-                            {
-                                _lastConnectionByte = 0x03;
-                                NotifyPowerState(true);
-                                ScheduleHardwareSettingsSync(PostConnectSettleMs);
-                            }
-                            StatusUpdated?.Invoke(this, Status);
-                        }
-                        else if (cmd == 0xB9) // Connection event
-                        {
-                            _lastConnectionByte = buffer[2];
-                            bool isOnline = (buffer[2] == 0x03);
-                            if (_lastNotifiedOnline != isOnline)
-                            {
-                                NotifyPowerState(isOnline);
-                                if (isOnline)
-                                {
-                                    ScheduleHardwareSettingsSync(PostConnectSettleMs);
-                                }
-                                StatusUpdated?.Invoke(this, Status);
-                            }
-                        }
-                        else if (cmd == 0xBB) // Charging event
-                        {
-                            Status.IsCharging = Status.IsHeadsetOnline && (buffer[2] == 0x01);
-                            StatusUpdated?.Invoke(this, Status);
-                        }
-                        else if (cmd == 0x37 && buffer[2] <= 7) // Passive mic volume sync
-                        {
-                            Status.MicVolumeLevel = buffer[2];
-                            SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
-                        }
-                        else if (cmd == 0x39 && buffer[2] <= 3) // Passive sidetone sync
-                        {
-                            Status.SidetoneLevel = buffer[2];
-                            SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
-                        }
-                        else if (cmd == 0x3A && buffer[2] <= 1) // Passive volume limiter sync
-                        {
-                            Status.VolumeLimiterEnabled = buffer[2] == 1;
-                            SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
-                        }
-                        else if (cmd == 0xA3) // Passive inactivity timer sync
-                        {
-                            Status.InactiveTimerMinutes = buffer[2];
-                            SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
-                        }
-                        else if (cmd == 0xAE && buffer[2] <= 3) // Passive mic mute brightness sync
-                        {
-                            Status.MicMuteBrightness = buffer[2];
-                            SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
-                        }
+                        ProcessSyncEventPacket(buffer.AsSpan(0, read));
                     }
                 }
                 catch (TimeoutException)
@@ -1038,6 +1017,87 @@ namespace NovaSonics.Services
                         token.WaitHandle.WaitOne(500);
                     }
                 }
+            }
+        }
+
+        internal void ProcessSyncEventPacket(ReadOnlySpan<byte> buffer)
+        {
+            if (buffer.Length < 3) return;
+            byte cmd = buffer[1];
+            if (cmd == 0x45 && buffer.Length >= 4) // Real-time ChatMix dial turn
+            {
+                if (UpdateChatMixAttenuation(buffer[2], buffer[3], fromWheel: true))
+                {
+                    StatusUpdated?.Invoke(this, Status);
+                }
+            }
+            else if (cmd == 0x52 && buffer.Length >= 4) // Physical mic mute button toggled (payload[3] = micEnabled)
+            {
+                bool muted = Status.IsHeadsetOnline && ParseMicMuteFromSyncEvent(buffer);
+                if (Status.IsHardwareMicMuted != muted)
+                {
+                    Status.IsHardwareMicMuted = muted;
+                    StatusUpdated?.Invoke(this, Status);
+                }
+            }
+            else if (cmd == 0xB7) // Battery event (implies PAIRED_CONNECTED)
+            {
+                int pct = DecodeBatteryPercent(buffer[2]);
+                if (pct > 0)
+                {
+                    Status.BatteryPercent = pct;
+                }
+                if (_lastNotifiedOnline != true)
+                {
+                    _lastConnectionByte = 0x03;
+                    NotifyPowerState(true);
+                    ScheduleHardwareSettingsSync(PostConnectSettleMs);
+                }
+                StatusUpdated?.Invoke(this, Status);
+            }
+            else if (cmd == 0xB9) // Connection event
+            {
+                _lastConnectionByte = buffer[2];
+                bool isOnline = (buffer[2] == 0x03);
+                if (_lastNotifiedOnline != isOnline)
+                {
+                    NotifyPowerState(isOnline);
+                    if (isOnline)
+                    {
+                        ScheduleHardwareSettingsSync(PostConnectSettleMs);
+                    }
+                    StatusUpdated?.Invoke(this, Status);
+                }
+            }
+            else if (cmd == 0xBB) // Charging event
+            {
+                Status.IsCharging = Status.IsHeadsetOnline && (buffer[2] == 0x01);
+                StatusUpdated?.Invoke(this, Status);
+            }
+            else if (cmd == 0x37 && buffer[2] <= 7) // Passive mic volume sync
+            {
+                Status.MicVolumeLevel = buffer[2];
+                SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
+            }
+            else if (cmd == 0x39 && buffer[2] <= 3) // Passive sidetone sync
+            {
+                Status.SidetoneLevel = buffer[2];
+                SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
+            }
+            else if (cmd == 0x3A && buffer[2] <= 1) // Passive volume limiter sync
+            {
+                Status.VolumeLimiterEnabled = buffer[2] == 1;
+                SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
+            }
+            else if (cmd == 0xA3) // Passive inactivity timer sync
+            {
+                Status.InactiveTimerMinutes = buffer[2];
+                SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
+            }
+            else if (cmd == 0xAE && buffer[2] <= 3) // Passive mic mute brightness sync
+            {
+                Status.MicMuteBrightness = buffer[2];
+                SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
             }
         }
 
@@ -1204,7 +1264,7 @@ namespace NovaSonics.Services
             return tcs.Task;
         }
 
-        private Task EnqueueCoalescedEqWrite(float[] bands)
+        private Task EnqueueCoalescedEqWrite(float[] bands, EqualizerTarget target)
         {
             if (_cts == null) return Task.CompletedTask;
             float[] copy = new float[10];
@@ -1214,7 +1274,7 @@ namespace NovaSonics.Services
             lock (_writeQueueLock)
             {
                 if (_writeCoalesceTimer == null) return Task.CompletedTask;
-                _pendingEqBands = copy;
+                _pendingEqWrites[target] = copy;
                 _pendingWriteFlushTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 tcs = _pendingWriteFlushTcs;
                 try { _writeCoalesceTimer.Change(WriteCoalesceMs, Timeout.Infinite); } catch { }
@@ -1234,12 +1294,12 @@ namespace NovaSonics.Services
                 while (!cancelToken.IsCancellationRequested)
                 {
                     List<KeyValuePair<byte, byte>> regBatch;
-                    float[]? eqBatch;
+                    List<KeyValuePair<EqualizerTarget, float[]>> eqBatch;
                     TaskCompletionSource<bool>? batchTcs;
 
                     lock (_writeQueueLock)
                     {
-                        if (_pendingRegisterWrites.Count == 0 && _pendingEqBands == null)
+                        if (_pendingRegisterWrites.Count == 0 && _pendingEqWrites.Count == 0)
                         {
                             batchTcs = _pendingWriteFlushTcs;
                             _pendingWriteFlushTcs = null;
@@ -1249,8 +1309,8 @@ namespace NovaSonics.Services
 
                         regBatch = _pendingRegisterWrites.ToList();
                         _pendingRegisterWrites.Clear();
-                        eqBatch = _pendingEqBands;
-                        _pendingEqBands = null;
+                        eqBatch = _pendingEqWrites.ToList();
+                        _pendingEqWrites.Clear();
                         batchTcs = _pendingWriteFlushTcs;
                         _pendingWriteFlushTcs = null;
                     }
@@ -1265,9 +1325,10 @@ namespace NovaSonics.Services
                         }
                     }
 
-                    if (eqBatch != null && !cancelToken.IsCancellationRequested)
+                    foreach (var eq in eqBatch)
                     {
-                        if (WriteEqualizerBandsInternal(eqBatch, cancelToken))
+                        if (cancelToken.IsCancellationRequested) break;
+                        if (WriteEqualizerBandsInternal(eq.Value, eq.Key, cancelToken))
                         {
                             anyWritten = true;
                         }
@@ -1292,7 +1353,7 @@ namespace NovaSonics.Services
                     bool hasMore;
                     lock (_writeQueueLock)
                     {
-                        hasMore = _pendingRegisterWrites.Count > 0 || _pendingEqBands != null;
+                        hasMore = _pendingRegisterWrites.Count > 0 || _pendingEqWrites.Count > 0;
                     }
                     if (hasMore)
                     {
@@ -1406,10 +1467,28 @@ namespace NovaSonics.Services
             return EnqueueCoalescedRegisterWrite(0x3A, val);
         }
 
-        public Task SetEqualizerBandsAsync(float[] bands)
+        public Task SetEqualizerBandsAsync(float[] bands, EqualizerTarget target = EqualizerTarget.Wireless24G)
         {
             if (bands == null || bands.Length != 10) return Task.CompletedTask;
-            return EnqueueCoalescedEqWrite(bands);
+            return EnqueueCoalescedEqWrite(bands, target);
+        }
+
+        internal static (ushort[] Freqs, byte[] FilterTypes, byte PresetSlot) GetGen2PeqSpec(EqualizerTarget target) => target switch
+        {
+            EqualizerTarget.Microphone => (
+                new ushort[] { 31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 },
+                new byte[] { 4, 1, 1, 1, 1, 1, 1, 1, 1, 5 }, // Low Shelf (4), Peaking (1), High Shelf (5)
+                (byte)0x01),
+            _ => (
+                new ushort[] { 32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 },
+                new byte[] { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 },
+                (byte)0x01)
+        };
+
+        internal static byte[] BuildGen2PeqPacketForTarget(EqualizerTarget target, ReadOnlySpan<float> gainsDb)
+        {
+            var (freqs, filterTypes, _) = GetGen2PeqSpec(target);
+            return BuildGen2PeqPacket((byte)target, freqs, filterTypes, gainsDb);
         }
 
         internal static byte[] BuildGen1EqPacket(ReadOnlySpan<float> bands)
@@ -1500,7 +1579,7 @@ namespace NovaSonics.Services
             return true;
         }
 
-        private bool WriteEqualizerBandsInternal(float[] bands, CancellationToken cancelToken = default)
+        private bool WriteEqualizerBandsInternal(float[] bands, EqualizerTarget target, CancellationToken cancelToken = default)
         {
             bool fatalError = false;
             try
@@ -1514,7 +1593,8 @@ namespace NovaSonics.Services
                     {
                         if (LegacyBatteryScalePids.Contains(_activePid))
                         {
-                            // Gen 1 (0x2202, 0x2206, 0x220A, etc.): 10-byte Graphic EQ (-10..+10 dB -> 0..40)
+                            // Gen 1 (0x2202, 0x2206, 0x220A, etc.) supports only 2.4 GHz 10-byte Graphic EQ
+                            if (target != EqualizerTarget.Wireless24G) return false;
                             if (!WaitCommandSpacingLocked(cancelToken)) return false;
                             byte[] packet = BuildGen1EqPacket(bands);
                             cmdStream.Write(packet, 0, packet.Length);
@@ -1522,9 +1602,8 @@ namespace NovaSonics.Services
                             return true;
                         }
 
-                        ushort[] freqs = { 32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
-                        byte[] filterTypes = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
-                        return WriteGen2PeqLocked(cmdStream, 0x00, 0x01, "Custom", freqs, filterTypes, bands, cancelToken);
+                        var (freqs, filterTypes, presetSlot) = GetGen2PeqSpec(target);
+                        return WriteGen2PeqLocked(cmdStream, (byte)target, presetSlot, "Custom", freqs, filterTypes, bands, cancelToken);
                     }
                     catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is UnauthorizedAccessException)
                     {

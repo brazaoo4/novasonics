@@ -5,6 +5,8 @@ namespace NovaSonics.Models
     public partial class HeadsetStatusModel : ObservableObject
     {
         [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(BluetoothPowerDefaultText))]
+        [NotifyPropertyChangedFor(nameof(BluetoothCallDefaultText))]
         private bool _isDeviceConnected;
 
         [ObservableProperty]
@@ -18,6 +20,44 @@ namespace NovaSonics.Models
 
         [ObservableProperty]
         private bool _isCharging;
+
+        [ObservableProperty]
+        private bool _isHardwareMicMuted;
+
+        [ObservableProperty]
+        private bool _isGen2PeqSupported;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(BluetoothPowerDefaultText))]
+        [NotifyPropertyChangedFor(nameof(BluetoothCallDefaultText))]
+        private bool _hasBluetoothTelemetry;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(BluetoothPowerDefaultText))]
+        private int _bluetoothPowerDefault; // 0=Off, 1=On
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(BluetoothCallDefaultText))]
+        private int _bluetoothCallDefault; // 0=Do nothing, 1=-12 dB, 2=Mute game
+
+        public string BluetoothPowerDefaultText =>
+            !IsDeviceConnected || !HasBluetoothTelemetry ? "Unavailable" :
+            BluetoothPowerDefault switch
+            {
+                0 => "Off",
+                1 => "On",
+                _ => "Unknown"
+            };
+
+        public string BluetoothCallDefaultText =>
+            !IsDeviceConnected || !HasBluetoothTelemetry ? "Unavailable" :
+            BluetoothCallDefault switch
+            {
+                0 => "Do nothing",
+                1 => "-12 dB",
+                2 => "Mute game",
+                _ => "Unknown"
+            };
 
         [ObservableProperty]
         private int _gameAttenuation = 100;

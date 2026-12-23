@@ -190,6 +190,83 @@ namespace NovaSonics.Services
             return null;
         }
 
+        internal static AudioDeviceModel? ResolveEndpointWithFallback(
+            IEnumerable<AudioDeviceModel> onlineDevices,
+            string? savedId,
+            string? savedName,
+            out bool healed)
+        {
+            healed = false;
+            var list = onlineDevices as IList<AudioDeviceModel> ?? onlineDevices.ToList();
+            if (!string.IsNullOrWhiteSpace(savedId))
+            {
+                var byId = list.FirstOrDefault(d => string.Equals(d.Id, savedId, StringComparison.OrdinalIgnoreCase));
+                if (byId != null) return byId;
+            }
+
+            if (!string.IsNullOrWhiteSpace(savedName))
+            {
+                var byName = list.FirstOrDefault(d =>
+                    !string.IsNullOrWhiteSpace(d.Id) &&
+                    (NormalizedDeviceNameEquals(d.Name, savedName) ||
+                     (d.AliasNames != null && d.AliasNames.Any(a => NormalizedDeviceNameEquals(a, savedName)))));
+                if (byName != null)
+                {
+                    healed = !string.Equals(savedId, byName.Id, StringComparison.OrdinalIgnoreCase);
+                    return byName;
+                }
+            }
+
+            return null;
+        }
+
+        // Heals stale MMDevice GUIDs using normalized names/aliases while strictly preserving UseSameDeviceOnAllChannels.
+        internal static bool HealChannelDeviceGuids(
+            NovaSonicsConfig cfg,
+            IReadOnlyList<AudioDeviceModel> onlinePlayback,
+            IReadOnlyList<AudioDeviceModel> onlineCapture)
+        {
+            bool changed = false;
+
+            bool HealSlot(IReadOnlyList<AudioDeviceModel> pool, ref string? id, ref string? name)
+            {
+                var match = ResolveEndpointWithFallback(pool, id, name, out bool healed);
+                if (match == null || string.IsNullOrWhiteSpace(match.Id)) return false;
+
+                string normalized = NormalizeDeviceName(match.Name);
+                bool slotChanged = false;
+                if (healed)
+                {
+                    id = match.Id;
+                    slotChanged = true;
+                }
+                if (!string.IsNullOrEmpty(normalized) &&
+                    !string.Equals(name, normalized, StringComparison.OrdinalIgnoreCase))
+                {
+                    name = normalized;
+                    slotChanged = true;
+                }
+                return slotChanged;
+            }
+
+            string? mId = cfg.MasterDeviceId, mName = cfg.MasterDeviceName;
+            if (HealSlot(onlinePlayback, ref mId, ref mName)) { cfg.MasterDeviceId = mId; cfg.MasterDeviceName = mName; changed = true; }
+
+            string? gId = cfg.GameDeviceId, gName = cfg.GameDeviceName;
+            if (HealSlot(onlinePlayback, ref gId, ref gName)) { cfg.GameDeviceId = gId; cfg.GameDeviceName = gName; changed = true; }
+
+            string? mdId = cfg.MediaDeviceId, mdName = cfg.MediaDeviceName;
+            if (HealSlot(onlinePlayback, ref mdId, ref mdName)) { cfg.MediaDeviceId = mdId; cfg.MediaDeviceName = mdName; changed = true; }
+
+            string? cId = cfg.ChatDeviceId, cName = cfg.ChatDeviceName;
+            if (HealSlot(onlinePlayback, ref cId, ref cName)) { cfg.ChatDeviceId = cId; cfg.ChatDeviceName = cName; changed = true; }
+
+            string? micId = cfg.MicDeviceId, micName = cfg.MicDeviceName;
+            if (HealSlot(onlineCapture, ref micId, ref micName)) { cfg.MicDeviceId = micId; cfg.MicDeviceName = micName; changed = true; }
+
+            return changed;
+        }
+
         internal static bool DeviceNameMatches(string actualFriendlyName, string savedEntry)
         {
             if (string.IsNullOrWhiteSpace(actualFriendlyName) || string.IsNullOrWhiteSpace(savedEntry))
@@ -734,6 +811,16 @@ namespace NovaSonics.Services
                                         ?? sorted.FirstOrDefault(d => d.IsDefault);
                     CurrentDefaultCaptureDevice = tempCaptureDevices.FirstOrDefault(c => c.IsDefault);
 
+                    bool healedGuids;
+                    lock (_configService.SyncRoot)
+                    {
+                        healedGuids = HealChannelDeviceGuids(_configService.Config, activePriority, tempCaptureDevices);
+                    }
+                    if (healedGuids)
+                    {
+                        _configService.Save();
+                    }
+
                     lock (_watchdogStateLock)
                     {
                         _lastWatchdogActiveIds = new HashSet<string>(
@@ -811,9 +898,22 @@ namespace NovaSonics.Services
             }
             if (ok)
             {
+                string? captureName = null;
+                try
+                {
+                    using var enumerator = new MMDeviceEnumerator();
+                    using var capDev = enumerator.GetDevice(deviceId);
+                    if (capDev != null) captureName = NormalizeDeviceName(capDev.FriendlyName);
+                }
+                catch { }
+
                 lock (_configService.SyncRoot)
                 {
                     _configService.Config.MicDeviceId = deviceId;
+                    if (!string.IsNullOrEmpty(captureName))
+                    {
+                        _configService.Config.MicDeviceName = captureName;
+                    }
                 }
                 _configService.Save();
 
@@ -837,17 +937,37 @@ namespace NovaSonics.Services
         public bool SwitchToDevice(string deviceId) => SwitchToDeviceInternal(deviceId, preserveManualOverride: false);
 
         // Called only after Windows accepts the switch, under the config lock.
-        internal static void ApplyPlaybackSwitch(NovaSonicsConfig cfg, string deviceId, IReadOnlySet<string> activeIds)
+        internal static void ApplyPlaybackSwitch(
+            NovaSonicsConfig cfg,
+            string deviceId,
+            IReadOnlySet<string> activeIds,
+            string? deviceName = null)
         {
             string? previousDefaultId = cfg.MasterDeviceId;
-            string Resolve(string? route) =>
+            string? normalizedNewName = string.IsNullOrWhiteSpace(deviceName) ? null : NormalizeDeviceName(deviceName);
+
+            bool ShouldMigrate(string? route) =>
                 cfg.UseSameDeviceOnAllChannels || string.IsNullOrEmpty(route) || !activeIds.Contains(route) ||
-                string.Equals(route, previousDefaultId, StringComparison.OrdinalIgnoreCase) ? deviceId : route;
+                string.Equals(route, previousDefaultId, StringComparison.OrdinalIgnoreCase);
 
             cfg.MasterDeviceId = deviceId;
-            cfg.GameDeviceId = Resolve(cfg.GameDeviceId);
-            cfg.MediaDeviceId = Resolve(cfg.MediaDeviceId);
-            cfg.ChatDeviceId = Resolve(cfg.ChatDeviceId);
+            if (!string.IsNullOrEmpty(normalizedNewName)) cfg.MasterDeviceName = normalizedNewName;
+
+            if (ShouldMigrate(cfg.GameDeviceId))
+            {
+                cfg.GameDeviceId = deviceId;
+                if (!string.IsNullOrEmpty(normalizedNewName)) cfg.GameDeviceName = normalizedNewName;
+            }
+            if (ShouldMigrate(cfg.MediaDeviceId))
+            {
+                cfg.MediaDeviceId = deviceId;
+                if (!string.IsNullOrEmpty(normalizedNewName)) cfg.MediaDeviceName = normalizedNewName;
+            }
+            if (ShouldMigrate(cfg.ChatDeviceId))
+            {
+                cfg.ChatDeviceId = deviceId;
+                if (!string.IsNullOrEmpty(normalizedNewName)) cfg.ChatDeviceName = normalizedNewName;
+            }
         }
 
         private bool SwitchToDeviceInternal(string deviceId, bool preserveManualOverride)
@@ -912,7 +1032,7 @@ namespace NovaSonics.Services
 
             lock (_configService.SyncRoot)
             {
-                ApplyPlaybackSwitch(_configService.Config, deviceId, activeIds);
+                ApplyPlaybackSwitch(_configService.Config, deviceId, activeIds, targetName);
             }
             _configService.Save();
 
@@ -1034,13 +1154,19 @@ namespace NovaSonics.Services
                 catch { }
 
                 string? preferredNonNovaMicId;
+                string? preferredNonNovaMicName;
                 lock (_configService.SyncRoot)
                 {
                     preferredNonNovaMicId = _configService.Config.MicDeviceId;
+                    preferredNonNovaMicName = _configService.Config.MicDeviceName;
                 }
 
                 string? chosenCapId = null;
+                string? chosenCapName = null;
+                string? nameMatchedNonNovaId = null;
+                string? nameMatchedNonNovaName = null;
                 string? fallbackNonNovaId = null;
+                string? fallbackNonNovaName = null;
 
                 // Enumerate ALL capture endpoints and dispose every single MMDevice (no early break!)
                 var captureEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
@@ -1062,6 +1188,7 @@ namespace NovaSonics.Services
                             if (isCapNova && chosenCapId == null)
                             {
                                 chosenCapId = capId;
+                                chosenCapName = capName;
                             }
                         }
                         else if (!isCapNova)
@@ -1070,10 +1197,19 @@ namespace NovaSonics.Services
                                 string.Equals(capId, preferredNonNovaMicId, StringComparison.OrdinalIgnoreCase))
                             {
                                 chosenCapId = capId;
+                                chosenCapName = capName;
+                            }
+                            else if (nameMatchedNonNovaId == null &&
+                                     !string.IsNullOrEmpty(preferredNonNovaMicName) &&
+                                     NormalizedDeviceNameEquals(capName, preferredNonNovaMicName))
+                            {
+                                nameMatchedNonNovaId = capId;
+                                nameMatchedNonNovaName = capName;
                             }
                             else if (fallbackNonNovaId == null)
                             {
                                 fallbackNonNovaId = capId;
+                                fallbackNonNovaName = capName;
                             }
                         }
                     }
@@ -1084,7 +1220,11 @@ namespace NovaSonics.Services
                     }
                 }
 
-                chosenCapId ??= fallbackNonNovaId;
+                if (string.IsNullOrEmpty(chosenCapId))
+                {
+                    chosenCapId = nameMatchedNonNovaId ?? fallbackNonNovaId;
+                    chosenCapName = nameMatchedNonNovaName ?? fallbackNonNovaName;
+                }
                 if (string.IsNullOrEmpty(chosenCapId)) return;
 
                 _isSwitchingEndpoint = true;
@@ -1100,9 +1240,14 @@ namespace NovaSonics.Services
 
                 if (!isTargetNova)
                 {
+                    string normalizedCapName = NormalizeDeviceName(chosenCapName ?? string.Empty);
                     lock (_configService.SyncRoot)
                     {
                         _configService.Config.MicDeviceId = chosenCapId;
+                        if (!string.IsNullOrEmpty(normalizedCapName))
+                        {
+                            _configService.Config.MicDeviceName = normalizedCapName;
+                        }
                     }
                     _configService.Save();
                 }
@@ -1801,12 +1946,20 @@ namespace NovaSonics.Services
                         lock (_configService.SyncRoot)
                         {
                             var cfg = _configService.Config;
+                            string normTarget = NormalizeDeviceName(targetDevice.Name);
                             cfg.MasterDeviceId = targetDevice.Id;
+                            if (!string.IsNullOrEmpty(normTarget)) cfg.MasterDeviceName = normTarget;
                             if (cfg.UseSameDeviceOnAllChannels)
                             {
                                 cfg.GameDeviceId = targetDevice.Id;
                                 cfg.MediaDeviceId = targetDevice.Id;
                                 cfg.ChatDeviceId = targetDevice.Id;
+                                if (!string.IsNullOrEmpty(normTarget))
+                                {
+                                    cfg.GameDeviceName = normTarget;
+                                    cfg.MediaDeviceName = normTarget;
+                                    cfg.ChatDeviceName = normTarget;
+                                }
                             }
                         }
                         _configService.Save();
@@ -1850,9 +2003,11 @@ namespace NovaSonics.Services
 
                         if (matchedCap != null)
                         {
+                            string normCap = NormalizeDeviceName(matchedCap.Name);
                             lock (_configService.SyncRoot)
                             {
                                 _configService.Config.MicDeviceId = matchedCap.Id;
+                                if (!string.IsNullOrEmpty(normCap)) _configService.Config.MicDeviceName = normCap;
                             }
                             _configService.Save();
                         }

@@ -9,6 +9,7 @@ namespace NovaSonics.Services
 {
     [JsonSourceGenerationOptions(WriteIndented = true)]
     [JsonSerializable(typeof(NovaSonicsConfig))]
+    [JsonSerializable(typeof(HotkeyBinding))]
     internal sealed partial class NovaSonicsJsonContext : JsonSerializerContext
     {
     }
@@ -28,6 +29,7 @@ namespace NovaSonics.Services
         public event EventHandler? ConfigImported;
         public event EventHandler<bool>? UseSameDeviceOnAllChannelsChanged;
         public event EventHandler<bool>? GlobalHotkeysEnabledChanged;
+        public event EventHandler? HotkeyBindingsChanged;
 
         public void NotifyUseSameDeviceChanged(bool value)
         {
@@ -37,6 +39,11 @@ namespace NovaSonics.Services
         public void NotifyGlobalHotkeysEnabledChanged(bool value)
         {
             GlobalHotkeysEnabledChanged?.Invoke(this, value);
+        }
+
+        public void NotifyHotkeyBindingsChanged()
+        {
+            HotkeyBindingsChanged?.Invoke(this, EventArgs.Empty);
         }
 
         public ConfigService()

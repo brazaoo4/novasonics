@@ -28,12 +28,12 @@ flowchart TD
         MainVM["MainViewModel\n• Navigation & Header Telemetry\n• Zero-CPU Tray Idle State Enforcement (SetUiActive)\n• Dynamic GDI Battery Icon Generation"]
         MixerVM["MixerViewModel\n• Master/Game/Chat/Media/Mic Faders\n• Authentic Hardware Mic Card & Session Drag-Drop"]
         DeviceVM["DeviceManagerViewModel\n• Output/Input Priority Ordering & Offline Memory\n• Volume Mixer Cache Cleanup (PropertyStore + WinRT Reset)"]
-        EqVM["EqualizerViewModel\n• Hardware DAC Profile Slots (Game, Media, Voice, Custom)\n• Real-Time Volatile 0x33 Write & Debounced EEPROM Commit"]
-        HwVM["HardwareViewModel\n• Sidetone, Mic Gain, Sleep Timer, LEDs\n• Immediate Volatile Feedback + Debounced Flash Write\n• In-App One-Click GitHub Release Updater"]
+        EqVM["EqualizerViewModel\n• Persisted Profile Slots (Game, Media, Voice, Custom) + Named Custom Presets\n• Gen 2 Hardware EQ Targets (2.4 GHz, Bluetooth, Mic) & AutoEQ .txt Import\n• Real-Time Volatile 0x33 Write & Debounced EEPROM Commit"]
+        HwVM["HardwareViewModel\n• Sidetone, Mic Gain, Sleep Timer, LEDs & Read-Only BT Telemetry\n• Customizable Global Hotkeys, Per-Device Volume & Switch Feedback\n• In-App One-Click GitHub Release Updater"]
     end
 
     subgraph UI["WPF Views & Win32 Shell Integration"]
-        Window["MainWindow + HwndSource Hook\n• Global Hotkeys (Ctrl+Alt+...)\n• IsVisibleChanged / StateChanged Zero-CPU Pause Hooks"]
+        Window["MainWindow + HwndSource Hook\n• Customizable Global Hotkeys (Incl. Mic Mute) & Dynamic Tray Quick Menu\n• IsVisibleChanged / StateChanged Zero-CPU Pause Hooks"]
         Views["Tab Views\n• MixerView (Authentic Hardware Mic Card)\n• DeviceManagerView (Priority & Status Badges)\n• EqualizerView (Hardware DAC Profile Slots & 10-Band Sliders)\n• HardwareView (Headset Flash Config, Updates & Battery Gauge)"]
         Crash["App.xaml.cs Global Fault Tolerance\n• Rolling 1 MB %APPDATA%\\NovaSonics\\crash.log\n• DispatcherUnhandledException & UnobservedTaskException"]
     end
@@ -88,7 +88,9 @@ Manages low-level, lock-synchronized (`_ioLock`) USB HID communication with the 
   * On Resume: Waits `2500ms` for USB root hubs to settle, re-opens fresh HID streams, and performs a single `0xB0` status read.
   * Immediately tears down broken HID handles on `IOException`/`ObjectDisposedException` or 2 consecutive command timeouts, and yields `_commandStream` cleanly whenever `SteelSeriesEngine` is running.
 * **Passive-First Sync & Firmware Command Pacing**:
-  * Relies primarily on `_syncStream` (`0xFF00`) configured with `ReadTimeout = Timeout.Infinite` for zero-exception blocking overlapped HID reads (`0xB9` power, `0xB7` battery, `0xBB` charging, `0x45` ChatMix, plus passive setting syncs) and `HidSharp.DeviceList.Local.Changed` / `WM_DEVICECHANGE` for instant USB arrival/removal. `CloseStreams()`/`CloseSyncStreamOnly()` immediately aborts any blocked read via `WinHidStream`'s `_closeEventHandle`, and `_syncWakeEvent` parks the reader at 0 Hz while suspended or unplugged.
+  * Relies primarily on `_syncStream` (`0xFF00`) configured with `ReadTimeout = Timeout.Infinite` for zero-exception blocking overlapped HID reads (`0xB9` power, `0xB7` battery, `0xBB` charging, `0x45` ChatMix, `0x52` physical mic mute toggle where `payload[3] = micEnabled`, plus passive setting syncs) and `HidSharp.DeviceList.Local.Changed` / `WM_DEVICECHANGE` for instant USB arrival/removal. `CloseStreams()`/`CloseSyncStreamOnly()` immediately aborts any blocked read via `WinHidStream`'s `_closeEventHandle`, and `_syncWakeEvent` parks the reader at 0 Hz while suspended or unplugged.
+  * Parses `0xB0` byte `8` (`bt_power_default`: `0=Off`, `1=On`), byte `9` (`bt_call_default`: `0=Do nothing`, `1=-12 dB`, `2=Mute game`) as read-only Bluetooth telemetry (write opcodes remain unverified), and byte `10` (`mic_mute`) into `HeadsetStatusModel.IsHardwareMicMuted` consistently with `0x52`.
+  * Exposes `HeadsetStatusModel.IsGen2PeqSupported` (`!LegacyBatteryScalePids.Contains(_activePid)`) and supports per-target coalesced Gen 2 PEQ writes (`0x00` 2.4 GHz, `0x01` Bluetooth, `0x02` Microphone using Low Shelf `4` / Peaking `1` / High Shelf `5` filter types) with the same 60ms coalescing and 2.5s debounced `0x09` EEPROM commit.
   * Limits safety-net `0xB0` heartbeats to `10s` online / `15s` offline (`10s` quiet while unpaired/pairing `0x00`/`0x01`), enforces `35ms` inter-command spacing (`> 30ms` `.edevice` spec) and `1500ms` post-connect settle before `0x20`/`0xA0` readback, and never performs unsolicited `0x37`/`0x09` writes on connect.
 
 #### 2. `WasapiSessionMixer.cs` (Per-App WASAPI Mixer & Zero-CPU Engine)
@@ -138,6 +140,9 @@ Uses NAudio 3's `MMDeviceNotificationClient` (source-generated COM via `ComWrapp
   * Supplements `IMMNotificationClient` and `WM_DEVICECHANGE` with a lightweight `10s` MTA watchdog that detects missed endpoint arrivals/removals (e.g., after Modern Standby S0ix or `AudioSrv` restarts) and automatically refreshes notification registration.
   * Deduplicates playback endpoints across three passes—exact `FriendlyName`, `NormalizeDeviceName()` (stripping Windows USB `(2- ...)` prefixes), and hardware profile key (Bluetooth MAC + service GUID across `INTELAUDIO`/`BTHENUM`, or non-base `PKEY_Device_ContainerId` + `FormFactor`)—while preserving simultaneously active dual endpoints, filtering unreferenced `NotPresent`/`Disabled` ghosts, inheriting priority from absorbed aliases, and enabling one-click **Forget** removal of stale offline entries in Device Manager.
   * Retries failed switches during Bluetooth A2DP / HDMI activation (up to 3× @ `1200ms`) without poisoning `_knownOnlineDeviceIds`, and runs a `1500ms` post-connect verification pass to defeat Windows PnP snap-backs.
+* **Per-Device Master Volume Memory & Durable Channel Routing**:
+  * When `RememberVolumePerDevice` (default `true`) is enabled, `NovaSonicsConfig.DeviceMasterVolumes` records each output's Master volume keyed by normalized device name (`DeviceSwitchService.NormalizeDeviceName`). Output switches restore the target device's remembered volume inside `WasapiSessionMixer.RebindEndpoint` (before hooking `OnVolumeNotification`) and `MixerViewModel.RebindSelectedDevices` without feedback loops or overwriting the prior device's saved volume.
+  * Normalized fallback names (`MasterDeviceName`, `GameDeviceName`, `MediaDeviceName`, `ChatDeviceName`, `MicDeviceName`) are persisted alongside MMDevice GUIDs; when a saved GUID disappears after USB re-enumeration, driver updates, or Bluetooth re-pairing, `DeviceSwitchService.HealChannelDeviceGuids` matches online endpoints by normalized name or `AliasNames` and heals the stored GUID while strictly preserving `UseSameDeviceOnAllChannels`.
 * **Sleep/Wake Suppression**:
   * Uses `SystemPowerMonitor` (`PowerRegisterSuspendResumeNotification` + `PowerModeChanged`) to suppress switching during S3 and Modern Standby `S0ix` suspend, then re-registers `IMMNotificationClient` and re-evaluates priority after a `2500ms` wake settle delay.
 * **Registry PropertyStore Sanitizer & Application Unpinning (`PurgeStalePropertyStoreKeys`)**:
@@ -167,7 +172,7 @@ Routes individual mixer channels (`Game`, `Media`, `Chat`, `Mic`) to specific ph
 Provides autonomous, one-click in-place application updates for both Installed (`Inno Setup`) and Portable (`ZIP`) installations directly from the Settings tab:
 * **Installation Mode Detection**:
   * Detects presence of `unins000.exe` in `AppContext.BaseDirectory` to identify `IsInstalledVersion`.
-  * Exposes `CurrentVersionDisplay` (e.g. `v2.0.0 (Installed)` or `v2.0.0 (Portable)`).
+  * Exposes `CurrentVersionDisplay` (e.g. `v2.1.0 (Installed)` or `v2.1.0 (Portable)`).
 * **GitHub Releases API Query & Origin Validation**:
   * Queries `https://api.github.com/repos/brazaoo4/novasonics/releases/latest` with a 10s timeout and `User-Agent: NovaSonics-Updater`.
   * Enforces HTTPS GitHub release URLs (`github.com/brazaoo4/novasonics/releases/download/`) for both payload and `SHA256SUMS.txt` assets, validates every HTTP redirect hop (`AllowAutoRedirect = false`) against GitHub release CDN HTTPS hosts only, and requires both verified assets before advertising `IsUpdateAvailable`.
@@ -202,11 +207,11 @@ The Arctis Nova 7 wireless transceiver features a 10-band hardware digital-to-an
 * **Gain Range**: $-10.0\text{ dB}$ to $+10.0\text{ dB}$ (in $0.5\text{ dB}$ increments).
 * **Hardware Encoding**:
   $$\text{byteValue} = \text{round}(2 \times (10.0 + \text{gainDb})) \in [0..40] \quad (\text{where } 0.0\text{ dB} = 20 = \text{0x14})$$
-* **Profile Slots**:
-  * `🎮 GAME`: Competitive tuning (Smiley FPS, Deep Bass, Footsteps / Focus, Flat).
-  * `🎵 MEDIA`: Music and cinematic tuning (Music Bass, Movie Immersion, Vocal Clarity, Flat).
-  * `🎙️ VOICE`: Communication tuning (Voice Clarity, Warm Voice, Podcast / Broadcast, Flat).
-  * `⚙️ CUSTOM`: Fully customizable 10-band curve.
+* **Profile Slots, Named Presets, Gen 2 Targets & AutoEQ Import**:
+  * `SelectedEqualizerProfile` persists the active 2.4 GHz profile (`Game`, `Media`, `Voice`, `Custom`) across restarts without sending unsolicited HID packets at startup.
+  * User-defined named presets (`CustomEqualizerPresets`) can be created, recalled, and deleted in `EqualizerView` and recalled directly from the system tray **EQ Profile** menu, preserving one-step EQ `Undo`.
+  * `AutoEqParser` imports `.txt` files (max `256 KB`) in either `GraphicEQ:` format (log-frequency interpolation onto the 10 Nova 7 bands) or EqualizerAPO `Filter N: ON PK/LS/HS` format (evaluating the combined biquad magnitude response at `96 kHz` reference sample rate), clamping to `[-10, +10] dB` in `0.5 dB` steps.
+  * Gen 2 / Upgrade headsets (`IsGen2PeqSupported`) additionally expose a hardware target selector (`2.4 GHz` `0x00` / `Bluetooth` `0x01` / `Mic` `0x02`) with per-target persistence in `TargetEqualizerBands` / `TargetEqualizerPresets`.
 * **Volatile vs. Non-Volatile Commits**:
   * Adjusting any slider coalesces updates (`60ms` latest-value-wins) and sends opcode `0x33` (with `35ms` command spacing) into headset volatile RAM for smooth feedback without HID queuing lag.
   * Opcode `0x09` is debounced by 2.5 seconds or triggered explicitly via `Save to Headset`.
@@ -241,7 +246,7 @@ The Arctis Nova 7 wireless transceiver features a 10-band hardware digital-to-an
 
 | Opcode | Direction | Function | Payload Layout (`byte[]` 1-indexed after Report ID `0x00`) |
 | :--- | :--- | :--- | :--- |
-| `0xB0` | R/W Query | Read Status, Battery & ChatMix | **Req**: `[0x00, 0xB0]`<br>**Resp**: `[2]` = ConnState (`0..2` Offline, `3` Online), `[3]` = Battery (`1..100` or `0..4`), `[4]` = Charging (`1` = Charging), `[5]` = Game Atten (`0..100`), `[6]` = Chat Atten (`0..100`) |
+| `0xB0` | R/W Query | Read Status, Battery, BT Telemetry & ChatMix | **Req**: `[0x00, 0xB0]`<br>**Resp**: `[2]` = ConnState (`0..2` Offline, `3` Online), `[3]` = Battery (`1..100` or `0..4`), `[4]` = Charging (`1` = Charging), `[5]` = Game Atten (`0..100`), `[6]` = Chat Atten (`0..100`), `[8]` = `bt_power_default` (`0` Off, `1` On), `[9]` = `bt_call_default` (`0` Do nothing, `1` -12 dB, `2` Mute game), `[10]` = `mic_mute` (`!= 0` Muted) |
 | `0x20` | R/W Query | Read Audio Hardware Registers | **Req**: `[0x00, 0x20]`<br>**Resp**: `[2]` = Mic Gain (`0..7`), `[3]` = Sidetone (`0` Off, `1` Low, `2` Med, `3` High), `[4]` = Volume Limiter (`0` Off, `1` On) |
 | `0xA0` | R/W Query | Read UX Hardware Registers | **Req**: `[0x00, 0xA0]`<br>**Resp**: `[2]` = Sleep Timer Minutes (`0..255`), `[3]` = Mic Mute LED Brightness (`0` Off, `1` Low, `2` Med, `3` High) |
 | `0x33` | Write | Write Hardware DAC Equalizer | • **Gen 1 (`0x2202`)**: `[0x00, 0x33, b0..b9, 0x00]` (10 graphic bands, `round(2 * (10.0 + dB))` $\in [0..40]$).<br>• **Gen 2 / Upgrade (`0x22A1`, `0x227E`)**: 4-packet Parametric EQ sequence: (1) `0xA7` Name (`connection_type = 0x00` 2.4G, `0x01` BT, `0x02` Mic), (2) `0x33` PEQ (10 bands of `uint16 freq LE, uint8 filter_type 1, int8 gain*10, uint16 q_factor 1414 LE`), (3) `0x27` Update Complete, (4) `0x09` Flash Commit. |
@@ -255,6 +260,7 @@ The Arctis Nova 7 wireless transceiver features a 10-band hardware digital-to-an
 | `0xB7` | Interrupt | Battery Level Changed | **Event (`_syncStream`)**: `[2]` = Battery Level |
 | `0xB9` | Interrupt | Headset Wireless Power Changed | **Event (`_syncStream`)**: `[2]` = Connection State (`0x03` = Online, `0x02` = Offline) |
 | `0xBB` | Interrupt | Charging State Changed | **Event (`_syncStream`)**: `[2]` = Charging (`0x01` = Charging) |
+| `0x52` | Interrupt | Physical Mic Mute Toggled | **Event (`_syncStream`)**: `[3]` = `micEnabled` (`0x00` = Muted, non-zero = Unmuted) |
 
 ### 5.3 Windows COM, WinRT & Win32 Constants
 * **Single-Instance Synchronization (`App.xaml.cs`)**:
@@ -268,9 +274,12 @@ The Arctis Nova 7 wireless transceiver features a 10-band hardware digital-to-an
   * `ab3d4648-e242-459f-b02f-541c70306324` (Windows 10 20H1+ / Windows 11 21H2–24H2+)
   * `2a59116d-6c4f-45e0-a74f-707e3fef9258` (Windows 10 1809–1909)
   * `a668fb11-7e5a-40e2-830d-6835b39b8798` (Windows 11 Insider / newer builds)
-* **Global Hotkeys (`MainWindow.xaml.cs`, `MOD_CONTROL | MOD_ALT = 0x0003`)**:
-  * `9001` (`Ctrl+Alt+Up`, `0x26`): Switch to Previous Playback Device
-  * `9002` (`Ctrl+Alt+Down`, `0x28`): Switch to Next Playback Device
-  * `9003` (`Ctrl+Alt+Plus`, `0xBB`): Master Volume `+5%`
-  * `9004` (`Ctrl+Alt+Minus`, `0xBD`): Master Volume `-5%`
-  * `9005` (`Ctrl+Alt+M`, `0x4D`): Toggle Master Mute
+* **Customizable Global Hotkeys (`MainWindow.xaml.cs`, persisted in `NovaSonicsConfig.HotkeyBindings`, defaults shown)**:
+  * `9001` (`PreviousDevice`, default `Ctrl+Alt+Up`): Switch to Previous Playback Device (optional toast via `ShowHotkeyNotifications`)
+  * `9002` (`NextDevice`, default `Ctrl+Alt+Down`): Switch to Next Playback Device (optional toast via `ShowHotkeyNotifications`)
+  * `9003` (`VolumeUp`, default `Ctrl+Alt+Plus`): Master Volume `+5%`
+  * `9004` (`VolumeDown`, default `Ctrl+Alt+Minus`): Master Volume `-5%`
+  * `9005` (`ToggleMasterMute`, default `Ctrl+Alt+M`): Toggle Master Mute
+  * `9006` (`ToggleMicMute`, default `Ctrl+Alt+Shift+M`): Toggle Mic Mute (optional toast via `ShowHotkeyNotifications`)
+* **Dynamic System Tray Quick Menu (`MainWindow.xaml.cs`)**:
+  * Populated on `ContextMenuStrip.Opening` strictly from cached in-memory ViewModel state (zero COM enumeration on open, zero background timers), disposing replaced `ToolStripItem` trees on every rebuild. Includes read-only headset/output status header, **Output Device** & **Input Mic** submenus, **EQ Profile** submenu (built-in profiles + saved named custom presets), checkable **Mute Master** / **Mute Mic**, **Open NovaSonics**, and **Exit**.

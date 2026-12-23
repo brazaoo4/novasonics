@@ -44,6 +44,29 @@ namespace NovaSonics.Views
                     "Reset to flat", vm.ResetFlatCommand);
         }
 
+        private void SavePreset_Click(object sender, RoutedEventArgs e)
+        {
+            if (DataContext is EqualizerViewModel vm && Window.GetWindow(this) is MainWindow window)
+            {
+                string? initial = vm.IsNamedCustomPreset(vm.SelectedPreset) ? vm.SelectedPreset : null;
+                window.ShowPanel("Save EQ preset", new SavePresetPanel(vm, initial));
+            }
+        }
+
+        private void ImportAutoEq_Click(object sender, RoutedEventArgs e)
+        {
+            if (DataContext is not EqualizerViewModel vm) return;
+            var ofd = new OpenFileDialog
+            {
+                Title = "Import AutoEQ file",
+                Filter = "AutoEQ text files (*.txt)|*.txt|All files (*.*)|*.*"
+            };
+            if (ofd.ShowDialog() == true)
+            {
+                vm.ImportAutoEqFromFile(ofd.FileName);
+            }
+        }
+
         private void Band_Changed(object sender, RoutedPropertyChangedEventArgs<double> e) => Plot?.InvalidateVisual();
 
         private void Band_Down(object sender, MouseButtonEventArgs e) => BeginBandEdit(sender);

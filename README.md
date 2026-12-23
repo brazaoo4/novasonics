@@ -54,24 +54,29 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
   Hardware interrupt-driven (`MI_03` / `Col02`) ChatMix tracking. Turning the physical dial on the headset instantly attenuates Game vs. Chat audio non-destructively in Windows.
 - **⚡ 100% Pure Native WinRT Audio Routing**:
   Per-channel routing (`GAME`, `MEDIA`, `CHAT`, `MIC`) implemented via native C# COM/WinRT interop (`Windows.Media.Internal.AudioPolicyConfig` / `IAudioPolicyConfigFactory`). Zero external binaries, sub-millisecond execution (<1ms).
-- **🎚️ 10-Band Hardware DAC Parametric EQ**:
-  Directly programmes the headset DSP's onboard digital-to-analog converter with 4 profile slots (`GAME`, `MEDIA`, `VOICE`, `CUSTOM`). Settings persist in headset hardware even when plugged into a PlayStation, Nintendo Switch, or phone.
+- **🎚️ 10-Band Hardware DAC Parametric EQ, Named Presets & AutoEQ Import**:
+  Directly programmes the headset DSP's onboard digital-to-analog converter with persisted 2.4 GHz profile slots (`Game`, `Media`, `Voice`, `Custom`), Gen 2 hardware **Bluetooth** (`0x01`) and **Mic** (`0x02`) EQ banks, user-saved named custom presets, one-step EQ Undo, and direct **AutoEQ `.txt`** import (`GraphicEQ:` & EqualizerAPO `PK`/`LS`/`HS` filters). Settings persist in headset hardware even when plugged into a PlayStation, Nintendo Switch, or phone.
+- **🎙️ Live Physical Mic Mute Sync & Read-Only Bluetooth Telemetry**:
+  Tracks the physical headset mic mute button in real time via `0xB0` / `0x52` interrupts with distinct hardware-muted indicators on the Mic strip, Headset panel, and tray tooltip, alongside read-only Bluetooth startup and call-attenuation telemetry in Settings.
 - **🛡️ EEPROM Flash Wear Protection**:
-  Slider adjustments coalesce (60ms latest-value-wins) and execute in volatile RAM with firmware-compliant `35ms` command spacing. An intelligent 2.5-second debounce timer commits to EEPROM (`0x09`) only when adjustments settle, protecting headset flash memory from premature wear.
-- **🔄 Intelligent Endpoint Auto-Switching**:
-  Monitors physical wireless power state (`PowerStateChanged`). When the headset turns on, output seamlessly switches to Nova 7. When powered off, output immediately falls back to your speakers or secondary device.
+  Slider adjustments coalesce per target (60ms latest-value-wins) and execute in volatile RAM with firmware-compliant `35ms` command spacing. An intelligent 2.5-second debounce timer commits to EEPROM (`0x09`) only when adjustments settle, protecting headset flash memory from premature wear.
+- **🔄 Intelligent Endpoint Auto-Switching, Per-Device Volume Memory & Durable Routing**:
+  Monitors physical wireless power state (`PowerStateChanged`) for seamless headset/speaker fallback, remembers each output device's last Master volume across switches (toggleable in Settings), and automatically heals channel routing across Windows MMDevice GUID changes via normalized device name matching.
+- **📋 Rich System Tray Quick Menu**:
+  On-demand tray menu populated from cached state with live headset & output status, **Output Device**, **Input Mic**, and **EQ Profile** (including saved custom presets) submenus, plus checkable **Mute Master** and **Mute Mic** toggles—all at 0.0% idle CPU.
 - **🧹 Volume Mixer Cache Purge**:
   One-click cleanup of Windows Volume Mixer ghost sliders, legacy Sonar keys, and persisted per-app routing (`HKCU\...\PropertyStore` + `ClearAllPersistedApplicationEndpoints`).
 - **🔋 Live Dynamic Battery Tray Icon**:
   Pixel-perfect GDI battery gauge rendered live in the system tray with distinct charging colors and configurable Windows toast notifications (default `30%`, range `10%–50%`).
 - **🔄 One-Click Verified In-App Updates**:
   Built-in GitHub Release updater in the Settings tab supporting both Installed (Inno Setup) and Portable (ZIP) editions with SHA-256 (`SHA256SUMS.txt`) verification, automatic obsolete-file cleanup, Settings update indicator badge, and a standalone `update-portable.ps1` CLI script.
-- **⌨️ Global Hotkeys** *(toggleable in Settings with live conflict detection)*:
+- **⌨️ Customizable Global Hotkeys & Switch Feedback** *(rebindable in Settings with duplicate prevention, live per-action conflict detection & optional toast feedback)*:
   - `Ctrl + Alt + Up`: Switch to Previous Playback Device
   - `Ctrl + Alt + Down`: Switch to Next Playback Device
   - `Ctrl + Alt + Plus (+)`: Master Volume +5%
   - `Ctrl + Alt + Minus (-)`: Master Volume -5%
   - `Ctrl + Alt + M`: Toggle Master Mute
+  - `Ctrl + Alt + Shift + M`: Toggle Mic Mute
 
 ---
 
@@ -101,7 +106,7 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 ## 🚀 Installation
 
 ### Option 1: Inno Setup Installer (Recommended)
-1. Download the latest installer `NovaSonics-Setup-v2.0.0.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
+1. Download the latest installer `NovaSonics-Setup-v2.1.0.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
 2. Run the setup wizard.
    - Choose whether to create a desktop shortcut.
    - Choose whether to launch automatically with Windows (minimized to system tray).
@@ -111,7 +116,7 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 > **Windows SmartScreen Note**: Because NovaSonics is a freshly built community open-source application without an expensive commercial EV code-signing certificate, Windows SmartScreen may display an alert. Click **"More info"** and then **"Run anyway"**. You can inspect 100% of the source code in this repository.
 
 ### Option 2: Portable Archive (.zip)
-1. Download `NovaSonics-v2.0.0-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
+1. Download `NovaSonics-v2.1.0-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
 2. Extract the archive into any folder (e.g. `C:\Tools\NovaSonics`).
 3. Run `NovaSonics.exe`. Settings are saved to `%APPDATA%\NovaSonics\config.json`.
 

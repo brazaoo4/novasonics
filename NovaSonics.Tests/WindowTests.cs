@@ -215,7 +215,7 @@ public sealed partial class ViewModelTests
         Pump();
     }
 
-    private static void CheckHiddenMessages(MainWindow window, FakeDeviceSwitchService devices, FakeHeadsetService headset, FakeAudioMixerService audio)
+    private static void CheckHiddenMessages(MainWindow window, FakeDeviceSwitchService devices, FakeHeadsetService headset, FakeAudioMixerService audio, FakeNotificationService toast, FakeConfigService config)
     {
         // Drive the normal message handler directly. No system shortcuts are
         // registered and no messages are posted to another window.
@@ -236,6 +236,32 @@ public sealed partial class ViewModelTests
         Assert.Equal(volume, audio.MasterVolume, 4);
         Hotkey(9005);
         Assert.True(audio.MasterMuted);
+
+        // Toggle Mic Mute via global hotkey (9006) + ShowHotkeyNotifications toast check
+        int toastsBefore = toast.CustomToasts.Count;
+        config.Config.ShowHotkeyNotifications = true;
+        Hotkey(9006);
+        Assert.True(audio.MicMuted);
+        Assert.Equal(toastsBefore + 1, toast.CustomToasts.Count);
+        Assert.Equal("Microphone", toast.CustomToasts[^1].Title);
+
+        config.Config.ShowHotkeyNotifications = false;
+        Hotkey(9006);
+        Assert.False(audio.MicMuted);
+        Assert.Equal(toastsBefore + 1, toast.CustomToasts.Count);
+
+        // Verify customizable hotkey registration core skips cleared items and reports per-action conflicts
+        var registered = new List<(int Id, uint Mods, uint Vk)>();
+        config.Config.HotkeyBindings![HotkeyActions.VolumeDown] = new HotkeyBinding(); // cleared
+        window.ApplyGlobalHotkeyRegistrationCore(true, (id, mods, vk) =>
+        {
+            registered.Add((id, mods, vk));
+            return id != 9006; // simulate OS conflict on ToggleMicMute
+        });
+        Assert.Equal(5, registered.Count);
+        Assert.DoesNotContain(registered, r => r.Id == 9004);
+        Assert.Contains(registered, r => r.Id == 9006 && r.Mods == (HotkeyBinding.ModControl | HotkeyBinding.ModAlt | HotkeyBinding.ModShift) && r.Vk == 0x4D);
+
         int checks = devices.TopologyChecks;
         foreach (int kind in new[] { 0x8000, 0x8004, 7 })
         {
@@ -245,6 +271,75 @@ public sealed partial class ViewModelTests
         Assert.Equal(checks + 3, devices.TopologyChecks);
         Assert.Equal(3, headset.TopologyChanges);
         Assert.False(audio.SetActiveCalls.Last());
+    }
+
+    private static void CheckTrayMenuAndTooltips(MainWindow window, MainViewModel vm, FakeHeadsetService headset, FakeDeviceSwitchService devices, FakeAudioMixerService audio)
+    {
+        var hs = headset.Status;
+        hs.IsDeviceConnected = true;
+        hs.IsHeadsetOnline = true;
+        hs.BatteryPercent = 82;
+        hs.IsCharging = true;
+        hs.IsHardwareMicMuted = true;
+        Assert.Contains("82%", MainWindow.FormatTrayTooltip(hs));
+        Assert.Contains("Mic muted", MainWindow.FormatTrayTooltip(hs));
+        Assert.True(MainWindow.FormatTrayTooltip(hs).Length <= 63);
+
+        vm.EqualizerVM.SaveCustomPreset("Arena Custom", out _);
+
+        using var menu = new System.Windows.Forms.ContextMenuStrip();
+        window.PopulateTrayMenu(menu);
+
+        var items = menu.Items.Cast<System.Windows.Forms.ToolStripItem>().ToList();
+        Assert.Contains(items, i => !i.Enabled && i.Text != null && i.Text.Contains("Online · 82% · Charging · Mic muted"));
+        Assert.Contains(items, i => !i.Enabled && i.Text != null && i.Text.StartsWith("Output:", StringComparison.Ordinal));
+
+        var outputSub = Assert.IsType<System.Windows.Forms.ToolStripMenuItem>(items.Single(i => i.Text == "Output Device"));
+        var outputChildren = outputSub.DropDownItems.OfType<System.Windows.Forms.ToolStripMenuItem>().ToList();
+        Assert.Contains(outputChildren, c => c.Text == vm.MixerVM.SelectedMasterDevice!.Name && c.Checked);
+        Assert.Contains(outputChildren, c => c.Text == "Next Output Device");
+
+        var micSub = Assert.IsType<System.Windows.Forms.ToolStripMenuItem>(items.Single(i => i.Text == "Input Mic"));
+        var micChildren = micSub.DropDownItems.OfType<System.Windows.Forms.ToolStripMenuItem>().ToList();
+        Assert.Contains(micChildren, c => c.Text == vm.MixerVM.SelectedMicDevice!.Name && c.Checked);
+
+        var eqSub = Assert.IsType<System.Windows.Forms.ToolStripMenuItem>(items.Single(i => i.Text == "EQ Profile"));
+        var eqChildren = eqSub.DropDownItems.OfType<System.Windows.Forms.ToolStripMenuItem>().ToList();
+        Assert.Contains(eqChildren, c => c.Text == "Game");
+        Assert.Contains(eqChildren, c => c.Text == "Media");
+        Assert.Contains(eqChildren, c => c.Text == "Voice");
+        Assert.Contains(eqChildren, c => c.Text == "Custom");
+        Assert.Contains(eqChildren, c => c.Text == "Arena Custom" && c.Checked);
+
+        var muteMaster = Assert.IsType<System.Windows.Forms.ToolStripMenuItem>(items.Single(i => i.Text == "Mute Master"));
+        var muteMic = Assert.IsType<System.Windows.Forms.ToolStripMenuItem>(items.Single(i => i.Text == "Mute Mic"));
+        Assert.Equal(vm.MixerVM.MasterMuted, muteMaster.Checked);
+        Assert.Equal(vm.MixerVM.MicMuted, muteMic.Checked);
+        muteMic.PerformClick();
+        Assert.True(audio.MicMuted);
+        muteMic.PerformClick();
+        Assert.False(audio.MicMuted);
+
+        // Rebuild menu cleanly disposes replaced top-level and submenu items without leaking or throwing
+        bool headerDisposed = false;
+        bool subItemDisposed = false;
+        items[0].Disposed += (_, _) => headerDisposed = true;
+        outputChildren[0].Disposed += (_, _) => subItemDisposed = true;
+        hs.IsDeviceConnected = false;
+        hs.IsHeadsetOnline = false;
+        hs.IsHardwareMicMuted = false;
+        hs.IsCharging = false;
+        window.PopulateTrayMenu(menu);
+        Assert.True(headerDisposed);
+        Assert.True(subItemDisposed);
+        Assert.Contains(menu.Items.Cast<System.Windows.Forms.ToolStripItem>(), i => !i.Enabled && i.Text == "Receiver disconnected");
+
+        // Restore headset state and delete temp preset
+        hs.IsDeviceConnected = true;
+        hs.IsHeadsetOnline = true;
+        hs.BatteryPercent = 78;
+        vm.EqualizerVM.DeleteSelectedPresetCommand.Execute(null);
+        MainWindow.DisposeToolStripItems(menu.Items);
     }
 
     private static void ExerciseWindow()
@@ -739,6 +834,11 @@ public sealed partial class ViewModelTests
             CheckSwitch(compactLink);
             Assert.True(cfg.UseSameDeviceOnAllChannels);
             Go("Headset menu");
+            hs.IsHardwareMicMuted = true;
+            Pump();
+            Assert.Contains(Children<TextBlock>(window.DialogContent), t => t.IsVisible && t.Text == "Headset mic muted");
+            hs.IsHardwareMicMuted = false;
+            Pump();
             Children<ComboBox>(window.DialogContent).Single().SetCurrentValue(ComboBox.SelectedIndexProperty, 3);
             Go("Headset settings");
             Assert.Equal("Headset", vm.HardwareVM.Section);
@@ -832,6 +932,21 @@ public sealed partial class ViewModelTests
             Go("Custom");
             Go("Game");
             Assert.Equal("Custom", Children<ComboBox>(window).Single(c => c.IsVisible).SelectedItem);
+            // Exercise Gen 2 EQ target selector & SavePresetPanel dialog
+            hs.IsGen2PeqSupported = true;
+            Pump();
+            Go("Bluetooth");
+            Assert.Equal(EqualizerTarget.Bluetooth, vm.EqualizerVM.SelectedTarget);
+            Go("Mic");
+            Assert.Equal(EqualizerTarget.Microphone, vm.EqualizerVM.SelectedTarget);
+            Go("2.4 GHz");
+            Assert.Equal(EqualizerTarget.Wireless24G, vm.EqualizerVM.SelectedTarget);
+            hs.IsGen2PeqSupported = false;
+            Pump();
+            Go("Save preset");
+            Assert.True(window.Overlay.IsVisible);
+            Go("Cancel");
+            Assert.False(window.Overlay.IsVisible);
             Go("Save now");
             Assert.Contains("Committed", vm.EqualizerVM.StatusMessage);
             KeyPress(band, Key.Up);
@@ -905,6 +1020,7 @@ public sealed partial class ViewModelTests
             Go("App routing");
             Save("routing-overflow");
             Go("Done");
+            CheckTrayMenuAndTooltips(window, vm, headset, devices, audio);
             audio.ActiveSessions.Clear();
             audio.RefreshSessions();
             devices.ActivePlaybackDevices.Clear();
@@ -924,7 +1040,7 @@ public sealed partial class ViewModelTests
             Go("Close");
             Assert.False(window.IsVisible);
             Assert.False(audio.SetActiveCalls.Last());
-            CheckHiddenMessages(window, devices, headset, audio);
+            CheckHiddenMessages(window, devices, headset, audio, toast, config);
             window.BringToFront();
             Assert.True(audio.SetActiveCalls.Last());
             vm.HardwareVM.StartMinimizedToTray = false;
