@@ -10,6 +10,44 @@ namespace NovaSonics.Tests;
 
 public sealed class DeviceAndAudioHelpersTests
 {
+    [Theory]
+    [InlineData("NovaSonics.Tests", "NovaSonics.Tests")]
+    [InlineData("Music.Player.Desktop", "Music.Player.Desktop")]
+    [InlineData(@"C:\Apps\Music.Player.Desktop.EXE", "Music.Player.Desktop")]
+    [InlineData("spotify.exe", "spotify")]
+    [InlineData("SystemSounds", null)]
+    [InlineData(@"C:\Windows\System32\AUDIODG.EXE", null)]
+    [InlineData(".exe", null)]
+    [InlineData(" ", null)]
+    public void Routing_PreservesDottedProcessNamesAndExcludesSystemSessions(string input, string? expected)
+    {
+        Assert.Equal(expected, AudioPolicyConfigInterop.GetRoutableProcessName(input));
+    }
+
+    [Theory]
+    [InlineData("audiodg.exe", "audiodg")]
+    [InlineData(@"C:\Apps\Music.Player.Desktop.EXE", "Music.Player.Desktop")]
+    [InlineData(" ", null)]
+    public void NormalizeProcessName_StripsOnlyExeExtension(string input, string? expected)
+    {
+        Assert.Equal(expected, AudioPolicyConfigInterop.NormalizeProcessName(input));
+    }
+
+    [Fact]
+    public void PowerOffFallback_RequiresAutoAndEitherRule()
+    {
+        foreach (bool auto in new[] { false, true })
+        foreach (bool boot in new[] { false, true })
+        foreach (bool powerOff in new[] { false, true })
+        {
+            var config = new NovaSonicsConfig
+            {
+                AutoSwitchEnabled = auto, AutoSwitchAtBoot = boot, AutoSwitchOnPowerOff = powerOff
+            };
+            Assert.Equal(auto && (boot || powerOff), DeviceSwitchService.ShouldFallbackOnPowerOff(config));
+        }
+    }
+
     [Fact]
     public void AudioDeviceModel_Equals_DistinguishesDistinctOfflineDevices()
     {

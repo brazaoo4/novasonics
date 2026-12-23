@@ -23,7 +23,12 @@ namespace NovaSonics.ViewModels
         public ObservableCollection<AudioDeviceModel> ExcludedDevices { get; } = new();
 
         [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(PriorityHint))]
         private bool _autoSwitchEnabled;
+
+        public string PriorityHint => AutoSwitchEnabled
+            ? "Drag to reorder. The first available output plays immediately."
+            : "Drag to reorder. Turn on Auto-switch to follow this order.";
 
         [ObservableProperty]
         private bool _autoSwitchAtBoot;

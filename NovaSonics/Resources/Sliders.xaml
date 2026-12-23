@@ -1,0 +1,111 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:v="clr-namespace:NovaSonics.Views">
+    <LinearGradientBrush x:Key="Handle" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Offset="0" Color="White"/>
+        <GradientStop Offset=".44" Color="#DCE0E7"/>
+        <GradientStop Offset=".56" Color="#F1F3F8"/>
+        <GradientStop Offset=".92" Color="#C1C6D1"/>
+        <GradientStop Offset="1" Color="#A4AABA"/>
+    </LinearGradientBrush>
+    <Style x:Key="HandleFrame" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource Handle}"/>
+        <Setter Property="BorderBrush" Value="#C0C6D1"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="6"/>
+        <Setter Property="Effect"><Setter.Value><DropShadowEffect BlurRadius="7" ShadowDepth="3" Direction="270" Opacity=".8"/></Setter.Value></Setter>
+    </Style>
+    <ControlTemplate x:Key="Dial" TargetType="Thumb">
+        <Grid Background="Transparent">
+            <Ellipse Width="26" Height="26" Fill="#2051E4E6"/>
+            <Ellipse x:Name="Knob" Width="16" Height="16" Stroke="#51E4E6" StrokeThickness="3" Fill="#19242B"/>
+        </Grid>
+        <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Knob" Property="Fill" Value="White"/></Trigger>
+        </ControlTemplate.Triggers>
+    </ControlTemplate>
+    <ControlTemplate x:Key="FaderHandle" TargetType="Thumb">
+        <Grid Background="Transparent">
+            <Border Style="{StaticResource HandleFrame}" Width="38" Height="23">
+                <Border Background="#454C58" Height="2" Width="25" CornerRadius="1"/>
+            </Border>
+        </Grid>
+    </ControlTemplate>
+    <ControlTemplate x:Key="BalanceHandle" TargetType="Thumb">
+        <Border Style="{StaticResource HandleFrame}" Width="19" Height="29">
+            <Border Background="#454C58" Height="16" Width="2" CornerRadius="1"/>
+        </Border>
+    </ControlTemplate>
+    <ControlTemplate x:Key="Rail" TargetType="RepeatButton">
+        <Grid Background="Transparent">
+            <Border x:Name="Fill" Background="{TemplateBinding Background}" CornerRadius="4" Height="5"/>
+        </Grid>
+        <ControlTemplate.Triggers>
+            <DataTrigger Binding="{Binding Orientation, RelativeSource={RelativeSource AncestorType=Slider}}" Value="Vertical">
+                <Setter TargetName="Fill" Property="Height" Value="Auto"/>
+                <Setter TargetName="Fill" Property="Width" Value="7"/>
+                <Setter TargetName="Fill" Property="Margin" Value="0,-4,0,11"/>
+            </DataTrigger>
+        </ControlTemplate.Triggers>
+    </ControlTemplate>
+    <Style x:Key="Range" TargetType="Slider">
+        <Setter Property="Height" Value="30"/>
+        <Setter Property="Foreground" Value="#51E4E6"/>
+        <Setter Property="Background" Value="#404652"/>
+        <Setter Property="Tag" Value="{StaticResource Dial}"/>
+        <Setter Property="IsSnapToTickEnabled" Value="True"/>
+        <Setter Property="FocusVisualStyle" Value="{DynamicResource Focus}"/>
+        <Setter Property="Cursor" Value="SizeWE"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Slider">
+                    <Grid Background="Transparent">
+                        <v:SliderTrack x:Name="PART_Track" Orientation="{TemplateBinding Orientation}" IsDirectionReversed="False">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Template="{StaticResource Rail}" Focusable="False" Background="{TemplateBinding Foreground}"
+                                              Command="Slider.DecreaseLarge"/>
+                            </Track.DecreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb Template="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"/>
+                            </Track.Thumb>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Template="{StaticResource Rail}" Focusable="False" Background="{TemplateBinding Background}"
+                                              Command="Slider.IncreaseLarge"/>
+                            </Track.IncreaseRepeatButton>
+                        </v:SliderTrack>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".5"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="VerticalRange" TargetType="Slider" BasedOn="{StaticResource Range}">
+        <Setter Property="Height" Value="Auto"/>
+        <Setter Property="Orientation" Value="Vertical"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Foreground" Value="Transparent"/>
+        <Setter Property="Cursor" Value="SizeNS"/>
+    </Style>
+    <Style x:Key="Fader" TargetType="Slider" BasedOn="{StaticResource VerticalRange}">
+        <Setter Property="Maximum" Value="1"/>
+        <Setter Property="SmallChange" Value=".01"/>
+        <Setter Property="LargeChange" Value=".1"/>
+        <Setter Property="TickFrequency" Value=".01"/>
+        <Setter Property="Tag" Value="{StaticResource FaderHandle}"/>
+        <Setter Property="Margin" Value="0,-11.5"/>
+    </Style>
+    <Style x:Key="Balance" TargetType="Slider" BasedOn="{StaticResource Range}">
+        <Setter Property="Minimum" Value="-1"/>
+        <Setter Property="Maximum" Value="1"/>
+        <Setter Property="SmallChange" Value=".01"/>
+        <Setter Property="LargeChange" Value=".1"/>
+        <Setter Property="TickFrequency" Value=".01"/>
+        <Setter Property="Height" Value="38"/>
+        <Setter Property="Tag" Value="{StaticResource BalanceHandle}"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Foreground" Value="Transparent"/>
+        <Setter Property="Margin" Value="-9.5,0"/>
+    </Style>
+</ResourceDictionary>

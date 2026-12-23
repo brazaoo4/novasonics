@@ -199,6 +199,7 @@ namespace NovaSonics.ViewModels
         {
             App.Current?.Dispatcher?.BeginInvoke(() =>
             {
+                if (!EqualizerVM.IsSaving) EqualizerVM.ClearStatus();
                 DeviceManagerVM.RefreshLists();
             });
         }

@@ -1,276 +1,173 @@
 <Window x:Class="NovaSonics.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
-        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        xmlns:vm="clr-namespace:NovaSonics.ViewModels"
-        xmlns:views="clr-namespace:NovaSonics.Views"
-        mc:Ignorable="d"
-        Title="NovaSonics" 
-        Icon="Resources/app.ico"
-        Height="780" Width="1140"
-        MinHeight="650" MinWidth="980"
-        WindowStartupLocation="CenterScreen"
-        Background="#111317">
-
+        xmlns:v="clr-namespace:NovaSonics.Views"
+        Title="NovaSonics" Icon="Resources/app.ico" WindowStartupLocation="CenterScreen"
+        Width="1140" Height="780" MinWidth="980" MinHeight="650" Background="{StaticResource BackgroundDark}"
+        FontFamily="Segoe UI" FontSize="14" Foreground="{StaticResource Primary}"
+        UseLayoutRounding="True" SizeChanged="Window_SizeChanged" KeyDown="Window_KeyDown">
     <WindowChrome.WindowChrome>
-        <WindowChrome CaptionHeight="34" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False" />
+        <WindowChrome CaptionHeight="50" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False"/>
     </WindowChrome.WindowChrome>
-
     <Window.Resources>
-        <Style x:Key="NavTabRadioButtonStyle" TargetType="RadioButton" BasedOn="{StaticResource {x:Type ToggleButton}}">
-            <Setter Property="Background" Value="#1E222B"/>
-            <Setter Property="Foreground" Value="#94A3B8"/>
-            <Setter Property="BorderBrush" Value="#2D3340"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Height" Value="36"/>
-            <Setter Property="Margin" Value="4,0"/>
+        <Style x:Key="Tab" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+            <Setter Property="Height" Value="Auto"/>
+            <Setter Property="VerticalAlignment" Value="Stretch"/>
+            <Setter Property="Margin" Value="10,0"/>
+            <!-- Balance the top resize strip while keeping the underline at the bottom. -->
+            <Setter Property="Padding" Value="5,0,5,6"/>
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="Command" Value="{Binding SelectTabCommand}"/>
+            <Setter Property="Selector.IsSelected">
+                <Setter.Value>
+                    <MultiBinding Converter="{StaticResource Matches}">
+                        <Binding Path="SelectedTabIndex"/>
+                        <Binding Path="CommandParameter" RelativeSource="{RelativeSource Self}"/>
+                    </MultiBinding>
+                </Setter.Value>
+            </Setter>
             <Style.Triggers>
-                <Trigger Property="IsChecked" Value="True">
-                    <Setter Property="Background" Value="#00E5FF"/>
-                    <Setter Property="Foreground" Value="#0F172A"/>
-                    <Setter Property="BorderBrush" Value="#00E5FF"/>
+                <Trigger Property="Selector.IsSelected" Value="True">
+                    <Setter Property="Foreground" Value="{StaticResource Aqua}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource Aqua}"/>
+                    <Setter Property="BorderThickness" Value="0,0,0,3"/>
                 </Trigger>
+                <DataTrigger Binding="{Binding IsTight, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                    <Setter Property="Margin" Value="5,0"/>
+                </DataTrigger>
             </Style.Triggers>
         </Style>
-
-        <Style x:Key="CaptionButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Foreground" Value="#94A3B8"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Width" Value="46"/>
-            <Setter Property="Height" Value="34"/>
-            <Setter Property="FontFamily" Value="Segoe UI"/>
-            <Setter Property="FontSize" Value="11"/>
-            <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#252A36"/>
-                                <Setter Property="Foreground" Value="#F8FAFC"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
+        <Style x:Key="Caption" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+            <Setter Property="Width" Value="32"/>
         </Style>
-
-        <Style x:Key="CloseCaptionButtonStyle" TargetType="Button" BasedOn="{StaticResource CaptionButtonStyle}">
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#E81123"/>
-                                <Setter Property="Foreground" Value="#FFFFFF"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
+        <Style x:Key="Page" TargetType="UserControl">
+            <Setter Property="Visibility" Value="Collapsed"/>
+            <Style.Triggers>
+                <DataTrigger Value="True">
+                    <DataTrigger.Binding>
+                        <MultiBinding Converter="{StaticResource Matches}">
+                            <Binding Path="DataContext.SelectedTabIndex" RelativeSource="{RelativeSource AncestorType=Window}"/>
+                            <Binding Path="Tag" RelativeSource="{RelativeSource Self}"/>
+                        </MultiBinding>
+                    </DataTrigger.Binding>
+                    <Setter Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+            </Style.Triggers>
         </Style>
     </Window.Resources>
-
-    <Grid>
-        <Grid.RowDefinitions>
-            <RowDefinition Height="34" />
-            <RowDefinition Height="64" />
-            <RowDefinition Height="*" />
-        </Grid.RowDefinitions>
-
-        <!-- Custom Integrated Dark Window Title Bar -->
-        <Border Grid.Row="0" Background="#111317" BorderBrush="#1F232D" BorderThickness="0,0,0,1">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <!-- Left: App Icon & Title -->
-                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" IsHitTestVisible="False">
-                    <Image Source="Resources/app.ico" Width="16" Height="16" Margin="12,0,8,0" VerticalAlignment="Center"/>
-                    <TextBlock Text="NovaSonics" FontWeight="SemiBold" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center"/>
-                    <TextBlock Text="{Binding AppVersion, StringFormat=' ({0})'}" FontWeight="Normal" FontSize="11" Foreground="#64748B" VerticalAlignment="Center"/>
-                </StackPanel>
-
-                <!-- Center: Draggable Spacer handled automatically by WindowChrome CaptionHeight -->
-
-                <!-- Right: Custom Caption Control Buttons -->
-                <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right">
-                    <Button Style="{StaticResource CaptionButtonStyle}" Click="MinimizeButton_Click" ToolTip="Minimize">
-                        <TextBlock Text="─" FontSize="11" FontWeight="Bold"/>
-                    </Button>
-                    <Button Style="{StaticResource CaptionButtonStyle}" Click="MaximizeButton_Click" ToolTip="Maximize / Restore">
-                        <TextBlock Text="🗖" FontSize="10"/>
-                    </Button>
-                    <Button Style="{StaticResource CloseCaptionButtonStyle}" Click="CloseButton_Click" ToolTip="Close">
-                        <TextBlock Text="✕" FontSize="11"/>
-                    </Button>
-                </StackPanel>
-            </Grid>
-        </Border>
-
-        <!-- Top Header Navigation & Live Status Bar -->
-        <Border Grid.Row="1" Background="#181A20" BorderBrush="#252833" BorderThickness="0,0,0,1" Padding="20,0">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <!-- App Brand + Tabs -->
-                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="NOVASONICS" FontWeight="Black" FontSize="17" Foreground="#00E5FF" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                    <Border Background="#1E293B" CornerRadius="4" Padding="5,2" VerticalAlignment="Center" Margin="0,0,20,0">
-                        <TextBlock Text="{Binding AppVersion}" FontSize="10" FontWeight="Bold" Foreground="#38BDF8"/>
-                    </Border>
-
-                    <!-- Tab Buttons -->
-                    <StackPanel Orientation="Horizontal">
-                        <RadioButton Content="🎚️ Mixer" IsChecked="True" Width="100"
-                                     Style="{StaticResource NavTabRadioButtonStyle}"
-                                     Command="{Binding SelectTabCommand}" CommandParameter="0" />
-                        <RadioButton Content="🔄 Devices" Width="100"
-                                     Style="{StaticResource NavTabRadioButtonStyle}"
-                                     Command="{Binding SelectTabCommand}" CommandParameter="1" />
-                        <RadioButton Content="🎛️ Equalizer" Width="105"
-                                     Style="{StaticResource NavTabRadioButtonStyle}"
-                                     Command="{Binding SelectTabCommand}" CommandParameter="2" />
-                        <RadioButton Width="105"
-                                     Style="{StaticResource NavTabRadioButtonStyle}"
-                                     Command="{Binding SelectTabCommand}" CommandParameter="3">
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock Text="⚙️ Settings" VerticalAlignment="Center"/>
-                                <Ellipse Width="7" Height="7" Fill="#F59E0B" Margin="5,0,0,0" VerticalAlignment="Center"
-                                         Visibility="{Binding HardwareVM.IsUpdateAvailable, Converter={StaticResource BooleanToVisibilityConverter}}"
-                                         ToolTip="New version available"/>
-                            </StackPanel>
-                        </RadioButton>
+    <Grid x:Name="Root" Background="{StaticResource BackgroundDark}">
+        <Grid x:Name="Workspace">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <Border x:Name="HeaderBar" Background="{StaticResource Header}" Height="69" BorderBrush="#25282F" BorderThickness="0,0,0,1">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel x:Name="Brand" Orientation="Horizontal" Margin="34,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False">
+                        <Viewbox Width="35" Height="32">
+                            <Canvas Width="35" Height="32">
+                                <Path Data="M2 14v5M33 13v5M8 23V9a2 2 0 0 1 3.8-.9l11.4 15.8A2 2 0 0 0 27 23V9 M15 22v6M20 4v6"
+                                      Stroke="{StaticResource Aqua}" StrokeThickness="3.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                            </Canvas>
+                        </Viewbox>
+                        <TextBlock Text="NovaSonics" Margin="9,0,0,0" FontSize="21" FontWeight="Bold" VerticalAlignment="Center"/>
                     </StackPanel>
-                </StackPanel>
-
-                <!-- Live Arctis Nova 7 Status Badge -->
-                <Border Grid.Column="2" Background="#14161C" CornerRadius="8" Padding="12,6" VerticalAlignment="Center" BorderBrush="#252A36" BorderThickness="1">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <!-- Headset Icon + Status -->
-                        <TextBlock Text="{Binding HeadsetStatus.DeviceModelName, StringFormat='{}🎧 {0}:'}" FontWeight="Bold" FontSize="12" Foreground="#CBD5E1" VerticalAlignment="Center" Margin="0,0,6,0"/>
-
-                        <!-- Online / Offline State -->
-                        <TextBlock Text="{Binding HeadsetStatus.IsHeadsetOnline, Converter={StaticResource BooleanToOnlineTextConverter}}"
-                                   FontWeight="SemiBold" FontSize="12" Foreground="#34D399" VerticalAlignment="Center" Margin="0,0,12,0">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding HeadsetStatus.IsHeadsetOnline}" Value="False">
-                                            <Setter Property="Foreground" Value="#94A3B8"/>
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
-
-                        <!-- Battery Indicator -->
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
-                            <TextBlock Text="{Binding HeadsetStatus.BatteryPercent, StringFormat='{}🔋 {0}%'}"
-                                       FontWeight="Bold" FontSize="12" Foreground="#F8FAFC" VerticalAlignment="Center">
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock">
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" WindowChrome.IsHitTestVisibleInChrome="True" Margin="0,6,0,0">
+                        <Button Style="{StaticResource Tab}" Tag="Mixer" Content="Mixer" CommandParameter="0"/>
+                        <Button Style="{StaticResource Tab}" Tag="Devices" Content="Devices" CommandParameter="1"/>
+                        <Button Style="{StaticResource Tab}" Tag="Equalizer" Content="Equalizer" CommandParameter="2"/>
+                        <Grid>
+                            <Button Style="{StaticResource Tab}" Tag="Settings" Content="Settings" CommandParameter="3"/>
+                            <Ellipse Fill="{StaticResource Media}" Width="7" Height="7" Margin="0,0,2,24" HorizontalAlignment="Right"
+                                     ToolTip="Update available" Visibility="{Binding HardwareVM.IsUpdateAvailable, Converter={StaticResource Visible}}"/>
+                        </Grid>
+                    </StackPanel>
+                    <DockPanel Grid.Column="2" Margin="4,0,8,0" VerticalAlignment="Center" WindowChrome.IsHitTestVisibleInChrome="True">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
+                            <Button Style="{StaticResource Caption}" Tag="Minimize" ToolTip="Minimize" AutomationProperties.Name="Minimize" Click="MinimizeButton_Click"/>
+                            <Button ToolTip="Maximize or restore" AutomationProperties.Name="Maximize or restore" Click="MaximizeButton_Click">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource Caption}">
+                                        <Setter Property="Tag" Value="Maximize"/>
                                         <Style.Triggers>
-                                            <DataTrigger Binding="{Binding HeadsetStatus.IsCharging}" Value="True">
-                                                <Setter Property="Foreground" Value="#38BDF8"/>
+                                            <DataTrigger Binding="{Binding WindowState, RelativeSource={RelativeSource AncestorType=Window}}" Value="Maximized">
+                                                <Setter Property="Tag" Value="Restore"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-
-                            <!-- Charging Bolt -->
-                            <TextBlock Text="⚡" FontWeight="Bold" FontSize="12" Foreground="#38BDF8" VerticalAlignment="Center" Margin="4,0,0,0"
-                                       Visibility="{Binding HeadsetStatus.IsCharging, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                                </Button.Style>
+                            </Button>
+                            <Button Tag="Close" ToolTip="Close" AutomationProperties.Name="Close" Click="CloseButton_Click">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource Caption}">
+                                        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#AA3040"/></Trigger></Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                            </Button>
                         </StackPanel>
-
-                        <!-- Quick Sidetone Selector -->
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock Text="Sidetone:" FontSize="11" Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <ComboBox SelectedIndex="{Binding HardwareVM.SidetoneLevel, Mode=TwoWay}" Width="80" Height="26" FontSize="11">
-                                <ComboBoxItem Content="Off" />
-                                <ComboBoxItem Content="Low" />
-                                <ComboBoxItem Content="Med" />
-                                <ComboBoxItem Content="High" />
-                            </ComboBox>
-                        </StackPanel>
-                    </StackPanel>
-                </Border>
+                        <Button x:Name="HeadsetButton" Style="{StaticResource QuietButton}" DataContext="{Binding HeadsetStatus}"
+                                HorizontalAlignment="Right" Height="38" Click="Headset_Click" AutomationProperties.Name="Headset menu"
+                                ToolTip="{Binding DeviceModelName}" Foreground="#E1E5ED">
+                            <DockPanel>
+                                <Grid Width="24" Height="24">
+                                    <v:Glyph Kind="Headphones" Width="22" Height="22"/>
+                                    <Ellipse Width="10" Height="10" Stroke="{StaticResource Header}" StrokeThickness="2" VerticalAlignment="Bottom" HorizontalAlignment="Right">
+                                        <Ellipse.Style>
+                                            <Style TargetType="Ellipse">
+                                                <Setter Property="Fill" Value="#828B9D"/>
+                                                <Style.Triggers><DataTrigger Binding="{Binding IsHeadsetOnline}" Value="True"><Setter Property="Fill" Value="{StaticResource Online}"/></DataTrigger></Style.Triggers>
+                                            </Style>
+                                        </Ellipse.Style>
+                                    </Ellipse>
+                                </Grid>
+                                <v:Glyph DockPanel.Dock="Right" Kind="Chevron" Foreground="{StaticResource Secondary}" Margin="9,0,0,0" Width="15" Height="15"/>
+                                <ContentControl DockPanel.Dock="Right" Content="{Binding}" ContentTemplate="{StaticResource Battery}" Focusable="False" Margin="9,0,0,0"/>
+                                <TextBlock DockPanel.Dock="Right" VerticalAlignment="Center" Foreground="{StaticResource Secondary}" Margin="8,0,0,0">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Text" Value="No receiver"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsDeviceConnected}" Value="True"><Setter Property="Text" Value="Offline"/></DataTrigger>
+                                                <DataTrigger Binding="{Binding IsHeadsetOnline}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                                <TextBlock x:Name="Model" VerticalAlignment="Center" Text="{Binding DeviceModelName}" TextTrimming="CharacterEllipsis" Margin="9,0,0,0"/>
+                            </DockPanel>
+                        </Button>
+                    </DockPanel>
+                </Grid>
+            </Border>
+            <Grid Grid.Row="1" MaxWidth="1500">
+                <Grid x:Name="Pages" Margin="34,0,34,28">
+                    <v:MixerView Tag="0" Style="{StaticResource Page}" DataContext="{Binding MixerVM}"/>
+                    <v:DeviceManagerView Tag="1" Style="{StaticResource Page}" DataContext="{Binding DeviceManagerVM}"/>
+                    <v:EqualizerView Tag="2" Style="{StaticResource Page}" DataContext="{Binding EqualizerVM}"/>
+                    <v:HardwareView Tag="3" Style="{StaticResource Page}" DataContext="{Binding HardwareVM}"/>
+                </Grid>
             </Grid>
-        </Border>
-
-        <!-- Main Views (Tab Switched) -->
-        <Grid Grid.Row="2">
-            <!-- 0. MIXER VIEW -->
-            <views:MixerView DataContext="{Binding MixerVM}">
-                <views:MixerView.Style>
-                    <Style TargetType="views:MixerView">
-                        <Setter Property="Visibility" Value="Collapsed" />
-                        <Style.Triggers>
-                            <DataTrigger Binding="{Binding DataContext.SelectedTabIndex, RelativeSource={RelativeSource AncestorType=Window}}" Value="0">
-                                <Setter Property="Visibility" Value="Visible" />
-                            </DataTrigger>
-                        </Style.Triggers>
-                    </Style>
-                </views:MixerView.Style>
-            </views:MixerView>
-
-            <!-- 1. DEVICE MANAGER VIEW -->
-            <views:DeviceManagerView DataContext="{Binding DeviceManagerVM}">
-                <views:DeviceManagerView.Style>
-                    <Style TargetType="views:DeviceManagerView">
-                        <Setter Property="Visibility" Value="Collapsed" />
-                        <Style.Triggers>
-                            <DataTrigger Binding="{Binding DataContext.SelectedTabIndex, RelativeSource={RelativeSource AncestorType=Window}}" Value="1">
-                                <Setter Property="Visibility" Value="Visible" />
-                            </DataTrigger>
-                        </Style.Triggers>
-                    </Style>
-                </views:DeviceManagerView.Style>
-            </views:DeviceManagerView>
-
-            <!-- 2. EQUALIZER VIEW -->
-            <views:EqualizerView DataContext="{Binding EqualizerVM}">
-                <views:EqualizerView.Style>
-                    <Style TargetType="views:EqualizerView">
-                        <Setter Property="Visibility" Value="Collapsed" />
-                        <Style.Triggers>
-                            <DataTrigger Binding="{Binding DataContext.SelectedTabIndex, RelativeSource={RelativeSource AncestorType=Window}}" Value="2">
-                                <Setter Property="Visibility" Value="Visible" />
-                            </DataTrigger>
-                        </Style.Triggers>
-                    </Style>
-                </views:EqualizerView.Style>
-            </views:EqualizerView>
-
-            <!-- 3. HARDWARE & SETTINGS VIEW -->
-            <views:HardwareView DataContext="{Binding HardwareVM}">
-                <views:HardwareView.Style>
-                    <Style TargetType="views:HardwareView">
-                        <Setter Property="Visibility" Value="Collapsed" />
-                        <Style.Triggers>
-                            <DataTrigger Binding="{Binding DataContext.SelectedTabIndex, RelativeSource={RelativeSource AncestorType=Window}}" Value="3">
-                                <Setter Property="Visibility" Value="Visible" />
-                            </DataTrigger>
-                        </Style.Triggers>
-                    </Style>
-                </views:HardwareView.Style>
-            </views:HardwareView>
+        </Grid>
+        <Grid x:Name="Overlay" Visibility="Collapsed" KeyboardNavigation.TabNavigation="Cycle"
+              WindowChrome.IsHitTestVisibleInChrome="True">
+            <Border Background="#9905070A" MouseLeftButtonDown="Dismiss_Click"/>
+            <Border Style="{StaticResource Card}" Background="#1B1E25" BorderBrush="#383E49" Width="440"
+                    VerticalAlignment="Center" Margin="0,16" AutomationProperties.Name="{Binding Text, ElementName=DialogTitle}">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+                        <Button x:Name="DismissButton" Style="{StaticResource QuietButton}" Tag="Close" DockPanel.Dock="Right"
+                                Width="32" Margin="4,0,-6,0" AutomationProperties.Name="Close dialog" ToolTip="Close" Click="Dismiss_Click"/>
+                        <TextBlock x:Name="DialogTitle" Style="{StaticResource Heading}" FontSize="20" MaxHeight="86"
+                                   TextTrimming="CharacterEllipsis" TextWrapping="Wrap" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                    </DockPanel>
+                    <ContentControl x:Name="DialogContent" HorizontalContentAlignment="Stretch" Focusable="False"/>
+                </DockPanel>
+            </Border>
         </Grid>
     </Grid>
 </Window>

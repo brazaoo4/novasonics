@@ -12,7 +12,8 @@ using Xunit;
 
 namespace NovaSonics.Tests;
 
-public sealed class ViewModelTests
+[Collection("WPF")]
+public sealed partial class ViewModelTests
 {
     private sealed class FakeConfigService : IConfigService
     {
@@ -55,9 +56,13 @@ public sealed class ViewModelTests
         public int CommitCalls { get; private set; }
         public int MicResetCalls { get; private set; }
         public bool CommitResult { get; set; } = true;
+        public TaskCompletionSource<bool>? PendingCommit { get; set; }
+        public List<(string Setting, int Value)> Writes { get; } = new();
 
-        public event EventHandler<HeadsetStatusModel>? StatusUpdated { add { } remove { } }
-        public event EventHandler<float>? ChatMixChanged { add { } remove { } }
+        public event EventHandler<HeadsetStatusModel>? StatusUpdated;
+        public event EventHandler<float>? ChatMixChanged;
+        public void RaiseStatus() => StatusUpdated?.Invoke(this, Status);
+        public void Wheel(float balance) => ChatMixChanged?.Invoke(this, balance);
         public event EventHandler<bool>? PowerStateChanged { add { } remove { } }
         public event EventHandler? SettingsSyncedFromDevice;
 
@@ -65,16 +70,23 @@ public sealed class ViewModelTests
 
         public void Start() { }
         public void Stop() { }
-        public void NotifyDeviceTopologyChanged() { }
-        public Task SetSidetoneAsync(int level) => Task.CompletedTask;
-        public Task SetInactiveTimerAsync(int minutes) => Task.CompletedTask;
-        public Task SetMicMuteBrightnessAsync(int level) => Task.CompletedTask;
+        public int TopologyChanges { get; private set; }
+        public void NotifyDeviceTopologyChanged() => TopologyChanges++;
+        private Task Record(string setting, int value)
+        {
+            Writes.Add((setting, value));
+            return Task.CompletedTask;
+        }
+
+        public Task SetSidetoneAsync(int level) => Record("sidetone", level);
+        public Task SetInactiveTimerAsync(int minutes) => Record("sleep", minutes);
+        public Task SetMicMuteBrightnessAsync(int level) => Record("light", level);
         public Task SetMicVolumeLevelAsync(int level)
         {
             LastMicVolumeLevel = level;
-            return Task.CompletedTask;
+            return Record("gain", level);
         }
-        public Task SetVolumeLimiterAsync(bool enabled) => Task.CompletedTask;
+        public Task SetVolumeLimiterAsync(bool enabled) => Record("limiter", enabled ? 1 : 0);
 
         public Task SetEqualizerBandsAsync(float[] bands)
         {
@@ -85,7 +97,7 @@ public sealed class ViewModelTests
         public Task<bool> CommitToFlashAsync()
         {
             CommitCalls++;
-            return Task.FromResult(CommitResult);
+            return PendingCommit?.Task ?? Task.FromResult(CommitResult);
         }
 
         public Task ResetMicrophoneDspAndGainAsync()
@@ -100,8 +112,9 @@ public sealed class ViewModelTests
     private sealed class FakeNotificationService : INotificationService
     {
         public List<(string Title, string Message)> CustomToasts { get; } = new();
+        public List<int> BatteryAlerts { get; } = new();
         public void AttachNotifyIcon(NotifyIcon? notifyIcon) { }
-        public void ShowLowBatteryToast(int batteryPercent) { }
+        public void ShowLowBatteryToast(int batteryPercent) => BatteryAlerts.Add(batteryPercent);
         public void ShowCustomToast(string title, string message) => CustomToasts.Add((title, message));
     }
 
@@ -110,8 +123,12 @@ public sealed class ViewModelTests
         public int ClearAllCount { get; private set; }
         public int FlushCount { get; private set; }
 
-        public void RouteAppToDevice(string processName, string? targetDeviceIdOrName) { }
-        public void RouteAppsToDevice(IEnumerable<string> processNames, string? targetDeviceIdOrName) { }
+        public List<(string Process, string? Device)> Routes { get; } = new();
+        public void RouteAppToDevice(string processName, string? targetDeviceIdOrName) => Routes.Add((processName, targetDeviceIdOrName));
+        public void RouteAppsToDevice(IEnumerable<string> processNames, string? targetDeviceIdOrName)
+        {
+            foreach (var name in processNames) RouteAppToDevice(name, targetDeviceIdOrName);
+        }
         public void ResetAppToDefault(string processName) { }
         public void ClearAllPersistedEndpoints() => ClearAllCount++;
         public Task FlushAsync()
@@ -130,23 +147,51 @@ public sealed class ViewModelTests
         public AudioDeviceModel? CurrentDefaultDevice { get; set; }
         public AudioDeviceModel? CurrentDefaultCaptureDevice { get; set; }
         public List<string> SwitchedDeviceIds { get; } = new();
+        public TaskCompletionSource<string> Capture { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> Next { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> Previous { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> Purged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> Refreshed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool SwitchResult { get; set; } = true;
+        public bool CaptureSwitchResult { get; set; } = true;
+        public int Purges { get; private set; }
+        public Action<string>? OnSwitch { get; set; }
 
-        public event EventHandler<AudioDeviceModel>? DefaultDeviceChanged { add { } remove { } }
-        public event EventHandler? DevicesRefreshed { add { } remove { } }
+        public event EventHandler<AudioDeviceModel>? DefaultDeviceChanged;
+        public event EventHandler? DevicesRefreshed;
 
-        public List<AudioDeviceModel> RefreshDevices() => PlaybackDevices.ToList();
+        public void PublishDefault(AudioDeviceModel target)
+        {
+            foreach (var d in ActivePlaybackDevices) d.IsDefault = d.Equals(target);
+            CurrentDefaultDevice = target;
+            DefaultDeviceChanged?.Invoke(this, target);
+        }
+
+        public void PublishDevices() => DevicesRefreshed?.Invoke(this, EventArgs.Empty);
+
+        public List<AudioDeviceModel> RefreshDevices()
+        {
+            Refreshed.TrySetResult(true);
+            return PlaybackDevices.ToList();
+        }
         public bool SwitchToDevice(string deviceId)
         {
             SwitchedDeviceIds.Add(deviceId);
-            return true;
+            if (SwitchResult) OnSwitch?.Invoke(deviceId);
+            return SwitchResult;
         }
-        public bool SwitchCaptureDevice(string deviceId) => true;
-        public bool SwitchNextDevice() => true;
-        public bool SwitchPreviousDevice() => true;
+        public bool SwitchCaptureDevice(string deviceId)
+        {
+            Capture.TrySetResult(deviceId);
+            return CaptureSwitchResult;
+        }
+        public bool SwitchNextDevice() => Next.TrySetResult(true);
+        public bool SwitchPreviousDevice() => Previous.TrySetResult(true);
         public void HandleHeadsetPowerStateChanged(bool isOnline) { }
         public void EnforcePriorityDevice(bool isHeadsetOnline = false) { }
-        public void TriggerTopologyCheck(bool forceEvaluatePriority = false) { }
-        public int PurgeStalePropertyStoreKeys() => 2;
+        public int TopologyChecks { get; private set; }
+        public void TriggerTopologyCheck(bool forceEvaluatePriority = false) => TopologyChecks++;
+        public int PurgeStalePropertyStoreKeys() { Purges++; Purged.TrySetResult(true); return 2; }
         public void Dispose() { }
     }
 
@@ -179,18 +224,19 @@ public sealed class ViewModelTests
         public bool ChatMuted { get; set; }
         public bool MicMuted { get; set; }
         public float ChatMixBalance { get; set; }
-        public float MasterPeak => 0f;
-        public float GamePeak => 0f;
-        public float MediaPeak => 0f;
-        public float ChatPeak => 0f;
-        public float MicPeak => 0f;
+        public float MasterPeak { get; set; }
+        public float GamePeak { get; set; }
+        public float MediaPeak { get; set; }
+        public float ChatPeak { get; set; }
+        public float MicPeak { get; set; }
 
-        public event EventHandler<(float volume, bool isMuted)>? MasterVolumeExternalChanged { add { } remove { } }
-        public event EventHandler? SessionsRefreshed { add { } remove { } }
+        public event EventHandler<(float volume, bool isMuted)>? MasterVolumeExternalChanged;
+        public event EventHandler? SessionsRefreshed;
+        public void External(float volume, bool muted) => MasterVolumeExternalChanged?.Invoke(this, (volume, muted));
 
         public void Initialize() { }
-        public void RefreshSessions() { }
-        public void SetAppChannel(AppSessionModel app, AppChannel channel) { }
+        public void RefreshSessions() => SessionsRefreshed?.Invoke(this, EventArgs.Empty);
+        public void SetAppChannel(AppSessionModel app, AppChannel channel) => app.Channel = channel;
         public void RebindEndpoint(string? targetDeviceId = null, bool force = false) { }
         public void SetActive(bool isActive) => SetActiveCalls.Add(isActive);
         public void Dispose() { }
@@ -201,8 +247,16 @@ public sealed class ViewModelTests
         public Version CurrentVersion { get; } = new(1, 2, 3);
         public bool IsInstalledVersion => true;
         public string CurrentVersionDisplay => "v1.2.3 (Installed)";
-        public Task<UpdateInfoModel?> CheckForUpdateAsync(CancellationToken cancellationToken = default) => Task.FromResult<UpdateInfoModel?>(null);
-        public Task DownloadAndApplyUpdateAsync(UpdateInfoModel updateInfo, IProgress<double>? progress = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public UpdateInfoModel? Release { get; set; }
+        public TaskCompletionSource<bool> Download { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Requests { get; private set; }
+        public Task<UpdateInfoModel?> CheckForUpdateAsync(CancellationToken cancellationToken = default) => Task.FromResult(Release);
+        public Task DownloadAndApplyUpdateAsync(UpdateInfoModel updateInfo, IProgress<double>? progress = null, CancellationToken cancellationToken = default)
+        {
+            Requests++;
+            progress?.Report(42);
+            return Download.Task;
+        }
     }
 
     [Fact]

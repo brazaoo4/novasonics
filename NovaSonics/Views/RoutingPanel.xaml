@@ -1,0 +1,96 @@
+<UserControl x:Class="NovaSonics.Views.RoutingPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:v="clr-namespace:NovaSonics.Views">
+    <UserControl.Resources>
+        <DataTemplate x:Key="Destination">
+            <StackPanel Orientation="Horizontal">
+                <v:Glyph x:Name="Icon" Kind="{Binding}" Foreground="{StaticResource Master}" Margin="0,0,8,0"/>
+                <TextBlock Text="{Binding}" VerticalAlignment="Center"/>
+            </StackPanel>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding}" Value="Game"><Setter TargetName="Icon" Property="Foreground" Value="{StaticResource Game}"/></DataTrigger>
+                <DataTrigger Binding="{Binding}" Value="Media"><Setter TargetName="Icon" Property="Foreground" Value="{StaticResource Media}"/></DataTrigger>
+                <DataTrigger Binding="{Binding}" Value="Chat"><Setter TargetName="Icon" Property="Foreground" Value="{StaticResource Chat}"/></DataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
+        <Style x:Key="Choice" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Padding" Value="5,0"/>
+            <Setter Property="Margin" Value="3,0"/>
+            <Setter Property="ContentTemplate" Value="{StaticResource Destination}"/>
+            <Style.Triggers>
+                <DataTrigger Value="True">
+                    <DataTrigger.Binding>
+                        <MultiBinding Converter="{StaticResource Matches}">
+                            <Binding Path="Channel"/>
+                            <Binding Path="Content" RelativeSource="{RelativeSource Self}"/>
+                        </MultiBinding>
+                    </DataTrigger.Binding>
+                    <Setter Property="IsEnabled" Value="False"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <UniformGrid x:Name="MoveOptions" Visibility="Collapsed" Columns="4" Rows="1" Margin="-3,4">
+            <Button Content="Master" Style="{StaticResource Choice}" Click="Move_Click"/>
+            <Button Content="Game" Style="{StaticResource Choice}" Click="Move_Click"/>
+            <Button Content="Media" Style="{StaticResource Choice}" Click="Move_Click"/>
+            <Button Content="Chat" Style="{StaticResource Choice}" Click="Move_Click"/>
+        </UniformGrid>
+        <DockPanel x:Name="Routing">
+            <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}" Margin="0,0,0,14" Text="Each running app follows one channel’s volume and output."/>
+            <Button DockPanel.Dock="Bottom" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" Content="Done" Click="Done_Click" Margin="0,18,0,0"/>
+            <HeaderedContentControl DockPanel.Dock="Bottom" Style="{StaticResource Row}" Header="Link channels to master"
+                                    Tag="Use the same playback device for all apps." BorderThickness="0">
+                <CheckBox IsChecked="{Binding DeviceManagerVM.UseSameDeviceOnAllChannels}" AutomationProperties.Name="Link channels to Master"/>
+            </HeaderedContentControl>
+            <Grid>
+                <TextBlock HorizontalAlignment="Center" Margin="0,20" Text="No audio apps running." IsHitTestVisible="False">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                            <Style.Triggers><DataTrigger Binding="{Binding HasItems, ElementName=Apps}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+                <ScrollViewer>
+                    <ItemsControl x:Name="Apps" ItemsSource="{Binding MixerVM.AllSessions}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Height="55" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
+                                    <DockPanel>
+                                        <Grid DockPanel.Dock="Right" Margin="10,0,0,0">
+                                            <ComboBox x:Name="Picker" ItemsSource="{x:Static v:RoutingPanel.Channels}" Width="132" Height="33"
+                                                      ItemTemplate="{StaticResource Destination}" SelectedItem="{Binding Channel, Mode=OneWay}"
+                                                      AutomationProperties.Name="{Binding DisplayLabel, StringFormat={}{0} channel}" SelectionChanged="Channel_Changed"/>
+                                            <Button x:Name="Assign" Visibility="Collapsed" Height="33" Click="Assign_Click"
+                                                    Content="{Binding Destination, RelativeSource={RelativeSource AncestorType=v:RoutingPanel}}" ContentStringFormat="Move to {0}"/>
+                                        </Grid>
+                                        <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource Session}"/>
+                                    </DockPanel>
+                                </Border>
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding IsAssigning, RelativeSource={RelativeSource AncestorType=v:RoutingPanel}}" Value="True">
+                                        <Setter TargetName="Picker" Property="Visibility" Value="Collapsed"/>
+                                        <Setter TargetName="Assign" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Value="True">
+                                        <DataTrigger.Binding>
+                                            <MultiBinding Converter="{StaticResource Matches}">
+                                                <Binding Path="Channel"/>
+                                                <Binding Path="Destination" RelativeSource="{RelativeSource AncestorType=v:RoutingPanel}"/>
+                                            </MultiBinding>
+                                        </DataTrigger.Binding>
+                                        <Setter TargetName="Assign" Property="Content" Value="Assigned"/>
+                                        <Setter TargetName="Assign" Property="ContentStringFormat" Value="{x:Null}"/>
+                                        <Setter TargetName="Assign" Property="IsEnabled" Value="False"/>
+                                    </DataTrigger>
+                                </DataTemplate.Triggers>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </Grid>
+        </DockPanel>
+    </Grid>
+</UserControl>

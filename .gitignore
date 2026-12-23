@@ -5,6 +5,7 @@ publish/
 dist/
 scratch/
 docs/research/
+docs/redesign/
 
 # Visual Studio & IDEs
 .vs/

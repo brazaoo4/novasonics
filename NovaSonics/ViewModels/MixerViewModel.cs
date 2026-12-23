@@ -26,6 +26,12 @@ namespace NovaSonics.ViewModels
         private AudioDeviceModel? _selectedMasterDevice;
 
         [ObservableProperty]
+        private bool _isSwitchingMaster;
+
+        [ObservableProperty]
+        private string _switchError = string.Empty;
+
+        [ObservableProperty]
         private AudioDeviceModel? _selectedGameDevice;
 
         [ObservableProperty]
@@ -95,7 +101,8 @@ namespace NovaSonics.ViewModels
         private readonly DispatcherTimer _saveDebounceTimer;
         private bool _isExternalUpdate;
         private bool _isInternalDeviceSwitch;
-        private bool _hasPerformedInitialRebind;
+        // A backup can change the routing mode without moving any picker.
+        private bool? _lastBoundLinkMode;
 
         public MixerViewModel(
             IAudioMixerService mixerService,
@@ -149,9 +156,38 @@ namespace NovaSonics.ViewModels
             _mixerService.SessionsRefreshed += (s, e) => RefreshCategorizedLists();
             _configService.UseSameDeviceOnAllChannelsChanged += (s, _) =>
             {
-                App.Current?.Dispatcher?.BeginInvoke(RebindSelectedDevices);
+                App.Current?.Dispatcher?.BeginInvoke(() => RebindSelectedDevices(imported: false, linkNotification: true));
             };
             RefreshCategorizedLists();
+        }
+
+        // Only a committed picker choice reaches here. Notifications and passive
+        // collection refreshes must never initiate an endpoint switch.
+        public async Task SwitchMasterDeviceAsync(AudioDeviceModel? device)
+        {
+            if (IsSwitchingMaster || device == null || !device.IsOnline || string.IsNullOrWhiteSpace(device.Id)
+                || !ActivePlaybackDevices.Contains(device) || device.Equals(SelectedMasterDevice)) return;
+
+            var id = device.Id;
+            SwitchError = string.Empty;
+            IsSwitchingMaster = true;
+            try
+            {
+                if (!await Task.Run(() => _deviceService.SwitchToDevice(id)))
+                {
+                    SwitchError = "Could not switch output. Check the device and try again.";
+                    await Task.Run(() => _deviceService.RefreshDevices());
+                }
+            }
+            catch (Exception ex)
+            {
+                SwitchError = $"Could not switch output: {ex.Message}";
+            }
+            finally
+            {
+                IsSwitchingMaster = false;
+                RebindSelectedDevices();
+            }
         }
 
         private void OnDefaultDeviceChanged(object? sender, AudioDeviceModel dev)
@@ -159,85 +195,14 @@ namespace NovaSonics.ViewModels
             var disp = App.Current?.Dispatcher;
             if (disp == null) return;
 
-            Action act = () =>
+            void ApplyDefault()
             {
-                _isInternalDeviceSwitch = true;
-                try
-                {
-                    var activeDev = ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, dev.Id, StringComparison.OrdinalIgnoreCase)) ?? dev;
+                SwitchError = string.Empty;
+                RebindSelectedDevices(imported: false, confirmedDefault: dev);
+            }
 
-                    bool syncAll;
-                    string? gameDevId, mediaDevId, chatDevId;
-                    lock (_configService.SyncRoot)
-                    {
-                        var cfg = _configService.Config;
-                        syncAll = cfg.UseSameDeviceOnAllChannels;
-                        if (syncAll)
-                        {
-                            cfg.GameDeviceId = activeDev.Id;
-                            cfg.MediaDeviceId = activeDev.Id;
-                            cfg.ChatDeviceId = activeDev.Id;
-                        }
-                        gameDevId = cfg.GameDeviceId;
-                        mediaDevId = cfg.MediaDeviceId;
-                        chatDevId = cfg.ChatDeviceId;
-                    }
-
-#pragma warning disable MVVMTK0034
-                    _selectedMasterDevice = activeDev;
-                    OnPropertyChanged(nameof(SelectedMasterDevice));
-
-                    if (syncAll)
-                    {
-                        _selectedGameDevice = activeDev;
-                        _selectedMediaDevice = activeDev;
-                        _selectedChatDevice = activeDev;
-                        OnPropertyChanged(nameof(SelectedGameDevice));
-                        OnPropertyChanged(nameof(SelectedMediaDevice));
-                        OnPropertyChanged(nameof(SelectedChatDevice));
-                        _configService.Save();
-
-                        _routingService.ClearAllPersistedEndpoints();
-                    }
-                    else
-                    {
-                        _selectedGameDevice = (!string.IsNullOrEmpty(gameDevId)
-                            ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, gameDevId, StringComparison.OrdinalIgnoreCase))
-                            : null) ?? activeDev;
-                        _selectedMediaDevice = (!string.IsNullOrEmpty(mediaDevId)
-                            ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, mediaDevId, StringComparison.OrdinalIgnoreCase))
-                            : null) ?? activeDev;
-                        _selectedChatDevice = (!string.IsNullOrEmpty(chatDevId)
-                            ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, chatDevId, StringComparison.OrdinalIgnoreCase))
-                            : null) ?? activeDev;
-
-                        OnPropertyChanged(nameof(SelectedGameDevice));
-                        OnPropertyChanged(nameof(SelectedMediaDevice));
-                        OnPropertyChanged(nameof(SelectedChatDevice));
-
-                        EnforceAllChannelRoutes();
-                    }
-#pragma warning restore MVVMTK0034
-
-                    string masterId = activeDev.Id;
-                    Task.Run(async () =>
-                    {
-                        try
-                        {
-                            await _routingService.FlushAsync();
-                            _mixerService.RebindEndpoint(masterId);
-                        }
-                        catch { }
-                    });
-                }
-                finally
-                {
-                    _isInternalDeviceSwitch = false;
-                }
-            };
-
-            if (disp.CheckAccess()) act();
-            else disp.BeginInvoke(act);
+            if (disp.CheckAccess()) ApplyDefault();
+            else disp.BeginInvoke(ApplyDefault);
         }
 
         public void ReloadFromConfig()
@@ -269,27 +234,18 @@ namespace NovaSonics.ViewModels
             }
 
             SyncMixerService();
-            RebindSelectedDevices();
+            RebindSelectedDevices(imported: true);
             RefreshCategorizedLists();
         }
 
-        public void RebindSelectedDevices()
+        public void RebindSelectedDevices() => RebindSelectedDevices(imported: false);
+
+        private void RebindSelectedDevices(bool imported, AudioDeviceModel? confirmedDefault = null, bool linkNotification = false)
         {
             string? prevMasterId = SelectedMasterDevice?.Id;
             string? prevGameId = SelectedGameDevice?.Id;
             string? prevMediaId = SelectedMediaDevice?.Id;
             string? prevChatId = SelectedChatDevice?.Id;
-
-            var defOut = ActivePlaybackDevices.FirstOrDefault(d => d.IsDefault)
-                         ?? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, _deviceService.CurrentDefaultDevice?.Id, StringComparison.OrdinalIgnoreCase))
-                         ?? ActivePlaybackDevices.FirstOrDefault()
-                         ?? _deviceService.CurrentDefaultDevice
-                         ?? PlaybackDevices.FirstOrDefault(d => d.IsOnline)
-                         ?? PlaybackDevices.FirstOrDefault();
-
-            var defIn = CaptureDevices.FirstOrDefault(d => d.IsDefault)
-                        ?? CaptureDevices.FirstOrDefault(d => string.Equals(d.Id, _deviceService.CurrentDefaultCaptureDevice?.Id, StringComparison.OrdinalIgnoreCase))
-                        ?? CaptureDevices.FirstOrDefault();
 
             string? cfgMasterId, cfgGameId, cfgMediaId, cfgChatId, cfgMicId;
             bool syncAll;
@@ -307,33 +263,32 @@ namespace NovaSonics.ViewModels
             _isInternalDeviceSwitch = true;
             try
             {
-                var targetMaster = (!string.IsNullOrEmpty(cfgMasterId)
-                    ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, cfgMasterId, StringComparison.OrdinalIgnoreCase))
-                    : null) ?? defOut;
+                // The live Windows endpoint takes precedence over a stale saved
+                // ID (including after a failed switch or capture pairing).
+                static AudioDeviceModel? Find(IEnumerable<AudioDeviceModel> devices, string? id) =>
+                    string.IsNullOrEmpty(id) ? null : devices.FirstOrDefault(d => string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
 
-                var targetGame = syncAll
-                    ? (targetMaster ?? defOut)
-                    : ((!string.IsNullOrEmpty(cfgGameId)
-                        ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, cfgGameId, StringComparison.OrdinalIgnoreCase))
-                        : null) ?? targetMaster ?? defOut);
+                // Windows can still be playing through an excluded output
+                // while automatic switching is off. Don't imply a switch to
+                // the first eligible item, or prevent the user choosing it.
+                var current = confirmedDefault ?? _deviceService.CurrentDefaultDevice;
+                var liveMaster = confirmedDefault == null ? ActivePlaybackDevices.FirstOrDefault(d => d.IsDefault) : null;
+                liveMaster ??= Find(ActivePlaybackDevices, current?.Id) ?? current;
+                var targetMaster = liveMaster
+                    ?? Find(ActivePlaybackDevices, cfgMasterId)
+                    ?? ActivePlaybackDevices.FirstOrDefault();
 
-                var targetMedia = syncAll
-                    ? (targetMaster ?? defOut)
-                    : ((!string.IsNullOrEmpty(cfgMediaId)
-                        ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, cfgMediaId, StringComparison.OrdinalIgnoreCase))
-                        : null) ?? targetMaster ?? defOut);
+                AudioDeviceModel? ChannelOutput(string? id) => syncAll ? targetMaster : Find(ActivePlaybackDevices, id) ?? targetMaster;
+                var targetGame = ChannelOutput(cfgGameId);
+                var targetMedia = ChannelOutput(cfgMediaId);
+                var targetChat = ChannelOutput(cfgChatId);
 
-                var targetChat = syncAll
-                    ? (targetMaster ?? defOut)
-                    : ((!string.IsNullOrEmpty(cfgChatId)
-                        ? ActivePlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, cfgChatId, StringComparison.OrdinalIgnoreCase))
-                        : null) ?? targetMaster ?? defOut);
+                var targetMic = CaptureDevices.FirstOrDefault(d => d.IsDefault)
+                    ?? Find(CaptureDevices, _deviceService.CurrentDefaultCaptureDevice?.Id)
+                    ?? Find(CaptureDevices, cfgMicId)
+                    ?? CaptureDevices.FirstOrDefault();
 
-                var targetMic = (!string.IsNullOrEmpty(cfgMicId)
-                    ? CaptureDevices.FirstOrDefault(d => string.Equals(d.Id, cfgMicId, StringComparison.OrdinalIgnoreCase))
-                    : null) ?? defIn;
-
-                bool devicesChanged = !_hasPerformedInitialRebind ||
+                bool devicesChanged = !_lastBoundLinkMode.HasValue ||
                     !string.Equals(prevMasterId, targetMaster?.Id, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(prevGameId, targetGame?.Id, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(prevMediaId, targetMedia?.Id, StringComparison.OrdinalIgnoreCase) ||
@@ -359,7 +314,17 @@ namespace NovaSonics.ViewModels
                 lock (_configService.SyncRoot)
                 {
                     var cfg = _configService.Config;
-                    if (SelectedMasterDevice != null && string.IsNullOrEmpty(cfg.MasterDeviceId))
+                    // SetAppChannel and the session worker read the stored
+                    // Master ID. Align it with Windows when loading a backup
+                    // or starting up, without switching or rewriting split IDs.
+                    if (liveMaster is { Id.Length: > 0 } && (imported || !_lastBoundLinkMode.HasValue || confirmedDefault != null)
+                        && cfg.MasterDeviceId == cfgMasterId)
+                    {
+                        cfg.MasterDeviceId = liveMaster.Id;
+                        if (syncAll)
+                            cfg.GameDeviceId = cfg.MediaDeviceId = cfg.ChatDeviceId = liveMaster.Id;
+                    }
+                    else if (SelectedMasterDevice != null && string.IsNullOrEmpty(cfg.MasterDeviceId))
                         cfg.MasterDeviceId = SelectedMasterDevice.Id;
                     if (SelectedGameDevice != null && string.IsNullOrEmpty(cfg.GameDeviceId))
                         cfg.GameDeviceId = SelectedGameDevice.Id;
@@ -371,14 +336,19 @@ namespace NovaSonics.ViewModels
                         cfg.MicDeviceId = SelectedMicDevice.Id;
                 }
 
-                if (devicesChanged && targetMaster != null)
+                // A backup can change app assignments without moving any of
+                // the pickers. Resolve those assignments on the audio worker.
+                if (targetMaster == null) return;
+                bool importedLink = imported && syncAll && _lastBoundLinkMode == false;
+                _lastBoundLinkMode = syncAll;
+                if (devicesChanged || imported)
                 {
-                    _hasPerformedInitialRebind = true;
-                    if (syncAll)
+                    // Direct link actions have already queued the clear.
+                    if (syncAll && !linkNotification && (devicesChanged || importedLink))
                     {
                         _routingService.ClearAllPersistedEndpoints();
                     }
-                    else
+                    else if (!syncAll)
                     {
                         EnforceAllChannelRoutes();
                     }
@@ -389,7 +359,8 @@ namespace NovaSonics.ViewModels
                         try
                         {
                             await _routingService.FlushAsync();
-                            _mixerService.RebindEndpoint(masterId);
+                            if (devicesChanged) _mixerService.RebindEndpoint(masterId);
+                            if (imported) _mixerService.RefreshSessions();
                         }
                         catch { }
                     });
@@ -428,6 +399,12 @@ namespace NovaSonics.ViewModels
                     {
                         apps.Add(kv.Key);
                     }
+                    else
+                    {
+                        // Live sessions can still have the prior channel while
+                        // the session worker is applying imported assignments.
+                        apps.Remove(kv.Key);
+                    }
                 }
             }
             return apps;
@@ -447,6 +424,8 @@ namespace NovaSonics.ViewModels
             }
             if (useSame) return;
 
+            if (SelectedMasterDevice is { Id.Length: > 0 } master)
+                _routingService.RouteAppsToDevice(GetChannelProcessNames(AppChannel.Master, MasterSessions), master.Id);
             var gameApps = GetChannelProcessNames(AppChannel.Game, GameSessions);
             var mediaApps = GetChannelProcessNames(AppChannel.Media, MediaSessions);
             var chatApps = GetChannelProcessNames(AppChannel.Chat, ChatSessions);
@@ -471,6 +450,13 @@ namespace NovaSonics.ViewModels
                     AppChannel.Chat => cfg.ChatDeviceId,
                     _ => null
                 };
+                if (cfg.UseSameDeviceOnAllChannels && SelectedMasterDevice != null)
+                {
+                    // A linked config may have been imported with old split IDs.
+                    // Start an explicit split from what the pickers actually show.
+                    cfg.GameDeviceId = cfg.MediaDeviceId = cfg.ChatDeviceId = SelectedMasterDevice.Id;
+                    currentSaved = SelectedMasterDevice.Id;
+                }
                 if (string.Equals(currentSaved, value.Id, StringComparison.OrdinalIgnoreCase)) return;
 
                 switch (channel)
@@ -539,24 +525,45 @@ namespace NovaSonics.ViewModels
 
         partial void OnSelectedMicDeviceChanged(AudioDeviceModel? value)
         {
-            if (_isInternalDeviceSwitch || value == null) return;
+            if (_isInternalDeviceSwitch || value == null || string.IsNullOrEmpty(value.Id)) return;
 
+            // A saved preference may already name this input even though the
+            // live input differs. Only an explicit change invokes this setter.
+            string micId = value.Id;
+            string? previousMicId;
+            SwitchError = string.Empty;
             lock (_configService.SyncRoot)
             {
-                if (string.Equals(_configService.Config.MicDeviceId, value.Id, StringComparison.OrdinalIgnoreCase)) return;
-                _configService.Config.MicDeviceId = value.Id;
+                previousMicId = _configService.Config.MicDeviceId;
+                _configService.Config.MicDeviceId = micId;
             }
-
-            string micId = value.Id;
             QueueSave();
 
             Task.Run(() =>
             {
+                bool switched = false;
                 try
                 {
-                    _deviceService.SwitchCaptureDevice(micId);
+                    switched = _deviceService.SwitchCaptureDevice(micId);
                 }
                 catch { }
+
+                if (!switched)
+                {
+                    lock (_configService.SyncRoot)
+                    {
+                        if (string.Equals(_configService.Config.MicDeviceId, micId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _configService.Config.MicDeviceId = _deviceService.CurrentDefaultCaptureDevice?.Id ?? previousMicId;
+                        }
+                    }
+                    _deviceService.RefreshDevices();
+                    App.Current?.Dispatcher?.BeginInvoke(() =>
+                    {
+                        SwitchError = "Could not switch microphone. Check the device and try again.";
+                        RebindSelectedDevices();
+                    });
+                }
             });
         }
 
@@ -709,21 +716,22 @@ namespace NovaSonics.ViewModels
             QueueSave();
         }
 
+        // The view smooths hardware reports only. All sources still apply and
+        // persist the exact balance through OnChatMixBalanceChanged.
+        internal bool IsApplyingHardwareBalance { get; private set; }
+
         public void SetChatMixFromHardware(float balance)
         {
             float clamped = Math.Clamp(balance, -1f, 1f);
             if (Math.Abs(ChatMixBalance - clamped) < 0.001f) return;
-            _isExternalUpdate = true;
+            IsApplyingHardwareBalance = true;
             try
             {
                 ChatMixBalance = clamped;
-                _mixerService.ChatMixBalance = clamped;
-                lock (_configService.SyncRoot) { _configService.Config.ChatMixBalance = clamped; }
-                QueueSave();
             }
             finally
             {
-                _isExternalUpdate = false;
+                IsApplyingHardwareBalance = false;
             }
         }
 
@@ -750,9 +758,13 @@ namespace NovaSonics.ViewModels
         [RelayCommand]
         public void ToggleMicMute() => MicMuted = !MicMuted;
 
+        [RelayCommand]
+        public void CenterBalance() => ChatMixBalance = 0;
+
         public void MoveAppToChannel(AppSessionModel app, AppChannel targetChannel)
         {
-            if (app == null || string.IsNullOrEmpty(app.ProcessName) || !AllSessions.Contains(app) || app.Channel == targetChannel) return;
+            if (targetChannel == AppChannel.Mic || app == null || string.IsNullOrEmpty(app.ProcessName)
+                || !AllSessions.Contains(app) || app.Channel == targetChannel) return;
             _mixerService.SetAppChannel(app, targetChannel);
             RefreshCategorizedLists();
         }

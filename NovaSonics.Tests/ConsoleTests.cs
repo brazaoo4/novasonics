@@ -1,0 +1,542 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using NovaSonics.Converters;
+using NovaSonics.Models;
+using NovaSonics.Services;
+using NovaSonics.ViewModels;
+using Xunit;
+
+namespace NovaSonics.Tests;
+
+[CollectionDefinition("WPF", DisableParallelization = true)]
+public sealed class WpfCollection;
+
+public sealed partial class ViewModelTests
+{
+    private static FakeDeviceSwitchService Outputs()
+    {
+        var devices = new FakeDeviceSwitchService();
+        foreach (var name in new[] { "Arctis Nova 7", "Speakers", "L29w-30" })
+        {
+            var d = new AudioDeviceModel
+            {
+                Id = name, Name = name, IsDefault = devices.PlaybackDevices.Count == 0,
+                PriorityOrder = devices.PlaybackDevices.Count
+            };
+            devices.PlaybackDevices.Add(d);
+            devices.ActivePlaybackDevices.Add(d);
+        }
+        devices.CurrentDefaultDevice = devices.PlaybackDevices[0];
+        devices.CaptureDevices.Add(new AudioDeviceModel { Id = "capture1", Name = "Nova 7 Mic", IsDefault = true });
+        devices.CaptureDevices.Add(new AudioDeviceModel { Id = "capture2", Name = "Mic array" });
+        return devices;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MasterCommit_SwitchesOnceAndReconcilesWithoutPromoting(bool success)
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routes = new FakeRoutingService();
+        var order = devices.PlaybackDevices.Select(d => d.Name).ToList();
+        config.Config.PriorityDevices = order.ToList();
+        var vm = new MixerViewModel(audio, devices, config, routes);
+        var choice = devices.PlaybackDevices[1];
+        var online = devices.ActivePlaybackDevices.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        devices.SwitchResult = success;
+        devices.OnSwitch = id =>
+        {
+            lock (config.SyncRoot)
+                DeviceSwitchService.ApplyPlaybackSwitch(config.Config, id, online);
+            devices.PublishDefault(choice);
+        };
+        await vm.SwitchMasterDeviceAsync(null);
+        await vm.SwitchMasterDeviceAsync(vm.SelectedMasterDevice);
+        vm.RebindSelectedDevices();
+        Assert.Empty(devices.SwitchedDeviceIds);
+        await vm.SwitchMasterDeviceAsync(choice);
+        vm.RebindSelectedDevices();
+        await vm.SwitchMasterDeviceAsync(vm.SelectedMasterDevice);
+        Assert.Equal([choice.Id], devices.SwitchedDeviceIds);
+        Assert.Same(success ? choice : devices.PlaybackDevices[0], vm.SelectedMasterDevice);
+        Assert.Equal(vm.SelectedMasterDevice!.Id, config.Config.MasterDeviceId);
+        Assert.Same(vm.SelectedMasterDevice, vm.SelectedMediaDevice);
+        Assert.Equal(order, config.Config.PriorityDevices);
+        Assert.Equal(success, string.IsNullOrEmpty(vm.SwitchError));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("unavailable")]
+    public async Task MasterCommit_SplitMigratesMissingAndPreviousButPreservesIndependentRoute(string? game)
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routes = new FakeRoutingService();
+        var cfg = config.Config;
+        cfg.UseSameDeviceOnAllChannels = false;
+        cfg.MediaDeviceId = "L29w-30";
+        cfg.AppChannelAssignments["music"] = "media";
+        cfg.AppChannelAssignments["system"] = "master";
+        var vm = new MixerViewModel(audio, devices, config, routes);
+        cfg.GameDeviceId = game;
+        var online = devices.ActivePlaybackDevices.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var choice = devices.PlaybackDevices[1];
+        devices.OnSwitch = id =>
+        {
+            lock (config.SyncRoot)
+                DeviceSwitchService.ApplyPlaybackSwitch(cfg, id, online);
+            devices.PublishDefault(choice);
+        };
+        routes.Routes.Clear();
+        await vm.SwitchMasterDeviceAsync(choice);
+        Assert.False(cfg.UseSameDeviceOnAllChannels);
+        Assert.Equal("Speakers", cfg.MasterDeviceId);
+        Assert.Equal("Speakers", cfg.ChatDeviceId);
+        Assert.Equal("Speakers", cfg.GameDeviceId);
+        Assert.Equal("L29w-30", cfg.MediaDeviceId);
+        Assert.Contains(("music", "L29w-30"), routes.Routes);
+        Assert.Contains(("system", "Speakers"), routes.Routes);
+        Assert.Equal(0, routes.ClearAllCount);
+    }
+
+    [Fact]
+    public async Task ExplicitRoute_SplitsAndRejoins_ManualUnlinkAndCaptureAreIndependent()
+    {
+        using var cfg = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routing = new FakeRoutingService();
+        var vm = new MixerViewModel(audio, devices, cfg, routing);
+        var manager = new DeviceManagerViewModel(devices, cfg, routingService: routing);
+        cfg.Config.AppChannelAssignments["paused"] = "media";
+        vm.SelectedMediaDevice = devices.PlaybackDevices[1];
+        Assert.False(cfg.Config.UseSameDeviceOnAllChannels);
+        Assert.False(cfg.LastNotifiedUseSameDevice);
+        Assert.Contains(("paused", "Speakers"), routing.Routes);
+        vm.SelectedChatDevice = devices.PlaybackDevices[2];
+        vm.SelectedMediaDevice = vm.SelectedMasterDevice;
+        Assert.False(cfg.Config.UseSameDeviceOnAllChannels);
+        var clears = routing.ClearAllCount;
+        vm.SelectedChatDevice = vm.SelectedMasterDevice;
+        Assert.True(cfg.LastNotifiedUseSameDevice);
+        Assert.Equal(clears + 1, routing.ClearAllCount);
+        manager.UseSameDeviceOnAllChannels = false;
+        vm.ReloadFromConfig();
+        vm.RebindSelectedDevices();
+        Assert.False(cfg.Config.UseSameDeviceOnAllChannels);
+        cfg.Config.MicDeviceId = devices.CaptureDevices[1].Id;
+        vm.RebindSelectedDevices();
+        Assert.Equal("capture1", vm.SelectedMicDevice!.Id);
+        vm.SelectedMicDevice = devices.CaptureDevices[1];
+        Assert.Equal("capture2", await devices.Capture.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Equal("capture2", cfg.Config.MicDeviceId);
+        Assert.False(cfg.Config.UseSameDeviceOnAllChannels);
+        Assert.Empty(devices.SwitchedDeviceIds);
+    }
+
+    [Fact]
+    public void ImportedRoutes_UseLiveMasterAndOnlyClearWhenRejoining()
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var routing = new FakeRoutingService();
+        using var audio = new WasapiSessionMixer(config, routing); // Uninitialized: no endpoint access.
+        var app = new AppSessionModel { ProcessName = "game", Channel = AppChannel.Game };
+        audio.ActiveSessions.Add(app);
+        var vm = new MixerViewModel(audio, devices, config, routing);
+        var cfg = config.Config;
+        var clears = routing.ClearAllCount;
+        cfg.MasterDeviceId = "Speakers";
+        cfg.UseSameDeviceOnAllChannels = false;
+        cfg.MediaDeviceId = "L29w-30";
+        cfg.AppChannelAssignments["game"] = "media";
+        routing.Routes.Clear();
+        vm.ReloadFromConfig();
+        Assert.False(cfg.UseSameDeviceOnAllChannels);
+        Assert.Equal("Arctis Nova 7", cfg.MasterDeviceId);
+        Assert.Equal(("game", "L29w-30"), Assert.Single(routing.Routes));
+        vm.MoveAppToChannel(app, AppChannel.Master);
+        Assert.Equal(("game", "Arctis Nova 7"), routing.Routes.Last());
+        cfg.MediaDeviceId = cfg.MasterDeviceId;
+        vm.ReloadFromConfig();
+        Assert.False(cfg.UseSameDeviceOnAllChannels);
+        Assert.Equal(clears, routing.ClearAllCount);
+        cfg.UseSameDeviceOnAllChannels = true;
+        cfg.ChatDeviceId = "Speakers";
+        vm.ReloadFromConfig();
+        Assert.Equal(cfg.MasterDeviceId, cfg.ChatDeviceId);
+        Assert.Equal(clears + 1, routing.ClearAllCount);
+        vm.ReloadFromConfig();
+        vm.RebindSelectedDevices();
+        Assert.Equal(clears + 1, routing.ClearAllCount);
+        Assert.Empty(devices.SwitchedDeviceIds);
+    }
+
+    [Fact]
+    public void MasterAssignment_UsesRealSessionMixerAndSurvivesJsonRestart()
+    {
+        using var directory = new TempConfig();
+        using var config = new ConfigService(directory.Path);
+        using var routing = new FakeRoutingService();
+        using var devices = Outputs();
+        config.Config.UseSameDeviceOnAllChannels = false;
+        // No Initialize(): the actual assignment path without endpoint access.
+        using var audio = new WasapiSessionMixer(config, routing);
+        var app = new AppSessionModel { ProcessName = "player", Channel = AppChannel.Game };
+        audio.ActiveSessions.Add(app);
+        var vm = new MixerViewModel(audio, devices, config, routing);
+        vm.MoveAppToChannel(app, AppChannel.Master);
+        Assert.Equal("master", config.Config.AppChannelAssignments["player"]);
+        Assert.Equal(("player", config.Config.MasterDeviceId), routing.Routes.Last());
+        vm.MoveAppToChannel(app, AppChannel.Mic);
+        Assert.Equal(AppChannel.Master, app.Channel);
+        var file = System.IO.Path.Combine(directory.Path, "export.json");
+        config.SaveImmediate();
+        Assert.True(config.ExportConfig(file));
+        vm.MoveAppToChannel(app, AppChannel.Chat);
+        Assert.Equal("chat", config.Config.AppChannelAssignments["player"]);
+        audio.ActiveSessions.Clear();
+        vm.MoveAppToChannel(app, AppChannel.Media);
+        Assert.Equal(AppChannel.Chat, app.Channel);
+        Assert.True(config.ImportConfig(file));
+        config.SaveImmediate();
+        using var restart = new ConfigService(directory.Path);
+        Assert.False(restart.Config.UseSameDeviceOnAllChannels);
+        Assert.Equal("master", restart.Config.AppChannelAssignments["player"]);
+    }
+
+    private sealed class TempConfig : IDisposable
+    {
+        public string Path { get; } = Directory.CreateTempSubdirectory("NovaSonics-").FullName;
+        public void Dispose() => Directory.Delete(Path, true);
+    }
+
+    [Fact]
+    public void WheelAndCenter_UpdateServiceAndPersistence_WithoutMovingFaders()
+    {
+        using var cfg = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routing = new FakeRoutingService();
+        var vm = new MixerViewModel(audio, devices, cfg, routing) { GameVolume = .43f, ChatVolume = .61f };
+        vm.SetChatMixFromHardware(-2);
+        Assert.Equal(-1, audio.ChatMixBalance);
+        Assert.Equal(-1, cfg.Config.ChatMixBalance);
+        vm.ChatMixBalance = .45f;
+        Assert.Equal(.45f, audio.ChatMixBalance);
+        vm.CenterBalanceCommand.Execute(null);
+        Assert.Equal(0, audio.ChatMixBalance);
+        Assert.Equal(0, cfg.Config.ChatMixBalance);
+        vm.ToggleGameMuteCommand.Execute(null);
+        Assert.True(audio.GameMuted);
+        Assert.Equal(.43f, cfg.Config.GameVolume);
+        Assert.Equal(.61f, audio.ChatVolume);
+    }
+
+    [Fact]
+    public void BalanceReset_HoldsThroughPollsAndResumesOnFirstSmallWheelTurn()
+    {
+        using var cfg = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routing = new FakeRoutingService();
+        var vm = new MixerViewModel(audio, devices, cfg, routing);
+        // Replay receiver reports without starting USB discovery or opening a stream.
+        using var headset = new ArctisNova7Device();
+        headset.ChatMixChanged += (_, balance) => vm.SetChatMixFromHardware(balance);
+
+        headset.UpdateChatMixAttenuation(51, 100, fromWheel: true);
+        Assert.Equal(.49f, vm.ChatMixBalance);
+        vm.CenterBalanceCommand.Execute(null);
+        Assert.False(headset.UpdateChatMixAttenuation(51, 100, fromWheel: false));
+        Assert.False(headset.UpdateChatMixAttenuation(51, 100, fromWheel: true));
+        Assert.False(headset.UpdateChatMixAttenuation(50, 100, fromWheel: false));
+        Assert.Equal(0f, audio.ChatMixBalance);
+
+        headset.UpdateChatMixAttenuation(49, 100, fromWheel: true);
+        Assert.Equal(.51f, vm.ChatMixBalance);
+        Assert.Equal(.51f, audio.ChatMixBalance);
+        Assert.Equal(.51f, cfg.Config.ChatMixBalance);
+        headset.UpdateChatMixAttenuation(50, 100, fromWheel: true);
+        Assert.Equal(.50f, vm.ChatMixBalance);
+        headset.UpdateChatMixAttenuation(100, 54, fromWheel: true);
+        vm.CenterBalanceCommand.Execute(null);
+        headset.UpdateChatMixAttenuation(100, 55, fromWheel: true);
+        Assert.Equal(-.45f, vm.ChatMixBalance);
+        Assert.Equal(-.45f, audio.ChatMixBalance);
+    }
+
+    [Fact]
+    public async Task Equalizer_UndoIsOneGesture_AndNeverRestoresHardware()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        var vm = new EqualizerViewModel(headset, cfg, new FakeNotificationService());
+        vm.SelectedPreset = "Focus / Footsteps";
+        vm.BeginEdit();
+        vm.Bands[0].GainDb = -1;
+        vm.Bands[0].GainDb = 0;
+        vm.Bands[0].GainDb = 1;
+        vm.EndEdit();
+        vm.UndoCommand.Execute(null);
+        Assert.False(vm.UndoCommand.CanExecute(null));
+        Assert.Equal("Focus / Footsteps", vm.SelectedPreset);
+        Assert.Equal(-2, headset.LastEqBands![0]);
+        Assert.Equal(-2, cfg.Config.ChannelEqualizerBands["Game"][0]);
+        vm.SelectedPreset = "Flat";
+        Assert.Equal(0, headset.MicResetCalls);
+        vm.UndoCommand.Execute(null);
+        cfg.Config.HardwareMicVolume = 3;
+        vm.ResetFlatCommand.Execute(null);
+        vm.UndoCommand.Execute(null);
+        Assert.Equal(1, headset.MicResetCalls);
+        Assert.Equal(7, cfg.Config.HardwareMicVolume);
+        Assert.Equal("Focus / Footsteps", cfg.Config.ChannelEqualizerPresets["Game"]);
+        vm.Bands[1].GainDb = 3.5f;
+        vm.SelectProfile("Media");
+        Assert.False(vm.CanUndo);
+        vm.SelectProfile("Game");
+        Assert.Equal(3.5f, vm.Bands[1].GainDb);
+        vm.Bands[1].GainDb = 0;
+        vm.ReloadFromConfig();
+        Assert.False(vm.CanUndo);
+        headset.Status.IsHeadsetOnline = true;
+        headset.CommitResult = false;
+        await vm.ApplyToHeadsetAsync();
+        Assert.Contains("failed", vm.StatusMessage);
+        Assert.False(vm.IsSaving);
+    }
+
+    [Fact]
+    public async Task Equalizer_LegacyCustomAndSaveDuringDisconnectOrNewEdit()
+    {
+        using var config = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        config.Config.EqualizerPreset = "Custom";
+        config.Config.EqualizerBands[0] = -4.5f;
+        var eq = new EqualizerViewModel(headset, config, new FakeNotificationService());
+        Assert.Equal(-4.5f, eq.Bands[0].GainDb);
+        headset.Status.IsHeadsetOnline = true;
+        headset.PendingCommit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var save = eq.ApplyToHeadsetAsync();
+        Assert.True(eq.IsSaving);
+        await eq.ApplyToHeadsetAsync();
+        Assert.Equal(1, headset.CommitCalls);
+        headset.Status.IsHeadsetOnline = false;
+        headset.PendingCommit.SetResult(true);
+        await save;
+        Assert.Contains("offline", eq.StatusMessage);
+        Assert.False(eq.IsSaving);
+        headset.Status.IsHeadsetOnline = true;
+        headset.PendingCommit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        save = eq.ApplyToHeadsetAsync();
+        eq.Bands[0].GainDb = -3f;
+        headset.PendingCommit.SetResult(true);
+        await save;
+        Assert.False(eq.HasStatusMessage);
+        Assert.Equal(-3f, config.Config.EqualizerBands[0]);
+    }
+
+    [Fact]
+    public async Task Priority_ReorderSwitchesToFirstAvailable_ManualRulesAndCyclingStayIndependent()
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var routes = new FakeRoutingService();
+        var manager = new DeviceManagerViewModel(devices, config, routingService: routes);
+        var switched = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        devices.OnSwitch = id => switched.SetResult(id);
+        var first = devices.PlaybackDevices[0];
+        var monitor = devices.PlaybackDevices[2];
+        first.IsOnline = false;
+        manager.ReorderPriorityDevice(monitor, devices.PlaybackDevices[1]);
+        Assert.Equal(monitor.Id, await switched.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Equal([first.Name, monitor.Name, "Speakers"], config.Config.PriorityDevices);
+        manager.AutoSwitchEnabled = manager.AutoSwitchAtBoot = manager.AutoSwitchOnPowerOff = false;
+        manager.MoveUpCommand.Execute(monitor);
+        Assert.Equal(monitor.Name, config.Config.PriorityDevices[0]);
+        manager.MoveDownCommand.Execute(monitor);
+        Assert.Equal(1, monitor.PriorityOrder);
+        manager.ExcludeDeviceCommand.Execute(monitor);
+        Assert.Equal([monitor.Name], config.Config.ExcludedDevices);
+        Assert.DoesNotContain(monitor.Name, config.Config.PriorityDevices);
+        manager.ReorderPriorityDevice(monitor, first);
+        Assert.Empty(config.Config.ExcludedDevices);
+        Assert.Equal(monitor.Name, config.Config.PriorityDevices[0]);
+        Assert.False(config.Config.AutoSwitchAtBoot);
+        Assert.False(config.Config.AutoSwitchOnPowerOff);
+        Assert.False(config.Config.AutoSwitchEnabled);
+        Assert.Single(devices.SwitchedDeviceIds);
+        config.Config.GlobalHotkeysEnabled = false;
+        manager.SwitchPreviousDeviceCommand.Execute(null);
+        manager.SwitchNextDeviceCommand.Execute(null);
+        await Task.WhenAll(devices.Previous.Task, devices.Next.Task).WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public void SettingsBackup_ImportsThroughNativeViewModelAndSurvivesRestart()
+    {
+        using var directory = new TempConfig();
+        using var config = new ConfigService(directory.Path);
+        using var headset = new FakeHeadsetService();
+        var startup = new FakeStartupService();
+        var toast = new FakeNotificationService();
+        var vm = new HardwareViewModel(headset, config, toast, new FakeUpdateService(), startup);
+        vm.InactiveTimerMinutes = 44;
+        vm.HardwareMicVolume = 3;
+        vm.LaunchAtStartup = true;
+        vm.GlobalHotkeysEnabled = vm.StartMinimizedToTray = false;
+        config.Config.UseSameDeviceOnAllChannels = false;
+        config.Config.ChannelEqualizerPresets["Media"] = "Music Bass";
+        config.Config.PriorityDevices = ["Speakers", "HDMI"];
+        var file = Path.Combine(directory.Path, "test.json");
+        vm.ExportTo(file);
+        Assert.Equal("Settings exported.", vm.BackupStatus);
+        vm.InactiveTimerMinutes = 30;
+        vm.HardwareMicVolume = 6;
+        vm.LaunchAtStartup = false;
+        vm.GlobalHotkeysEnabled = vm.StartMinimizedToTray = true;
+        bool? hotkeys = null;
+        config.GlobalHotkeysEnabledChanged += (_, value) => hotkeys = value;
+        int imports = 0;
+        config.ConfigImported += (_, _) => ++imports;
+        vm.ImportFrom(file);
+        Assert.Equal("Settings imported.", vm.BackupStatus);
+        Assert.True(startup.Enabled);
+        Assert.False(hotkeys);
+        Assert.False(vm.StartMinimizedToTray);
+        Assert.Equal(44, vm.InactiveTimerMinutes);
+        Assert.Equal(3, headset.LastMicVolumeLevel);
+        config.SaveImmediate();
+        using var restart = new ConfigService(directory.Path);
+        Assert.Equal("Music Bass", restart.Config.ChannelEqualizerPresets["Media"]);
+        Assert.Equal(["Speakers", "HDMI"], restart.Config.PriorityDevices);
+        Assert.False(restart.Config.UseSameDeviceOnAllChannels);
+        Assert.True(restart.Config.LaunchAtStartup);
+        Assert.False(restart.Config.GlobalHotkeysEnabled);
+        vm.ImportFrom(file + ".missing");
+        Assert.Equal(1, imports);
+        Assert.Equal("Import Failed", toast.CustomToasts.Last().Title);
+        vm.ExportTo(Path.Combine(directory.Path, "missing", "backup.json"));
+        Assert.Equal("Export Failed", toast.CustomToasts.Last().Title);
+    }
+
+    [Fact]
+    public void Headset_SyncDoesNotEchoAndExplicitChangesCallHardwareAndSave()
+    {
+        using var config = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        var toast = new FakeNotificationService();
+        var vm = new HardwareViewModel(headset, config, toast, new FakeUpdateService(), new FakeStartupService());
+        var status = headset.Status;
+        status.IsHeadsetOnline = true;
+        status.SidetoneLevel = 3;
+        status.MicMuteBrightness = 0;
+        status.MicVolumeLevel = 4;
+        status.InactiveTimerMinutes = 44;
+        status.VolumeLimiterEnabled = false;
+        headset.RaiseSettingsSynced();
+        Assert.Contains(vm.SleepTimerOptions, o => o.Minutes == 44);
+        Assert.Equal(44, config.Config.InactiveTimerMinutes);
+        Assert.Empty(headset.Writes);
+        vm.SidetoneLevel = 1;
+        vm.InactiveTimerMinutes = 0;
+        vm.MicMuteBrightness = 3;
+        vm.HardwareMicVolume = 6;
+        vm.VolumeLimiterEnabled = true;
+        Assert.Equal([("sidetone", 1), ("sleep", 0), ("light", 3), ("gain", 6), ("limiter", 1)], headset.Writes);
+        Assert.Equal(6, config.Config.HardwareMicVolume);
+        Assert.Equal(3, config.Config.MicMuteBrightness);
+        Assert.True(config.Config.VolumeLimiterEnabled);
+        vm.BatteryAlertThreshold = 25;
+        vm.TestNotificationCommand.Execute(null);
+        Assert.Equal([25], toast.BatteryAlerts);
+        Assert.Equal(25, config.Config.BatteryAlertThreshold);
+    }
+
+    [Fact]
+    public void Converters_DeviceIconBalanceAndPercentageEdgeCases()
+    {
+        var icon = new DeviceIconConverter();
+        string IconFor(string name, string description = "") =>
+            (string)icon.Convert(new AudioDeviceModel { Name = name, Description = description }, typeof(string), null!, CultureInfo.InvariantCulture);
+
+        Assert.Equal("Mic", IconFor("Nova 7 Mic"));
+        Assert.Equal("Mic", IconFor("Mic array"));
+        Assert.Equal("Mic", IconFor("Microphone (Realtek Audio)"));
+        Assert.Equal("Mic", IconFor("Line Input"));
+        Assert.Equal("Devices", IconFor("Speakers", "Microsoft High Definition Audio"));
+        Assert.Equal("Devices", IconFor("Dynamic Speakers"));
+        Assert.Equal("Monitor", IconFor("MSI G274QPF", "Micro-Star International Display"));
+        Assert.Equal("Headphones", IconFor("Arctis Nova 7", "SteelSeries Wireless"));
+
+        var balance = new BalanceTextConverter();
+        Assert.Equal("Balanced", balance.Convert(0f, typeof(string), null!, CultureInfo.InvariantCulture));
+        Assert.Equal("Balanced", balance.Convert(0.0001f, typeof(string), null!, CultureInfo.InvariantCulture));
+        Assert.Equal("Balanced", balance.Convert(-0.004f, typeof(string), null!, CultureInfo.InvariantCulture));
+        Assert.Equal("Chat reduced by 50 %", balance.Convert(-0.5f, typeof(string), null!, CultureInfo.InvariantCulture));
+        Assert.Equal("Game and Media reduced by 25 %", balance.Convert(0.25f, typeof(string), null!, CultureInfo.InvariantCulture));
+
+        var percent = new FloatToPercentageConverter();
+        Assert.Equal("0", percent.Convert(null!, typeof(string), "Number", CultureInfo.InvariantCulture));
+        Assert.Equal("0%", percent.Convert(null!, typeof(string), null!, CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task CaptureSwitchFailure_RevertsConfigAndRefreshes()
+    {
+        using var cfg = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routing = new FakeRoutingService();
+        devices.CurrentDefaultCaptureDevice = devices.CaptureDevices[0];
+        devices.CaptureSwitchResult = false;
+        var vm = new MixerViewModel(audio, devices, cfg, routing);
+
+        vm.SelectedMicDevice = devices.CaptureDevices[1];
+
+        Assert.Equal("capture2", await devices.Capture.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.True(await devices.Refreshed.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Equal("capture1", cfg.Config.MicDeviceId);
+    }
+
+    [Fact]
+    public async Task Equalizer_CanUndoNotifiesAndIsCommittedTracksFlashCommit()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        var vm = new EqualizerViewModel(headset, cfg, new FakeNotificationService());
+        var changed = new List<string?>();
+        vm.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+        vm.Bands[0].GainDb = 2f;
+        Assert.True(vm.CanUndo);
+        Assert.Contains(nameof(EqualizerViewModel.CanUndo), changed);
+
+        headset.Status.IsHeadsetOnline = false;
+        await vm.ApplyToHeadsetAsync();
+        Assert.False(vm.IsCommitted);
+        Assert.Equal("Headset offline. EQ saved locally.", vm.StatusMessage);
+
+        headset.Status.IsHeadsetOnline = true;
+        await vm.ApplyToHeadsetAsync();
+        Assert.True(vm.IsCommitted);
+
+        vm.Bands[0].GainDb = 3f;
+        Assert.False(vm.IsCommitted);
+
+        changed.Clear();
+        vm.UndoCommand.Execute(null);
+        Assert.False(vm.CanUndo);
+        Assert.Contains(nameof(EqualizerViewModel.CanUndo), changed);
+    }
+}

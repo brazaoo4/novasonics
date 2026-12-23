@@ -1,0 +1,42 @@
+<UserControl x:Class="NovaSonics.Views.DeviceActionsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <UserControl.Resources>
+        <Style x:Key="Action" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Margin" Value="0,8,0,0"/>
+            <Setter Property="Height" Value="42"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="CommandParameter" Value="{Binding}"/>
+            <EventSetter Event="Click" Handler="Action_Click"/>
+        </Style>
+    </UserControl.Resources>
+    <StackPanel>
+        <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,8" Text="{Binding DataContext.DeviceManagerVM.PriorityHint, RelativeSource={RelativeSource AncestorType=Window}}"/>
+        <StackPanel x:Name="Priority">
+            <Button Content="Make default and move to top" Tag="Check" Style="{StaticResource Action}" IsEnabled="{Binding IsOnline}"
+                    Command="{Binding DataContext.DeviceManagerVM.SetDefaultCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
+            <Button x:Name="Up" Content="Move up" Tag="Up" Style="{StaticResource Action}" Command="{Binding DataContext.DeviceManagerVM.MoveUpCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
+            <Button x:Name="Down" Content="Move down" Tag="Down" Style="{StaticResource Action}" Command="{Binding DataContext.DeviceManagerVM.MoveDownCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
+            <Button Content="Exclude from switching" Tag="Close" Style="{StaticResource Action}" Command="{Binding DataContext.DeviceManagerVM.ExcludeDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
+        </StackPanel>
+        <Button Content="Restore to priority" Tag="Reset" Style="{StaticResource Action}" Visibility="{Binding IsExcluded, Converter={StaticResource Visible}}"
+                Command="{Binding DataContext.DeviceManagerVM.RestoreDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
+        <Button Content="Forget offline device" Tag="Close" Foreground="#FF9A9D"
+                Command="{Binding DataContext.DeviceManagerVM.RemoveOfflineDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}">
+            <Button.Style>
+                <Style TargetType="Button" BasedOn="{StaticResource Action}">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                    <Style.Triggers>
+                        <MultiDataTrigger>
+                            <MultiDataTrigger.Conditions>
+                                <Condition Binding="{Binding CanRemove}" Value="True"/>
+                                <Condition Binding="{Binding IsOnline}" Value="False"/>
+                            </MultiDataTrigger.Conditions>
+                            <Setter Property="Visibility" Value="Visible"/>
+                        </MultiDataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Button.Style>
+        </Button>
+    </StackPanel>
+</UserControl>

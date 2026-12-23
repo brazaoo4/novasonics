@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -104,20 +103,15 @@ namespace NovaSonics.Services
 
         public void RouteAppToDevice(string processName, string? targetDeviceIdOrName)
         {
-            if (_disposed || string.IsNullOrWhiteSpace(processName)) return;
-
-            string cleanProc = Path.GetFileNameWithoutExtension(processName);
-            if (string.Equals(cleanProc, "SystemSounds", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cleanProc, "audiodg", StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
+            if (_disposed) return;
+            string? cleanProc = AudioPolicyConfigInterop.GetRoutableProcessName(processName);
+            if (cleanProc == null) return;
 
             EnqueueWork(() =>
             {
                 if (TryResolveTargetDeviceId(targetDeviceIdOrName, out string? targetDeviceId))
                 {
-                    AudioPolicyConfigInterop.SetApplicationEndpoint(cleanProc, targetDeviceId, DataFlow.Render);
+                    AudioPolicyConfigInterop.SetEndpointForProcessName(cleanProc, targetDeviceId, DataFlow.Render);
                 }
             });
         }
@@ -126,10 +120,8 @@ namespace NovaSonics.Services
         {
             if (_disposed || processNames == null) return;
             var distinctProcs = processNames
-                .Where(p => !string.IsNullOrWhiteSpace(p))
-                .Select(p => Path.GetFileNameWithoutExtension(p))
-                .Where(p => !string.Equals(p, "SystemSounds", StringComparison.OrdinalIgnoreCase) &&
-                            !string.Equals(p, "audiodg", StringComparison.OrdinalIgnoreCase))
+                .Select(AudioPolicyConfigInterop.GetRoutableProcessName)
+                .OfType<string>()
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
@@ -141,7 +133,7 @@ namespace NovaSonics.Services
                 {
                     foreach (var p in distinctProcs)
                     {
-                        AudioPolicyConfigInterop.SetApplicationEndpoint(p, targetDeviceId, DataFlow.Render);
+                        AudioPolicyConfigInterop.SetEndpointForProcessName(p, targetDeviceId, DataFlow.Render);
                     }
                 }
             });

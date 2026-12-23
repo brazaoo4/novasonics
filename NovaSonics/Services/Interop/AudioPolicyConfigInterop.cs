@@ -214,21 +214,43 @@ namespace NovaSonics.Services.Interop
             }
         }
 
+        // Process.ProcessName already omits the executable extension. A dot in
+        // that name (e.g. Music.Player) is part of the identity used for PID lookup.
+        internal static string? NormalizeProcessName(string? processName)
+        {
+            if (string.IsNullOrWhiteSpace(processName)) return null;
+
+            string name = Path.GetFileName(processName);
+            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                name = name[..^4];
+
+            return string.IsNullOrWhiteSpace(name) ? null : name;
+        }
+
+        internal static string? GetRoutableProcessName(string? processName)
+        {
+            string? name = NormalizeProcessName(processName);
+            if (name == null ||
+                name.Equals("SystemSounds", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("audiodg", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            return name;
+        }
+
         /// <summary>
         /// Routes all active processes matching the given process name to a designated audio endpoint across all roles.
         /// If mmDeviceId is null or empty, resets all matching processes to the system default audio endpoint.
         /// </summary>
         public static int SetApplicationEndpoint(string processName, string? mmDeviceId, DataFlow dataFlow = DataFlow.Render)
         {
-            if (string.IsNullOrWhiteSpace(processName)) return 0;
+            string? name = GetRoutableProcessName(processName);
+            return name == null ? 0 : SetEndpointForProcessName(name, mmDeviceId, dataFlow);
+        }
 
-            string cleanProc = Path.GetFileNameWithoutExtension(processName);
-            if (string.Equals(cleanProc, "SystemSounds", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cleanProc, "audiodg", StringComparison.OrdinalIgnoreCase))
-            {
-                return 0;
-            }
-
+        internal static int SetEndpointForProcessName(string cleanProc, string? mmDeviceId, DataFlow dataFlow)
+        {
             int routedCount = 0;
             try
             {

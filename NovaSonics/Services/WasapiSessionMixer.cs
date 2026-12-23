@@ -17,6 +17,7 @@ using System.Windows.Media.Imaging;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 using NovaSonics.Models;
+using NovaSonics.Services.Interop;
 
 namespace NovaSonics.Services
 {
@@ -474,16 +475,16 @@ namespace NovaSonics.Services
                         {
                             foreach (var item in chatArr.EnumerateArray())
                             {
-                                string name = Path.GetFileNameWithoutExtension(item.GetString() ?? string.Empty);
-                                if (!string.IsNullOrWhiteSpace(name)) _defaultChatProcesses.Add(name);
+                                string? name = AudioPolicyConfigInterop.NormalizeProcessName(item.GetString());
+                                if (name != null) _defaultChatProcesses.Add(name);
                             }
                         }
                         if (cats.TryGetProperty("media", out var mediaArr))
                         {
                             foreach (var item in mediaArr.EnumerateArray())
                             {
-                                string name = Path.GetFileNameWithoutExtension(item.GetString() ?? string.Empty);
-                                if (!string.IsNullOrWhiteSpace(name)) _defaultMediaProcesses.Add(name);
+                                string? name = AudioPolicyConfigInterop.NormalizeProcessName(item.GetString());
+                                if (name != null) _defaultMediaProcesses.Add(name);
                             }
                         }
                     }
@@ -492,8 +493,8 @@ namespace NovaSonics.Services
                     {
                         foreach (var item in exclArr.EnumerateArray())
                         {
-                            string name = Path.GetFileNameWithoutExtension(item.GetString() ?? string.Empty);
-                            if (!string.IsNullOrWhiteSpace(name)) _excludedProcesses.Add(name);
+                            string? name = AudioPolicyConfigInterop.NormalizeProcessName(item.GetString());
+                            if (name != null) _excludedProcesses.Add(name);
                         }
                     }
                 }

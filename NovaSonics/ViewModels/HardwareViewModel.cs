@@ -22,6 +22,12 @@ namespace NovaSonics.ViewModels
         private bool _isSyncingFromDevice;
 
         [ObservableProperty]
+        private string _section = "Headset";
+
+        [ObservableProperty]
+        private string _backupStatus = string.Empty;
+
+        [ObservableProperty]
         private int _batteryAlertThreshold;
 
         [ObservableProperty]
@@ -55,7 +61,7 @@ namespace NovaSonics.ViewModels
         private bool _hasHotkeyConflict;
 
         [ObservableProperty]
-        private string _updateStatusText = "Up to date";
+        private string _updateStatusText = string.Empty;
 
         [ObservableProperty]
         private bool _isUpdateAvailable;
@@ -67,6 +73,7 @@ namespace NovaSonics.ViewModels
         private double _downloadProgress;
 
         public string CurrentVersionDisplay => _updateService.CurrentVersionDisplay;
+        public string InstallationMode => _updateService.IsInstalledVersion ? "Installed version" : "Portable version";
 
         public class SleepTimerOption
         {
@@ -290,16 +297,20 @@ namespace NovaSonics.ViewModels
                 FileName = "NovaSonics_Backup.json"
             };
 
-            if (sfd.ShowDialog() == true)
+            if (sfd.ShowDialog() == true) ExportTo(sfd.FileName);
+        }
+
+        internal void ExportTo(string path)
+        {
+            if (_configService.ExportConfig(path))
             {
-                if (_configService.ExportConfig(sfd.FileName))
-                {
-                    _notificationService.ShowCustomToast("NovaSonics", "Settings successfully exported!");
-                }
-                else
-                {
-                    _notificationService.ShowCustomToast("Export Failed", "Could not save settings to the selected file location.");
-                }
+                BackupStatus = "Settings exported.";
+                _notificationService.ShowCustomToast("NovaSonics", "Settings successfully exported!");
+            }
+            else
+            {
+                BackupStatus = "Could not save settings to the selected file location.";
+                _notificationService.ShowCustomToast("Export Failed", BackupStatus);
             }
         }
 
@@ -311,45 +322,48 @@ namespace NovaSonics.ViewModels
                 Filter = "JSON files (*.json)|*.json"
             };
 
-            if (ofd.ShowDialog() == true)
+            if (ofd.ShowDialog() == true) ImportFrom(ofd.FileName);
+        }
+
+        internal void ImportFrom(string path)
+        {
+            if (!_configService.ImportConfig(path))
             {
-                if (_configService.ImportConfig(ofd.FileName))
-                {
-                    int batt, sidetone, inactive, led, micVol;
-                    bool limiter, tray, hotkeys;
-                    bool? startup;
-                    lock (_configService.SyncRoot)
-                    {
-                        var cfg = _configService.Config;
-                        batt = cfg.BatteryAlertThreshold;
-                        sidetone = cfg.SidetoneLevel;
-                        inactive = cfg.InactiveTimerMinutes;
-                        led = cfg.MicMuteBrightness;
-                        micVol = cfg.HardwareMicVolume;
-                        limiter = cfg.VolumeLimiterEnabled;
-                        tray = cfg.StartMinimizedToTray;
-                        startup = cfg.LaunchAtStartup;
-                        hotkeys = cfg.GlobalHotkeysEnabled;
-                    }
-
-                    EnsureSleepTimerOptionExists(inactive);
-                    BatteryAlertThreshold = batt;
-                    SidetoneLevel = sidetone;
-                    InactiveTimerMinutes = inactive;
-                    MicMuteBrightness = led;
-                    HardwareMicVolume = micVol;
-                    VolumeLimiterEnabled = limiter;
-                    StartMinimizedToTray = tray;
-                    if (startup.HasValue) LaunchAtStartup = startup.Value;
-                    GlobalHotkeysEnabled = hotkeys;
-
-                    _notificationService.ShowCustomToast("NovaSonics", "Settings successfully imported!");
-                }
-                else
-                {
-                    _notificationService.ShowCustomToast("Import Failed", "The selected file is not a valid NovaSonics configuration backup.");
-                }
+                BackupStatus = "The selected file is not a valid NovaSonics configuration backup.";
+                _notificationService.ShowCustomToast("Import Failed", BackupStatus);
+                return;
             }
+
+            int batt, sidetone, inactive, led, micVol;
+            bool limiter, tray, hotkeys;
+            bool? startup;
+            lock (_configService.SyncRoot)
+            {
+                var cfg = _configService.Config;
+                batt = cfg.BatteryAlertThreshold;
+                sidetone = cfg.SidetoneLevel;
+                inactive = cfg.InactiveTimerMinutes;
+                led = cfg.MicMuteBrightness;
+                micVol = cfg.HardwareMicVolume;
+                limiter = cfg.VolumeLimiterEnabled;
+                tray = cfg.StartMinimizedToTray;
+                startup = cfg.LaunchAtStartup;
+                hotkeys = cfg.GlobalHotkeysEnabled;
+            }
+
+            EnsureSleepTimerOptionExists(inactive);
+            BatteryAlertThreshold = batt;
+            SidetoneLevel = sidetone;
+            InactiveTimerMinutes = inactive;
+            MicMuteBrightness = led;
+            HardwareMicVolume = micVol;
+            VolumeLimiterEnabled = limiter;
+            StartMinimizedToTray = tray;
+            if (startup.HasValue) LaunchAtStartup = startup.Value;
+            GlobalHotkeysEnabled = hotkeys;
+
+            BackupStatus = "Settings imported.";
+            _notificationService.ShowCustomToast("NovaSonics", "Settings successfully imported!");
         }
 
         private async Task DelayedSilentUpdateCheckAsync()

@@ -19,6 +19,31 @@ namespace NovaSonics.Views
             InitializeComponent();
         }
 
+        private MainWindow Shell => (MainWindow)Window.GetWindow(this);
+
+        private void Actions_Click(object sender, RoutedEventArgs e)
+        {
+            if (((Button)sender).DataContext is AudioDeviceModel device)
+                Shell.ShowPanel(device.Name, new DeviceActionsPanel(device));
+        }
+
+        private void ShowExcluded_Click(object sender, RoutedEventArgs e)
+        {
+            bool open = ExcludedList.Visibility != Visibility.Visible;
+            ExcludedList.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            ShowExcluded.Tag = open ? "Chevron" : "Right";
+        }
+
+        private void Shortcuts_Click(object sender, RoutedEventArgs e) => Shell.OpenSettings("Windows");
+
+        private void Clean_Click(object sender, RoutedEventArgs e)
+        {
+            if (DataContext is DeviceManagerViewModel vm)
+                Shell.Confirm("Clean Windows mixer?",
+                    "This clears stale entries and resets Windows app output choices to the default device. NovaSonics keeps your channel assignments.",
+                    "Clean mixer", vm.CleanVolumeMixerCommand);
+        }
+
         private static bool IsInsideButton(DependencyObject? current)
         {
             while (current != null)
@@ -74,7 +99,7 @@ namespace NovaSonics.Views
             if (e.Data.GetDataPresent("AudioDeviceModel") &&
                 e.Data.GetData("AudioDeviceModel") is AudioDeviceModel source &&
                 sender is FrameworkElement element &&
-                element.DataContext is AudioDeviceModel target &&
+                element.DataContext is AudioDeviceModel { IsExcluded: false } target &&
                 DataContext is DeviceManagerViewModel vm)
             {
                 vm.ReorderPriorityDevice(source, target);

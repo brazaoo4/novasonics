@@ -10,8 +10,10 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Input;
 using NovaSonics.Services;
 using NovaSonics.ViewModels;
+using NovaSonics.Views;
 
 namespace NovaSonics
 {
@@ -28,6 +30,67 @@ namespace NovaSonics
         private bool _lastTrayCharging;
         private int _lastTrayAlertThreshold = -1;
         private WindowState _restoreWindowState = WindowState.Normal;
+        private IInputElement? _previousFocus;
+        public static readonly DependencyProperty IsTightProperty =
+            DependencyProperty.Register(nameof(IsTight), typeof(bool), typeof(MainWindow));
+        public bool IsTight
+        {
+            get => (bool)GetValue(IsTightProperty);
+            private set => SetValue(IsTightProperty, value);
+        }
+
+        private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            IsTight = e.NewSize.Width < 1080 || e.NewSize.Height < 740;
+            double inset = IsTight ? 16 : Math.Clamp(e.NewSize.Width * .03, 34, 45);
+            Brand.Margin = new Thickness(inset, 0, 0, 0);
+            HeaderBar.Height = IsTight ? 57 : 69;
+            Model.Visibility = e.NewSize.Width < 1090 ? Visibility.Collapsed : Visibility.Visible;
+            Pages.Margin = new Thickness(inset, 0, inset, IsTight ? 16 : 28);
+        }
+
+        internal void ShowPanel(string title, FrameworkElement content)
+        {
+            if (!Overlay.IsVisible) _previousFocus = Keyboard.FocusedElement;
+            DialogTitle.Text = title;
+            DialogContent.Content = content;
+            Workspace.IsEnabled = false;
+            Overlay.Visibility = Visibility.Visible;
+            DismissButton.Focus();
+        }
+
+        internal void ClosePanel()
+        {
+            if (!Overlay.IsVisible) return;
+            Overlay.Visibility = Visibility.Collapsed;
+            DialogContent.Content = null;
+            Workspace.IsEnabled = true;
+            if (_previousFocus is UIElement { IsVisible: true, IsEnabled: true } element) element.Focus();
+            else Workspace.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
+            _previousFocus = null;
+        }
+
+        private void Window_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key != Key.Escape || !Overlay.IsVisible) return;
+            ClosePanel();
+            e.Handled = true;
+        }
+
+        private void Dismiss_Click(object sender, RoutedEventArgs e) => ClosePanel();
+
+        private void Headset_Click(object sender, RoutedEventArgs e) =>
+            ShowPanel(_viewModel.HeadsetStatus.DeviceModelName, new HeadsetPanel());
+
+        internal void OpenSettings(string section)
+        {
+            if (Overlay.IsVisible) ClosePanel();
+            _viewModel.HardwareVM.Section = section;
+            _viewModel.SelectTab(3);
+        }
+
+        internal void Confirm(string title, string message, string action, ICommand command) =>
+            ShowPanel(title, new ConfirmationPanel(message, action, command));
         private IntPtr _hwnd;
         private HwndSource? _hwndSource;
 
@@ -75,6 +138,11 @@ namespace NovaSonics
         private uint _wmShowApp;
 
         public MainWindow(MainViewModel viewModel, IConfigService configService, INotificationService notificationService)
+            : this(viewModel, configService, notificationService, attachShell: true)
+        {
+        }
+
+        internal MainWindow(MainViewModel viewModel, IConfigService configService, INotificationService notificationService, bool attachShell)
         {
             InitializeComponent();
             _viewModel = viewModel;
@@ -82,23 +150,24 @@ namespace NovaSonics
             _notificationService = notificationService;
             DataContext = _viewModel;
 
-            InitializeTrayIcon();
-            UpdateTrayIconAndTooltip();
-
-            _viewModel.PropertyChanged += (s, e) =>
+            if (attachShell)
             {
-                if (e.PropertyName == nameof(MainViewModel.HeadsetStatus))
+                InitializeTrayIcon();
+                UpdateTrayIconAndTooltip();
+                _viewModel.PropertyChanged += (s, e) =>
                 {
-                    UpdateTrayIconAndTooltip();
-                }
-            };
-
-            SourceInitialized += MainWindow_SourceInitialized;
-            _configService.GlobalHotkeysEnabledChanged += OnGlobalHotkeysEnabledChanged;
+                    if (e.PropertyName == nameof(MainViewModel.HeadsetStatus))
+                        UpdateTrayIconAndTooltip();
+                };
+                SourceInitialized += MainWindow_SourceInitialized;
+                _configService.GlobalHotkeysEnabledChanged += OnGlobalHotkeysEnabledChanged;
+            }
 
             IsVisibleChanged += (s, e) => UpdateUiActiveState();
             StateChanged += (s, e) =>
             {
+                Root.Margin = WindowState == WindowState.Maximized
+                    ? SystemParameters.WindowResizeBorderThickness : new Thickness(0);
                 if (WindowState != WindowState.Minimized)
                 {
                     _restoreWindowState = WindowState;
@@ -174,7 +243,7 @@ namespace NovaSonics
             _viewModel.HardwareVM.SetHotkeyRegistrationStatus(true, conflicts);
         }
 
-        private IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        internal IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
             if (_wmShowApp != 0 && (uint)msg == _wmShowApp)
             {
@@ -263,7 +332,8 @@ namespace NovaSonics
         private void RenderTrayIcon(bool isOnline, int batteryPercent, bool isCharging)
         {
             if (_notifyIcon == null) return;
-            int threshold = _configService.Config.BatteryAlertThreshold;
+            int threshold;
+            lock (_configService.SyncRoot) { threshold = _configService.Config.BatteryAlertThreshold; }
             if (_lastTrayOnline == isOnline &&
                 _lastTrayBattery == batteryPercent &&
                 _lastTrayCharging == isCharging &&
@@ -296,7 +366,7 @@ namespace NovaSonics
                     {
                         ringColor = System.Drawing.Color.FromArgb(0x38, 0xBD, 0xF8); // Sky blue when charging
                     }
-                    else if (batteryPercent <= _configService.Config.BatteryAlertThreshold)
+                    else if (batteryPercent > 0 && batteryPercent <= threshold)
                     {
                         ringColor = System.Drawing.Color.FromArgb(0xF5, 0x9E, 0x0B); // Amber/Orange warning at <= 30%
                     }
@@ -311,8 +381,8 @@ namespace NovaSonics
                     using var ringPen = new Pen(ringColor, 3f);
                     g.DrawEllipse(ringPen, 2, 2, 28, 28);
 
-                    string label = !isOnline ? "--" : (batteryPercent >= 100 ? "99" : batteryPercent.ToString(CultureInfo.InvariantCulture));
-                    using var font = new Font("Segoe UI", 11f, System.Drawing.FontStyle.Bold, GraphicsUnit.Pixel);
+                    string label = !isOnline || batteryPercent <= 0 ? "--" : batteryPercent.ToString(CultureInfo.InvariantCulture);
+                    using var font = new Font("Segoe UI", label.Length > 2 ? 10f : 11f, System.Drawing.FontStyle.Bold, GraphicsUnit.Pixel);
                     using var textBrush = new SolidBrush(ringColor);
                     using var sf = new StringFormat
                     {
@@ -345,7 +415,9 @@ namespace NovaSonics
                 var hs = _viewModel.HeadsetStatus;
                 string state = hs.IsHeadsetOnline ? "Online" : "Offline";
                 string charging = hs.IsCharging ? " [⚡]" : "";
-                string tip = $"NovaSonics: {state} | {hs.BatteryPercent}%{charging}";
+                string tip = hs.IsHeadsetOnline && hs.BatteryPercent > 0
+                    ? $"NovaSonics: {state} | {hs.BatteryPercent}%{charging}"
+                    : $"NovaSonics: {(hs.IsDeviceConnected ? state : "Receiver disconnected")}";
                 if (tip.Length > 63) tip = tip[..63];
                 if (_notifyIcon.Text != tip)
                 {
@@ -456,7 +528,9 @@ namespace NovaSonics
         protected override void OnClosing(CancelEventArgs e)
         {
             bool isSessionEnding = (Application.Current is App app) && app.IsSessionEnding;
-            if (!_isExplicitExit && !isSessionEnding && _configService.Config.StartMinimizedToTray)
+            bool closeToTray;
+            lock (_configService.SyncRoot) { closeToTray = _configService.Config.StartMinimizedToTray; }
+            if (!_isExplicitExit && !isSessionEnding && closeToTray)
             {
                 e.Cancel = true;
                 Hide();

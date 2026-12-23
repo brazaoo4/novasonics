@@ -836,6 +836,20 @@ namespace NovaSonics.Services
 
         public bool SwitchToDevice(string deviceId) => SwitchToDeviceInternal(deviceId, preserveManualOverride: false);
 
+        // Called only after Windows accepts the switch, under the config lock.
+        internal static void ApplyPlaybackSwitch(NovaSonicsConfig cfg, string deviceId, IReadOnlySet<string> activeIds)
+        {
+            string? previousDefaultId = cfg.MasterDeviceId;
+            string Resolve(string? route) =>
+                cfg.UseSameDeviceOnAllChannels || string.IsNullOrEmpty(route) || !activeIds.Contains(route) ||
+                string.Equals(route, previousDefaultId, StringComparison.OrdinalIgnoreCase) ? deviceId : route;
+
+            cfg.MasterDeviceId = deviceId;
+            cfg.GameDeviceId = Resolve(cfg.GameDeviceId);
+            cfg.MediaDeviceId = Resolve(cfg.MediaDeviceId);
+            cfg.ChatDeviceId = Resolve(cfg.ChatDeviceId);
+        }
+
         private bool SwitchToDeviceInternal(string deviceId, bool preserveManualOverride)
         {
             if (string.IsNullOrWhiteSpace(deviceId)) return false;
@@ -898,38 +912,7 @@ namespace NovaSonics.Services
 
             lock (_configService.SyncRoot)
             {
-                var cfg = _configService.Config;
-                string previousDefaultId = cfg.MasterDeviceId ?? string.Empty;
-                cfg.MasterDeviceId = deviceId;
-
-                if (cfg.UseSameDeviceOnAllChannels)
-                {
-                    cfg.GameDeviceId = deviceId;
-                    cfg.MediaDeviceId = deviceId;
-                    cfg.ChatDeviceId = deviceId;
-                }
-                else
-                {
-                    // Only migrate channels whose assigned device is offline or was tracking the previous default
-                    if (string.IsNullOrEmpty(cfg.GameDeviceId) ||
-                        !activeIds.Contains(cfg.GameDeviceId) ||
-                        string.Equals(cfg.GameDeviceId, previousDefaultId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        cfg.GameDeviceId = deviceId;
-                    }
-                    if (string.IsNullOrEmpty(cfg.MediaDeviceId) ||
-                        !activeIds.Contains(cfg.MediaDeviceId) ||
-                        string.Equals(cfg.MediaDeviceId, previousDefaultId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        cfg.MediaDeviceId = deviceId;
-                    }
-                    if (string.IsNullOrEmpty(cfg.ChatDeviceId) ||
-                        !activeIds.Contains(cfg.ChatDeviceId) ||
-                        string.Equals(cfg.ChatDeviceId, previousDefaultId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        cfg.ChatDeviceId = deviceId;
-                    }
-                }
+                ApplyPlaybackSwitch(_configService.Config, deviceId, activeIds);
             }
             _configService.Save();
 
@@ -1159,16 +1142,18 @@ namespace NovaSonics.Services
             return SwitchToDeviceInternal(candidates[prevIdx].Id, preserveManualOverride: true);
         }
 
+        internal static bool ShouldFallbackOnPowerOff(NovaSonicsConfig config) =>
+            config.AutoSwitchEnabled && (config.AutoSwitchOnPowerOff || config.AutoSwitchAtBoot);
+
         public void HandleHeadsetPowerStateChanged(bool isOnline)
         {
             _lastKnownHeadsetOnline = isOnline;
 
-            bool autoSwitchEnabled, autoSwitchOnPowerOff, autoSwitchAtBoot;
+            bool autoSwitchEnabled, fallbackOnPowerOff;
             lock (_configService.SyncRoot)
             {
                 autoSwitchEnabled = _configService.Config.AutoSwitchEnabled;
-                autoSwitchOnPowerOff = _configService.Config.AutoSwitchOnPowerOff;
-                autoSwitchAtBoot = _configService.Config.AutoSwitchAtBoot;
+                fallbackOnPowerOff = ShouldFallbackOnPowerOff(_configService.Config);
             }
 
             if (!autoSwitchEnabled)
@@ -1234,7 +1219,7 @@ namespace NovaSonics.Services
                     }
                 });
             }
-            else if (autoSwitchOnPowerOff || autoSwitchAtBoot)
+            else if (fallbackOnPowerOff)
             {
                 lock (_topologyLock)
                 {

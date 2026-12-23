@@ -16,6 +16,52 @@ namespace NovaSonics.ViewModels
         private readonly IConfigService _configService;
         private readonly INotificationService _notificationService;
         private bool _isApplyingPreset;
+        private (string Preset, float[] Gains)? _undo;
+        private bool _editing;
+        private bool _captured;
+        private int _revision;
+
+        public bool CanUndo => _undo.HasValue;
+
+        public void BeginEdit()
+        {
+            _editing = true;
+            _captured = false;
+        }
+
+        public void EndEdit() => _editing = false;
+
+        private void CaptureUndo()
+        {
+            if (_isApplyingPreset || (_editing && _captured)) return;
+            _undo = (SelectedPreset, Bands.Select(b => b.GainDb).ToArray());
+            _captured = true;
+            OnPropertyChanged(nameof(CanUndo));
+            UndoCommand.NotifyCanExecuteChanged();
+        }
+
+        private void ClearUndo()
+        {
+            EndEdit();
+            _undo = null;
+            OnPropertyChanged(nameof(CanUndo));
+            UndoCommand.NotifyCanExecuteChanged();
+        }
+
+        [RelayCommand(CanExecute = nameof(CanUndo))]
+        private void Undo()
+        {
+            if (_undo is not { } last) return;
+            ClearUndo();
+            _isApplyingPreset = true;
+            try
+            {
+                SelectedPreset = last.Preset;
+                for (int i = 0; i < Bands.Count; i++) Bands[i].GainDb = last.Gains[i];
+            }
+            finally { _isApplyingPreset = false; }
+            AutoApplyToHeadset();
+        }
 
         public event Action? MicGainReset;
 
@@ -49,6 +95,15 @@ namespace NovaSonics.ViewModels
         [ObservableProperty]
         private bool _isSaving;
 
+        [ObservableProperty]
+        private bool _isCommitted;
+
+        public void ClearStatus()
+        {
+            IsCommitted = false;
+            StatusMessage = string.Empty;
+        }
+
         public EqualizerViewModel(
             IHeadsetService headsetService,
             IConfigService configService,
@@ -65,6 +120,10 @@ namespace NovaSonics.ViewModels
                     Index = i,
                     FrequencyLabel = FrequencyLabels[i],
                     GainDb = 0f
+                };
+                band.PropertyChanging += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(EqualizerBandModel.GainDb)) CaptureUndo();
                 };
                 band.PropertyChanged += (s, e) =>
                 {
@@ -113,6 +172,7 @@ namespace NovaSonics.ViewModels
 
         private void LoadProfile(string profile)
         {
+            ClearUndo();
             SelectedProfile = profile;
 
             AvailablePresets.Clear();
@@ -153,12 +213,22 @@ namespace NovaSonics.ViewModels
                 {
                     preset = pr;
                 }
+                else if (profile == "Game" && _configService.Config.ChannelEqualizerPresets.Count == 0 &&
+                         _configService.Config.EqualizerPreset is { } legacy && legacy != "Flat" && AvailablePresets.Contains(legacy))
+                {
+                    // Legacy files only had a global preset. "Flat" is also
+                    // the default for a fresh config, which starts on Smiley.
+                    preset = legacy;
+                }
             }
 
             _isApplyingPreset = true;
             try
             {
-                SelectedPreset = preset;
+                // Re-select even when both profiles use e.g. Custom. Clearing
+                // AvailablePresets also clears the ComboBox's current item.
+                if (SelectedPreset == preset) OnPropertyChanged(nameof(SelectedPreset));
+                else SelectedPreset = preset;
 
                 if (saved != null && saved.Length == 10 && SelectedPreset == "Custom")
                 {
@@ -176,6 +246,11 @@ namespace NovaSonics.ViewModels
             {
                 _isApplyingPreset = false;
             }
+        }
+
+        partial void OnSelectedPresetChanging(string value)
+        {
+            if (!string.IsNullOrEmpty(value)) CaptureUndo();
         }
 
         partial void OnSelectedPresetChanged(string value)
@@ -220,6 +295,8 @@ namespace NovaSonics.ViewModels
 
         private void AutoApplyToHeadset()
         {
+            _revision++;
+            ClearStatus();
             float[] gains = Bands.Select(b => b.GainDb).ToArray();
             lock (_configService.SyncRoot)
             {
@@ -238,6 +315,7 @@ namespace NovaSonics.ViewModels
         {
             if (IsSaving) return;
             IsSaving = true;
+            IsCommitted = false;
             try
             {
                 float[] gains = Bands.Select(b => b.GainDb).ToArray();
@@ -245,17 +323,21 @@ namespace NovaSonics.ViewModels
 
                 if (!_headsetService.Status.IsHeadsetOnline)
                 {
-                    StatusMessage = $"Headset is offline — {SelectedProfile} EQ profile saved locally.";
+                    StatusMessage = "Headset offline. EQ saved locally.";
                     return;
                 }
 
-                StatusMessage = $"Committing {SelectedProfile} Hardware EQ to Nova 7 Non-Volatile Flash...";
+                int revision = _revision;
+                StatusMessage = "Saving to headset…";
                 await _headsetService.SetEqualizerBandsAsync(gains);
                 bool committed = await _headsetService.CommitToFlashAsync();
 
-                StatusMessage = committed
-                    ? $"✓ {SelectedProfile} EQ Profile Committed to Headset EEPROM Flash"
-                    : $"Headset went offline before commit — {SelectedProfile} EQ saved locally.";
+                if (revision != _revision) return;
+                bool saved = committed && _headsetService.Status.IsHeadsetOnline;
+                IsCommitted = saved;
+                StatusMessage = !_headsetService.Status.IsHeadsetOnline
+                    ? "Headset offline. EQ saved locally."
+                    : saved ? "Committed to headset" : "Headset save failed. EQ saved locally.";
             }
             catch (Exception ex)
             {
@@ -271,6 +353,7 @@ namespace NovaSonics.ViewModels
         [RelayCommand]
         public void ResetFlat()
         {
+            CaptureUndo();
             _isApplyingPreset = true;
             try
             {
@@ -291,7 +374,9 @@ namespace NovaSonics.ViewModels
             MicGainReset?.Invoke();
 
             _ = _headsetService.ResetMicrophoneDspAndGainAsync();
-            StatusMessage = "Equalizer and Headset Mic DSP reset to Flat (0.0 dB)";
+            StatusMessage = _headsetService.Status.IsHeadsetOnline
+                ? "EQ flat. Mic DSP and gain reset requested."
+                : "EQ flat locally. Headset offline.";
         }
     }
 }

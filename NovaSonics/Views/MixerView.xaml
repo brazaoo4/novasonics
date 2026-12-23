@@ -1,564 +1,315 @@
 <UserControl x:Class="NovaSonics.Views.MixerView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
-             xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
-             xmlns:vm="clr-namespace:NovaSonics.ViewModels"
-             mc:Ignorable="d" 
-             d:DataContext="{d:DesignInstance Type=vm:MixerViewModel}"
-             d:DesignHeight="700" d:DesignWidth="1100"
-             Background="Transparent">
-
+             xmlns:v="clr-namespace:NovaSonics.Views"
+             Foreground="{StaticResource Primary}">
     <UserControl.Resources>
-        <!-- Vertical Slider Style with Integrated Peak Meter Track -->
-        <Style x:Key="SonarVerticalSlider" TargetType="Slider">
-            <Setter Property="Orientation" Value="Vertical" />
-            <Setter Property="Minimum" Value="0" />
-            <Setter Property="Maximum" Value="1" />
-            <Setter Property="Width" Value="36" />
+        <DrawingBrush x:Key="Segments" TileMode="Tile" Viewport="0,0,10,6" ViewportUnits="Absolute"
+                      Viewbox="0,0,10,6" ViewboxUnits="Absolute">
+            <DrawingBrush.Drawing>
+                <GeometryDrawing Brush="White" Geometry="M0 0H10V4H0Z"/>
+            </DrawingBrush.Drawing>
+        </DrawingBrush>
+        <Style x:Key="Mark" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#97A1B3"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="TextAlignment" Value="Right"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,-9,17,-9"/>
+        </Style>
+        <DataTemplate x:Key="Endpoint">
+            <DockPanel ToolTip="{Binding Name}">
+                <v:Glyph Kind="{Binding Converter={StaticResource DeviceIcon}}" Margin="0,0,7,0" Width="16" Height="16" Foreground="#C3CAD7"/>
+                <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+            </DockPanel>
+        </DataTemplate>
+        <Style TargetType="v:ChannelStrip">
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="AllowDrop" Value="True"/>
+            <Setter Property="Margin" Value="6,0"/>
+            <Setter Property="Padding" Value="17,0"/>
             <Setter Property="Template">
                 <Setter.Value>
-                    <ControlTemplate TargetType="Slider">
-                        <Grid HorizontalAlignment="Center">
-                            <!-- Track Background -->
-                            <Border Width="12" CornerRadius="6" Background="#16181D" BorderBrush="#2D3139" BorderThickness="1" />
-                            
-                            <!-- Track Fill Track -->
-                            <Track x:Name="PART_Track">
-                                <Track.DecreaseRepeatButton>
-                                    <RepeatButton Command="{x:Static Slider.DecreaseLarge}">
-                                        <RepeatButton.Template>
-                                            <ControlTemplate>
-                                                <Border Width="10" CornerRadius="5" Background="#2A3B4C" />
-                                            </ControlTemplate>
-                                        </RepeatButton.Template>
-                                    </RepeatButton>
-                                </Track.DecreaseRepeatButton>
-                                <Track.Thumb>
-                                    <Thumb>
-                                        <Thumb.Template>
-                                            <ControlTemplate>
-                                                <Grid Width="32" Height="18">
-                                                    <Border Background="#E2E8F0" CornerRadius="4" BorderBrush="#00E5FF" BorderThickness="1.2">
-                                                        <Rectangle Width="10" Height="2" Fill="#0F172A" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                    </Border>
-                                                </Grid>
-                                            </ControlTemplate>
-                                        </Thumb.Template>
-                                    </Thumb>
-                                </Track.Thumb>
-                            </Track>
-                        </Grid>
+                    <ControlTemplate TargetType="v:ChannelStrip">
+                        <Border x:Name="Card" Style="{StaticResource Card}" Padding="0">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Border Grid.RowSpan="3" CornerRadius="14,14,0,0" Opacity=".06">
+                                    <Border.Background>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint=".9,.55">
+                                            <GradientStop Color="{Binding Foreground.Color, RelativeSource={RelativeSource TemplatedParent}}" Offset="0"/>
+                                            <GradientStop Color="Transparent" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Border.Background>
+                                </Border>
+                                <Grid Margin="{TemplateBinding Padding}">
+                                    <DockPanel x:Name="StripHeader" Margin="0,17,0,0" Height="36">
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock x:Name="Level" FontWeight="Bold" FontSize="24" Foreground="{StaticResource Primary}"
+                                                       Typography.NumeralAlignment="Tabular" Text="{Binding Volume, RelativeSource={RelativeSource TemplatedParent}, Converter={StaticResource Percent}, ConverterParameter=Number}"/>
+                                            <TextBlock Text="%" Foreground="{StaticResource Secondary}" FontWeight="SemiBold" Margin="2,0,0,4" VerticalAlignment="Bottom"/>
+                                        </StackPanel>
+                                        <Grid x:Name="Badge" Width="36" Height="36" Margin="0,0,9,0">
+                                            <Border x:Name="BadgeFill" CornerRadius="11" Background="{TemplateBinding Foreground}" Opacity=".12"/>
+                                            <v:Glyph Kind="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Foreground="{TemplateBinding Foreground}" Width="22" Height="22"/>
+                                        </Grid>
+                                        <TextBlock x:Name="Channel" Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Foreground="{StaticResource Primary}"
+                                                   VerticalAlignment="Center" FontWeight="Bold" FontSize="16"/>
+                                    </DockPanel>
+                                </Grid>
+                                <Grid Grid.Row="1" x:Name="Scale" Width="134" Margin="0,22,0,22">
+                                    <Grid Width="41" HorizontalAlignment="Left" Margin="0,0,0,0" IsHitTestVisible="False">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="0"/><RowDefinition/><RowDefinition Height="0"/><RowDefinition/>
+                                            <RowDefinition Height="0"/><RowDefinition/><RowDefinition Height="0"/><RowDefinition/><RowDefinition Height="0"/>
+                                        </Grid.RowDefinitions>
+                                        <TickBar Grid.RowSpan="9" Placement="Left" Width="10" HorizontalAlignment="Right"
+                                                 Minimum="0" Maximum="100" TickFrequency="5" Fill="#565E6D"/>
+                                        <TickBar Grid.RowSpan="9" Placement="Left" Width="14" HorizontalAlignment="Right"
+                                                 Minimum="0" Maximum="100" TickFrequency="25" Fill="#687385"/>
+                                        <TextBlock Style="{StaticResource Mark}" Text="100"/>
+                                        <TextBlock Style="{StaticResource Mark}" Grid.Row="2" Text="75"/>
+                                        <TextBlock Style="{StaticResource Mark}" Grid.Row="4" Text="50"/>
+                                        <TextBlock Style="{StaticResource Mark}" Grid.Row="6" Text="25"/>
+                                        <TextBlock Style="{StaticResource Mark}" Grid.Row="8" Text="0"/>
+                                    </Grid>
+                                    <Border Background="#080A0F" BorderBrush="#101216" BorderThickness="1" Width="10" CornerRadius="5" Margin="0,-1"/>
+                                    <Grid Width="10" HorizontalAlignment="Right" Margin="0,0,24,0" Background="#353A44" OpacityMask="{StaticResource Segments}">
+                                        <Border x:Name="Signal" Background="{TemplateBinding Foreground}" Opacity=".92" RenderTransformOrigin=".5,1">
+                                            <Border.RenderTransform>
+                                                <ScaleTransform ScaleY="{Binding Peak, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"/>
+                                            </Border.RenderTransform>
+                                        </Border>
+                                    </Grid>
+                                    <Slider x:Name="Volume" Style="{StaticResource Fader}" Foreground="{TemplateBinding Foreground}"
+                                            AutomationProperties.Name="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}, StringFormat={}{0} volume}"
+                                            AutomationProperties.ItemStatus="{Binding Volume, RelativeSource={RelativeSource TemplatedParent}, Converter={StaticResource Percent}}"
+                                            Value="{Binding Volume, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"/>
+                                </Grid>
+                                <Grid Grid.Row="2" Margin="{TemplateBinding Padding}">
+                                    <Button x:Name="Mute" Command="{TemplateBinding MuteCommand}" Tag="Master" Content="Mute" Background="#252932"
+                                            Height="36" Margin="0,0,0,14" AutomationProperties.Name="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}, StringFormat=Mute {0}}"/>
+                                </Grid>
+                                <Border x:Name="Details" Grid.Row="3" CornerRadius="0,0,14,14" Background="#0C000000"
+                                        BorderThickness="0,1,0,0" BorderBrush="{StaticResource Line}" Padding="{TemplateBinding Padding}">
+                                    <Grid x:Name="Options" Margin="0,12,0,7">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="34"/>
+                                            <RowDefinition Height="32"/>
+                                            <RowDefinition Height="Auto"/>
+                                        </Grid.RowDefinitions>
+                                        <v:EndpointPicker x:Name="Picker" Style="{StaticResource {x:Type ComboBox}}"
+                                                  ItemsSource="{TemplateBinding Devices}" ItemTemplate="{StaticResource Endpoint}"
+                                                  Padding="9,0,26,0" HorizontalContentAlignment="Stretch" TextSearch.TextPath="Name" Height="34" FontSize="13"
+                                                  AutomationProperties.Name="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}, StringFormat={}{0} output}"
+                                                  Tag="{TemplateBinding Device}" SelectedValuePath="Id"
+                                                  SelectedValue="{Binding Device.Id, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"
+                                                  ToolTip="{Binding Device.Name, RelativeSource={RelativeSource TemplatedParent}}"
+                                                  SelectionChanged="Picker_SelectionChanged"/>
+                                        <DockPanel x:Name="Link" Grid.Row="1" Visibility="Collapsed">
+                                            <CheckBox DockPanel.Dock="Right" Width="32" Height="18" VerticalAlignment="Center" AutomationProperties.Name="Link channels to Master"
+                                                      IsChecked="{Binding DataContext.DeviceManagerVM.UseSameDeviceOnAllChannels, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                                            <TextBlock Style="{StaticResource Hint}" Text="Link channels" FontSize="12.5" Foreground="#B7BFCC"/>
+                                        </DockPanel>
+                                        <DockPanel x:Name="Sidetone" Grid.Row="1" Visibility="Collapsed">
+                                            <ComboBox ItemsSource="{StaticResource Levels}" Width="86" Height="28" DockPanel.Dock="Right"
+                                                      Padding="1,0,24,0" HorizontalContentAlignment="Right" Background="Transparent" BorderBrush="Transparent"
+                                                      AutomationProperties.Name="Mic sidetone" Margin="0,0,-6,0" FontSize="12.5"
+                                                      IsEnabled="{Binding DataContext.HeadsetStatus.IsHeadsetOnline, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                      SelectedIndex="{Binding DataContext.HardwareVM.SidetoneLevel, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                                            <TextBlock Style="{StaticResource Hint}" Text="Sidetone" FontSize="12.5" Foreground="#B7BFCC"/>
+                                        </DockPanel>
+                                        <DockPanel x:Name="AppTitle" Grid.Row="1">
+                                            <Button Style="{StaticResource QuietButton}" DockPanel.Dock="Right" Width="28" Margin="0,0,-6,0" Tag="Plus"
+                                                    ToolTip="Assign an app" Click="Assign_Click"
+                                                    AutomationProperties.Name="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}, StringFormat=Assign apps to {0}}"/>
+                                            <Button x:Name="ExpandApps" DockPanel.Dock="Right" Width="28" Tag="ExpandApps"
+                                                    Style="{StaticResource QuietButton}" ToolTip="Expand app lists" Click="ToggleApps_Click"
+                                                    AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}"/>
+                                            <TextBlock Text="APPS" FontSize="11" FontWeight="SemiBold" Foreground="#99A2B3" VerticalAlignment="Center"/>
+                                        </DockPanel>
+                                        <ItemsControl x:Name="Apps" ItemsSource="{TemplateBinding Sessions}" Grid.Row="2" Margin="-4,0"
+                                                      Height="{Binding AppListHeight, RelativeSource={RelativeSource AncestorType=v:MixerView}}">
+                                            <ItemsControl.Template>
+                                                <ControlTemplate TargetType="ItemsControl">
+                                                    <ScrollViewer CanContentScroll="True">
+                                                        <StackPanel IsItemsHost="True"/>
+                                                    </ScrollViewer>
+                                                </ControlTemplate>
+                                            </ItemsControl.Template>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Button Height="{x:Static v:MixerView.AppRowHeight}" Style="{StaticResource QuietButton}" HorizontalContentAlignment="Stretch"
+                                                            AutomationProperties.Name="{Binding DisplayLabel, StringFormat=Move {0}}" Click="Move_Click"
+                                                            ToolTip="{Binding DisplayLabel}" PreviewMouseLeftButtonDown="AppPill_PreviewMouseLeftButtonDown"
+                                                            PreviewMouseMove="AppPill_MouseMove">
+                                                        <DockPanel>
+                                                            <v:Glyph DockPanel.Dock="Right" Kind="Grip" Width="14" Height="14" Foreground="#747E90" Margin="4,0,0,0"/>
+                                                            <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource Session}"/>
+                                                        </DockPanel>
+                                                    </Button>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <Button Grid.Row="2" x:Name="Empty" Style="{StaticResource QuietButton}" FontSize="12.5"
+                                                Content="Drop or add an app" Click="Assign_Click" Visibility="Collapsed"/>
+                                    </Grid>
+                                </Border>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <DataTrigger Binding="{Binding AppsExpanded, RelativeSource={RelativeSource AncestorType=v:MixerView}}" Value="True">
+                                <Setter TargetName="ExpandApps" Property="Tag" Value="CollapseApps"/>
+                                <Setter TargetName="ExpandApps" Property="ToolTip" Value="Collapse app lists"/>
+                                <Setter TargetName="ExpandApps" Property="Foreground" Value="{StaticResource Aqua}"/>
+                            </DataTrigger>
+                            <Trigger SourceName="Apps" Property="HasItems" Value="False"><Setter TargetName="Empty" Property="Visibility" Value="Visible"/></Trigger>
+                            <DataTrigger Value="False">
+                                <DataTrigger.Binding>
+                                    <MultiBinding Converter="{StaticResource Matches}">
+                                        <Binding Path="Device.Id" RelativeSource="{RelativeSource Self}"/>
+                                        <Binding Path="SelectedMasterDevice.Id"/>
+                                    </MultiBinding>
+                                </DataTrigger.Binding>
+                                <Setter TargetName="Picker" Property="BorderBrush" Value="{Binding Foreground, RelativeSource={RelativeSource TemplatedParent}}"/>
+                            </DataTrigger>
+                            <Trigger Property="Muted" Value="True">
+                                <Setter TargetName="Mute" Property="Content" Value="Muted"/>
+                                <Setter TargetName="Mute" Property="AutomationProperties.Name" Value="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}, StringFormat=Unmute {0}}"/>
+                                <Setter TargetName="Mute" Property="Tag" Value="Mute"/>
+                                <Setter TargetName="Mute" Property="Background" Value="#43272F"/>
+                                <Setter TargetName="Mute" Property="BorderBrush" Value="#7E3945"/>
+                                <Setter TargetName="Mute" Property="Foreground" Value="#FF9A9D"/>
+                                <Setter TargetName="Scale" Property="Opacity" Value=".44"/>
+                                <Setter TargetName="Signal" Property="Visibility" Value="Hidden"/>
+                                <Setter TargetName="Volume" Property="Foreground" Value="#9C9C9C"/>
+                            </Trigger>
+                            <Trigger Property="Tag" Value="Master">
+                                <Setter TargetName="AppTitle" Property="Visibility" Value="Collapsed"/>
+                                <Setter TargetName="Empty" Property="Visibility" Value="Collapsed"/>
+                                <Setter TargetName="Link" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="Picker" Property="IsEnabled" Value="{Binding IsSwitchingMaster, Converter={StaticResource Inverse}}"/>
+                            </Trigger>
+                            <Trigger Property="Tag" Value="Mic">
+                                <Setter TargetName="AppTitle" Property="Visibility" Value="Collapsed"/>
+                                <Setter TargetName="Empty" Property="Visibility" Value="Collapsed"/>
+                                <Setter TargetName="Sidetone" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="Picker" Property="BorderBrush" Value="#363C47"/>
+                                <Setter TargetName="Picker" Property="AutomationProperties.Name" Value="Microphone input"/>
+                                <Setter TargetName="Mute" Property="Tag" Value="Mic"/>
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions><Condition Property="Tag" Value="Mic"/><Condition Property="Muted" Value="True"/></MultiTrigger.Conditions>
+                                <Setter TargetName="Mute" Property="Tag" Value="MicOff"/>
+                            </MultiTrigger>
+                            <DataTrigger Binding="{Binding IsTight, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                                <Setter TargetName="StripHeader" Property="Margin" Value="0,12,0,0"/>
+                                <Setter TargetName="Badge" Property="Width" Value="23"/>
+                                <Setter TargetName="Badge" Property="Margin" Value="0,0,6,0"/>
+                                <Setter TargetName="BadgeFill" Property="Visibility" Value="Collapsed"/>
+                                <Setter TargetName="Level" Property="FontSize" Value="21"/>
+                                <Setter TargetName="Channel" Property="FontSize" Value="15"/>
+                                <Setter TargetName="Scale" Property="Margin" Value="0,20,0,20"/>
+                                <Setter TargetName="Mute" Property="Height" Value="33"/>
+                                <Setter TargetName="Mute" Property="Margin" Value="0,0,0,14"/>
+                                <Setter TargetName="Options" Property="Margin" Value="0,9,0,4"/>
+                            </DataTrigger>
+                        </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsTight, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                    <Setter Property="Padding" Value="11,0"/>
+                    <Setter Property="Margin" Value="4,0"/>
+                </DataTrigger>
+            </Style.Triggers>
         </Style>
     </UserControl.Resources>
-
-    <Grid Margin="16">
+    <Grid>
         <Grid.RowDefinitions>
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-
-        <!-- 5 Vertical Channels: MASTER, GAME, MEDIA, CHAT, MIC -->
-        <Grid Grid.Row="0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-
-            <!-- 1. MASTER STRIP -->
-            <Border Grid.Column="0" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    Tag="Master" MouseWheel="Channel_MouseWheel">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="240" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10" MinHeight="52" VerticalAlignment="Center">
-                        <Grid Margin="0,4,0,4">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="🔊 MASTER" FontWeight="Bold" FontSize="13" Foreground="#F8FAFC" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1" Text="{Binding MasterVolume, Converter={StaticResource FloatToPercentageConverter}}" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center"/>
-                        </Grid>
-                    </StackPanel>
-
-                    <!-- Slider + GPU-Composited Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Master" PreviewMouseWheel="Channel_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
-                            <Border Width="6" Height="200" Background="#00E5FF" CornerRadius="3" RenderTransformOrigin="0.5,1">
-                                <Border.RenderTransform>
-                                    <ScaleTransform ScaleY="{Binding MasterPeak}" />
-                                </Border.RenderTransform>
-                            </Border>
-                        </Border>
-                        <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding MasterVolume, Mode=TwoWay}" />
-                    </Grid>
-
-                    <!-- Mute Button -->
-                    <Button Grid.Row="2" Command="{Binding ToggleMasterMuteCommand}" Margin="0,10,0,10"
-                            BorderBrush="#334155" Height="36">
-                        <TextBlock FontWeight="SemiBold">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="🔊 Unmuted" />
-                                    <Setter Property="Foreground" Value="White" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding MasterMuted}" Value="True">
-                                             <Setter Property="Text" Value="🔇 Muted" />
-                                             <Setter Property="Foreground" Value="#EF4444" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
-                    </Button>
-
-                    <!-- App Routing Box (Unassigned/Master Apps) -->
-                    <Border Grid.Row="3" Background="#14161C" CornerRadius="6" Padding="8" BorderBrush="#222631" BorderThickness="1"
-                            AllowDrop="True" Tag="Master" Drop="ChannelApps_Drop">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                            <StackPanel>
-                                <TextBlock Text="Apps to be routed" FontSize="10" Foreground="#64748B" Margin="0,0,0,6" FontWeight="SemiBold"/>
-                                <ItemsControl ItemsSource="{Binding MasterSessions}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Background="#1E222B" CornerRadius="6" Padding="5,3" Margin="0,2" BorderBrush="#2D3340" BorderThickness="1"
-                                                    PreviewMouseLeftButtonDown="AppPill_PreviewMouseLeftButtonDown"
-                                                    MouseMove="AppPill_MouseMove">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <Image Source="{Binding Icon}" Width="16" Height="16" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding DisplayLabel}" Foreground="#E2E8F0" FontSize="10" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                                    <StackPanel Grid.Column="2" Orientation="Horizontal">
-                                                        <Button Content="🎮" ToolTip="Assign to Game" Padding="2,0" FontSize="9" Margin="1,0"
-                                                                Click="MoveToGame_Click" Tag="{Binding}" />
-                                                        <Button Content="🎵" ToolTip="Assign to Media" Padding="2,0" FontSize="9" Margin="1,0"
-                                                                Click="MoveToMedia_Click" Tag="{Binding}" />
-                                                        <Button Content="💬" ToolTip="Assign to Chat" Padding="2,0" FontSize="9" Margin="1,0"
-                                                                Click="MoveToChat_Click" Tag="{Binding}" />
-                                                    </StackPanel>
-                                                </Grid>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </StackPanel>
-                        </ScrollViewer>
-                    </Border>
-                </Grid>
-            </Border>
-
-            <!-- 2. GAME STRIP -->
-            <Border Grid.Column="1" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    Tag="Game" MouseWheel="Channel_MouseWheel">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="240" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
-                        <Grid Margin="0,0,0,3">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="🎮 GAME" FontWeight="Bold" FontSize="13" Foreground="#00E5FF" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1" Text="{Binding GameVolume, Converter={StaticResource FloatToPercentageConverter}}" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center"/>
-                        </Grid>
-                        <ComboBox ItemsSource="{Binding ActivePlaybackDevices}"
-                                  SelectedItem="{Binding SelectedGameDevice, Mode=TwoWay}"
-                                  Height="26" FontSize="10" ToolTip="Select Output Device for Game">
-                            <ComboBox.ItemTemplate>
-                                <DataTemplate>
-                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
-                                </DataTemplate>
-                            </ComboBox.ItemTemplate>
-                        </ComboBox>
-                    </StackPanel>
-
-                    <!-- Slider + GPU-Composited Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Game" PreviewMouseWheel="Channel_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
-                            <Border Width="6" Height="200" Background="#00E5FF" CornerRadius="3" RenderTransformOrigin="0.5,1">
-                                <Border.RenderTransform>
-                                    <ScaleTransform ScaleY="{Binding GamePeak}" />
-                                </Border.RenderTransform>
-                            </Border>
-                        </Border>
-                        <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding GameVolume, Mode=TwoWay}" />
-                    </Grid>
-
-                    <Button Grid.Row="2" Command="{Binding ToggleGameMuteCommand}" Margin="0,10,0,10"
-                            BorderBrush="#334155" Height="36">
-                        <TextBlock FontWeight="SemiBold">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="🔊 Unmuted" />
-                                    <Setter Property="Foreground" Value="White" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding GameMuted}" Value="True">
-                                            <Setter Property="Text" Value="🔇 Muted" />
-                                            <Setter Property="Foreground" Value="#EF4444" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
-                    </Button>
-
-                    <!-- Active Game Apps Box -->
-                    <Border Grid.Row="3" Background="#14161C" CornerRadius="6" Padding="8" BorderBrush="#00E5FF" BorderThickness="1"
-                            AllowDrop="True" Tag="Game" Drop="ChannelApps_Drop">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                            <StackPanel>
-                                <TextBlock Text="Game Apps" FontSize="10" Foreground="#00E5FF" Margin="0,0,0,6" FontWeight="SemiBold"/>
-                                <ItemsControl ItemsSource="{Binding GameSessions}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Background="#1A2533" CornerRadius="6" Padding="5,3" Margin="0,2" BorderBrush="#00B4D8" BorderThickness="1"
-                                                    PreviewMouseLeftButtonDown="AppPill_PreviewMouseLeftButtonDown"
-                                                    MouseMove="AppPill_MouseMove">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <Image Source="{Binding Icon}" Width="16" Height="16" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding DisplayLabel}" Foreground="#E0F2FE" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                                    <StackPanel Grid.Column="2" Orientation="Horizontal">
-                                                        <Button Content="🎵" ToolTip="Move to Media" Padding="3,1" FontSize="9" Background="Transparent" BorderThickness="0"
-                                                                Click="MoveToMedia_Click" Tag="{Binding}" />
-                                                        <Button Content="💬" ToolTip="Move to Chat" Padding="3,1" FontSize="9" Background="Transparent" BorderThickness="0"
-                                                                Click="MoveToChat_Click" Tag="{Binding}" />
-                                                    </StackPanel>
-                                                </Grid>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </StackPanel>
-                        </ScrollViewer>
-                    </Border>
-                </Grid>
-            </Border>
-
-            <!-- 3. MEDIA STRIP -->
-            <Border Grid.Column="2" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    Tag="Media" MouseWheel="Channel_MouseWheel">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="240" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
-                        <Grid Margin="0,0,0,3">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="🎵 MEDIA" FontWeight="Bold" FontSize="13" Foreground="#F59E0B" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1" Text="{Binding MediaVolume, Converter={StaticResource FloatToPercentageConverter}}" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center"/>
-                        </Grid>
-                        <ComboBox ItemsSource="{Binding ActivePlaybackDevices}"
-                                  SelectedItem="{Binding SelectedMediaDevice, Mode=TwoWay}"
-                                  Height="26" FontSize="10" ToolTip="Select Output Device for Media">
-                            <ComboBox.ItemTemplate>
-                                <DataTemplate>
-                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
-                                </DataTemplate>
-                            </ComboBox.ItemTemplate>
-                        </ComboBox>
-                    </StackPanel>
-
-                    <!-- Slider + GPU-Composited Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Media" PreviewMouseWheel="Channel_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
-                            <Border Width="6" Height="200" Background="#F59E0B" CornerRadius="3" RenderTransformOrigin="0.5,1">
-                                <Border.RenderTransform>
-                                    <ScaleTransform ScaleY="{Binding MediaPeak}" />
-                                </Border.RenderTransform>
-                            </Border>
-                        </Border>
-                        <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding MediaVolume, Mode=TwoWay}" />
-                    </Grid>
-
-                    <Button Grid.Row="2" Command="{Binding ToggleMediaMuteCommand}" Margin="0,10,0,10"
-                            BorderBrush="#334155" Height="36">
-                        <TextBlock FontWeight="SemiBold">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="🔊 Unmuted" />
-                                    <Setter Property="Foreground" Value="White" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding MediaMuted}" Value="True">
-                                            <Setter Property="Text" Value="🔇 Muted" />
-                                            <Setter Property="Foreground" Value="#EF4444" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
-                    </Button>
-
-                    <!-- Active Media Apps Box -->
-                    <Border Grid.Row="3" Background="#14161C" CornerRadius="6" Padding="8" BorderBrush="#F59E0B" BorderThickness="1"
-                            AllowDrop="True" Tag="Media" Drop="ChannelApps_Drop">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                            <StackPanel>
-                                <TextBlock Text="Media / Music Apps" FontSize="10" Foreground="#F59E0B" Margin="0,0,0,6" FontWeight="SemiBold"/>
-                                <ItemsControl ItemsSource="{Binding MediaSessions}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Background="#2B2315" CornerRadius="6" Padding="5,3" Margin="0,2" BorderBrush="#D97706" BorderThickness="1"
-                                                    PreviewMouseLeftButtonDown="AppPill_PreviewMouseLeftButtonDown"
-                                                    MouseMove="AppPill_MouseMove">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <Image Source="{Binding Icon}" Width="16" Height="16" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding DisplayLabel}" Foreground="#FEF3C7" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                                    <StackPanel Grid.Column="2" Orientation="Horizontal">
-                                                        <Button Content="🎮" ToolTip="Move to Game" Padding="3,1" FontSize="9" Background="Transparent" BorderThickness="0"
-                                                                Click="MoveToGame_Click" Tag="{Binding}" />
-                                                        <Button Content="💬" ToolTip="Move to Chat" Padding="3,1" FontSize="9" Background="Transparent" BorderThickness="0"
-                                                                Click="MoveToChat_Click" Tag="{Binding}" />
-                                                    </StackPanel>
-                                                </Grid>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </StackPanel>
-                        </ScrollViewer>
-                    </Border>
-                </Grid>
-            </Border>
-
-            <!-- 4. CHAT STRIP -->
-            <Border Grid.Column="3" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    Tag="Chat" MouseWheel="Channel_MouseWheel">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="240" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
-                        <Grid Margin="0,0,0,3">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="💬 CHAT" FontWeight="Bold" FontSize="13" Foreground="#A78BFA" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1" Text="{Binding ChatVolume, Converter={StaticResource FloatToPercentageConverter}}" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center"/>
-                        </Grid>
-                        <ComboBox ItemsSource="{Binding ActivePlaybackDevices}"
-                                  SelectedItem="{Binding SelectedChatDevice, Mode=TwoWay}"
-                                  Height="26" FontSize="10" ToolTip="Select Output Device for Voice Chat">
-                            <ComboBox.ItemTemplate>
-                                <DataTemplate>
-                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
-                                </DataTemplate>
-                            </ComboBox.ItemTemplate>
-                        </ComboBox>
-                    </StackPanel>
-
-                    <!-- Slider + GPU-Composited Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Chat" PreviewMouseWheel="Channel_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
-                            <Border Width="6" Height="200" Background="#A78BFA" CornerRadius="3" RenderTransformOrigin="0.5,1">
-                                <Border.RenderTransform>
-                                    <ScaleTransform ScaleY="{Binding ChatPeak}" />
-                                </Border.RenderTransform>
-                            </Border>
-                        </Border>
-                        <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding ChatVolume, Mode=TwoWay}" />
-                    </Grid>
-
-                    <Button Grid.Row="2" Command="{Binding ToggleChatMuteCommand}" Margin="0,10,0,10"
-                            BorderBrush="#334155" Height="36">
-                        <TextBlock FontWeight="SemiBold">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="🔊 Unmuted" />
-                                    <Setter Property="Foreground" Value="White" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding ChatMuted}" Value="True">
-                                            <Setter Property="Text" Value="🔇 Muted" />
-                                            <Setter Property="Foreground" Value="#EF4444" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
-                    </Button>
-
-                    <!-- Active Chat Apps Box -->
-                    <Border Grid.Row="3" Background="#14161C" CornerRadius="6" Padding="8" BorderBrush="#8B5CF6" BorderThickness="1"
-                            AllowDrop="True" Tag="Chat" Drop="ChannelApps_Drop">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                            <StackPanel>
-                                <TextBlock Text="Voice / Chat Apps" FontSize="10" Foreground="#A78BFA" Margin="0,0,0,6" FontWeight="SemiBold"/>
-                                <ItemsControl ItemsSource="{Binding ChatSessions}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Background="#261E38" CornerRadius="6" Padding="5,3" Margin="0,2" BorderBrush="#8B5CF6" BorderThickness="1"
-                                                    PreviewMouseLeftButtonDown="AppPill_PreviewMouseLeftButtonDown"
-                                                    MouseMove="AppPill_MouseMove">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <Image Source="{Binding Icon}" Width="16" Height="16" Margin="0,0,4,0" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding DisplayLabel}" Foreground="#EDE9FE" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                                    <StackPanel Grid.Column="2" Orientation="Horizontal">
-                                                        <Button Content="🎮" ToolTip="Move to Game" Padding="3,1" FontSize="9" Background="Transparent" BorderThickness="0"
-                                                                Click="MoveToGame_Click" Tag="{Binding}" />
-                                                        <Button Content="🎵" ToolTip="Move to Media" Padding="3,1" FontSize="9" Background="Transparent" BorderThickness="0"
-                                                                Click="MoveToMedia_Click" Tag="{Binding}" />
-                                                    </StackPanel>
-                                                </Grid>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </StackPanel>
-                        </ScrollViewer>
-                    </Border>
-                </Grid>
-            </Border>
-
-            <!-- 5. MIC STRIP -->
-            <Border Grid.Column="4" Background="#1C1F26" CornerRadius="8" Margin="4" Padding="12" BorderBrush="#262A34" BorderThickness="1"
-                    Tag="Mic" MouseWheel="Channel_MouseWheel">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="240" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-
-                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
-                        <Grid Margin="0,0,0,3">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="🎤 MIC" FontWeight="Bold" FontSize="13" Foreground="#10B981" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1" Text="{Binding MicVolume, Converter={StaticResource FloatToPercentageConverter}}" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center"/>
-                        </Grid>
-                        <ComboBox ItemsSource="{Binding CaptureDevices}"
-                                  SelectedItem="{Binding SelectedMicDevice, Mode=TwoWay}"
-                                  Height="26" FontSize="10" ToolTip="Select Input Device for Microphone">
-                            <ComboBox.ItemTemplate>
-                                <DataTemplate>
-                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
-                                </DataTemplate>
-                            </ComboBox.ItemTemplate>
-                        </ComboBox>
-                    </StackPanel>
-
-                    <!-- Slider + GPU-Composited Peak Meter Track -->
-                    <Grid Grid.Row="1" HorizontalAlignment="Center" Tag="Mic" PreviewMouseWheel="Channel_MouseWheel">
-                        <Border Width="6" Height="200" Background="#111317" CornerRadius="3" VerticalAlignment="Center" ClipToBounds="True">
-                            <Border Width="6" Height="200" Background="#10B981" CornerRadius="3" RenderTransformOrigin="0.5,1">
-                                <Border.RenderTransform>
-                                    <ScaleTransform ScaleY="{Binding MicPeak}" />
-                                </Border.RenderTransform>
-                            </Border>
-                        </Border>
-                        <Slider Style="{StaticResource SonarVerticalSlider}" Height="200" Value="{Binding MicVolume, Mode=TwoWay}" />
-                    </Grid>
-
-                    <Button Grid.Row="2" Command="{Binding ToggleMicMuteCommand}" Margin="0,10,0,10"
-                            BorderBrush="#334155" Height="36">
-                        <TextBlock FontWeight="SemiBold">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="🎤 Unmuted" />
-                                    <Setter Property="Foreground" Value="White" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding MicMuted}" Value="True">
-                                            <Setter Property="Text" Value="🔇 Muted" />
-                                            <Setter Property="Foreground" Value="#EF4444" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
-                    </Button>
-
-                    <Border Grid.Row="3" Background="#14161C" CornerRadius="6" Padding="10" BorderBrush="#222631" BorderThickness="1">
-                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                            <TextBlock Text="Hardware Mic Stream" FontWeight="SemiBold" FontSize="11" Foreground="#94A3B8" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Native USB Capture Endpoint" FontSize="10" Foreground="#64748B" Margin="0,3,0,0" HorizontalAlignment="Center"/>
-                        </StackPanel>
-                    </Border>
-                </Grid>
-            </Border>
+        <Grid>
+            <Grid.Style>
+                <Style TargetType="Grid">
+                    <Setter Property="Height" Value="74"/>
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsTight, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                            <Setter Property="Height" Value="60"/>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Grid.Style>
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Tag="Routing" Content="App routing" Click="Routing_Click"/>
+                <TextBlock Style="{StaticResource Title}" Text="Audio mixer"/>
+                <TextBlock Style="{StaticResource Hint}" Margin="24,0" Text="{Binding SwitchError}" Foreground="#FF9A9D" AutomationProperties.LiveSetting="Polite"/>
+            </DockPanel>
         </Grid>
-
-        <!-- Bottom CHATMIX Bar -->
-        <Border Grid.Row="1" Background="#181B22" CornerRadius="8" Margin="4,12,4,4" Padding="16,12" BorderBrush="#2A2F3D" BorderThickness="1">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="🎮 GAME" FontSize="12" FontWeight="Bold" Foreground="#00E5FF" Margin="0,0,12,0"/>
+        <UniformGrid x:Name="Channels" Grid.Row="1" Rows="1" Columns="5" SizeChanged="Channels_SizeChanged"
+                     PreviewMouseWheel="Channel_MouseWheel" Drop="ChannelApps_Drop">
+            <UniformGrid.Style>
+                <Style TargetType="UniformGrid">
+                    <Setter Property="Margin" Value="-6,0"/>
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsTight, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                            <Setter Property="Margin" Value="-4,0"/>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </UniformGrid.Style>
+            <v:ChannelStrip Tag="Master" Foreground="{StaticResource Master}" Volume="{Binding MasterVolume, Mode=TwoWay}" Peak="{Binding MasterPeak}"
+                            Muted="{Binding MasterMuted}" MuteCommand="{Binding ToggleMasterMuteCommand}" Sessions="{Binding MasterSessions}"
+                            Devices="{Binding ActivePlaybackDevices}" Device="{Binding SelectedMasterDevice, Mode=OneWay}"/>
+            <v:ChannelStrip Tag="Game" Foreground="{StaticResource Game}" Volume="{Binding GameVolume, Mode=TwoWay}" Peak="{Binding GamePeak}"
+                            Muted="{Binding GameMuted}" MuteCommand="{Binding ToggleGameMuteCommand}" Sessions="{Binding GameSessions}"
+                            Devices="{Binding ActivePlaybackDevices}" Device="{Binding SelectedGameDevice, Mode=TwoWay}"/>
+            <v:ChannelStrip Tag="Media" Foreground="{StaticResource Media}" Volume="{Binding MediaVolume, Mode=TwoWay}" Peak="{Binding MediaPeak}"
+                            Muted="{Binding MediaMuted}" MuteCommand="{Binding ToggleMediaMuteCommand}" Sessions="{Binding MediaSessions}"
+                            Devices="{Binding ActivePlaybackDevices}" Device="{Binding SelectedMediaDevice, Mode=TwoWay}"/>
+            <v:ChannelStrip Tag="Chat" Foreground="{StaticResource Chat}" Volume="{Binding ChatVolume, Mode=TwoWay}" Peak="{Binding ChatPeak}"
+                            Muted="{Binding ChatMuted}" MuteCommand="{Binding ToggleChatMuteCommand}" Sessions="{Binding ChatSessions}"
+                            Devices="{Binding ActivePlaybackDevices}" Device="{Binding SelectedChatDevice, Mode=TwoWay}"/>
+            <v:ChannelStrip Tag="Mic" Foreground="{StaticResource Mic}" Volume="{Binding MicVolume, Mode=TwoWay}" Peak="{Binding MicPeak}"
+                            Muted="{Binding MicMuted}" MuteCommand="{Binding ToggleMicMuteCommand}" AllowDrop="False"
+                            Devices="{Binding CaptureDevices}" Device="{Binding SelectedMicDevice, Mode=TwoWay}"/>
+        </UniformGrid>
+        <Border Grid.Row="2" Style="{StaticResource Card}" Margin="0,15,0,0" Padding="23,0" Height="67">
+            <DockPanel>
+                <StackPanel Orientation="Horizontal" ToolTip="Favor Game and Media" TextElement.Foreground="{StaticResource Game}">
+                    <v:Glyph Width="21" Height="21" Kind="Game"/>
+                    <TextBlock Margin="9,0,0,0" Text="Game" VerticalAlignment="Center" FontWeight="SemiBold"/>
                 </StackPanel>
-
-                <!-- Center CHATMIX Slider -->
-                <Grid Grid.Column="1" Margin="10,0">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    
-                    <TextBlock Grid.Row="0" Text="CHATMIX BALANCE" FontWeight="Bold" FontSize="12" Foreground="#CBD5E1" HorizontalAlignment="Center" Margin="0,0,0,6"/>
-
-                    <!-- Horizontal Slider with Center Detent (0.0) -->
-                    <Slider Grid.Row="1" Minimum="-1.0" Maximum="1.0" Value="{Binding ChatMixBalance, Mode=TwoWay}"
-                            TickPlacement="BottomRight" TickFrequency="1.0" IsSnapToTickEnabled="False"/>
+                <Button DockPanel.Dock="Right" Tag="Reset" Padding="0" Width="34" Height="34" Background="Transparent" Foreground="{StaticResource Secondary}"
+                        Command="{Binding CenterBalanceCommand}" Click="Center_Click" ToolTip="Center balance" AutomationProperties.Name="Center Game–Chat balance"/>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="0,0,24,0" ToolTip="Favor Chat" TextElement.Foreground="{StaticResource Chat}">
+                    <TextBlock Margin="0,0,9,0" Text="Chat" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                    <v:Glyph Width="20" Height="20" Kind="Chat"/>
+                </StackPanel>
+                <Grid Margin="26,0">
+                    <TickBar Minimum="-1" Maximum="1" TickFrequency=".1" Height="5" Placement="Bottom" Fill="#566074" VerticalAlignment="Center" Margin="0,19,0,0"/>
+                    <Border Height="5" CornerRadius="3">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                <GradientStop Color="#4CDDEC"/><GradientStop Color="#666C95" Offset=".5"/><GradientStop Color="#B398FF" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                    </Border>
+                    <Border Height="26" Width="2" Background="#8591A4"/>
+                    <Slider Style="{StaticResource Balance}" Value="{Binding ChatMixBalance, Mode=TwoWay}" PreviewMouseDoubleClick="Balance_DoubleClick"
+                            ValueChanged="Balance_ValueChanged" PreviewMouseLeftButtonDown="Balance_PreviewMouseLeftButtonDown"
+                            AutomationProperties.Name="Game–Chat balance" AutomationProperties.ItemStatus="{Binding ChatMixBalance, Converter={StaticResource BalanceText}}"/>
                 </Grid>
-
-                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="CHAT 💬" FontSize="12" FontWeight="Bold" Foreground="#A78BFA" Margin="12,0,0,0"/>
-                </StackPanel>
-            </Grid>
+            </DockPanel>
         </Border>
     </Grid>
 </UserControl>

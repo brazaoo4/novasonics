@@ -670,7 +670,7 @@ namespace NovaSonics.Services
             return (Math.Abs(rawBalance) < 0.05f || (g >= 95 && c >= 95)) ? 0.0f : rawBalance;
         }
 
-        private bool UpdateChatMixAttenuation(byte rawGame, byte rawChat)
+        internal bool UpdateChatMixAttenuation(byte rawGame, byte rawChat, bool fromWheel)
         {
             int g = Math.Clamp((int)rawGame, 0, 100);
             int c = Math.Clamp((int)rawChat, 0, 100);
@@ -680,17 +680,16 @@ namespace NovaSonics.Services
             float balance = ComputeChatMixBalance(rawGame, rawChat);
             Status.Balance = balance;
 
-            // Potentiometer deadband: only invoke when change is >= 0.025f (2.5%) or entering/leaving exact center
-            if (float.IsNaN(_previousBalance) ||
-                (balance == 0.0f && _previousBalance != 0.0f) ||
-                (balance != 0.0f && _previousBalance == 0.0f) ||
-                Math.Abs(balance - _previousBalance) >= 0.025f)
-            {
-                _previousBalance = balance;
-                ChatMixChanged?.Invoke(this, balance);
-                return true;
-            }
-            return false;
+            // Center resets the software mix, not the physical wheel. A repeated
+            // position must leave that reset intact, but even a one-step turn
+            // (0x45) must take control again. Filter jitter only on status polls.
+            if (balance == _previousBalance) return false;
+            if (!fromWheel && balance != 0f && _previousBalance != 0f &&
+                Math.Abs(balance - _previousBalance) < 0.025f) return false;
+
+            _previousBalance = balance;
+            ChatMixChanged?.Invoke(this, balance);
+            return true;
         }
 
         private bool ApplyStatusResponse(byte[] resp, bool suppressPowerEvent = false)
@@ -713,7 +712,7 @@ namespace NovaSonics.Services
                 }
             }
 
-            UpdateChatMixAttenuation(resp[5], resp[6]);
+            UpdateChatMixAttenuation(resp[5], resp[6], fromWheel: false);
 
             if (!suppressPowerEvent && _lastNotifiedOnline != isOnline)
             {
@@ -949,7 +948,7 @@ namespace NovaSonics.Services
                         byte cmd = buffer[1];
                         if (cmd == 0x45 && read >= 4) // Real-time ChatMix dial turn
                         {
-                            if (UpdateChatMixAttenuation(buffer[2], buffer[3]))
+                            if (UpdateChatMixAttenuation(buffer[2], buffer[3], fromWheel: true))
                             {
                                 StatusUpdated?.Invoke(this, Status);
                             }

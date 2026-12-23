@@ -42,6 +42,7 @@
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>
     <Resource Include="Resources\app.ico" />
+    <Resource Include="Resources\headset.png" />
   </ItemGroup>
 
 </Project>
