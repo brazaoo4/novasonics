@@ -119,15 +119,16 @@ namespace NovaSonics.Views
             if (e.HeightChanged) UpdateAppListHeight();
         }
 
+        internal static int CalculateAppRowCount(double channelsHeight, bool expanded) =>
+            (int)(expanded
+                ? 5 + Math.Floor(Math.Max(0, channelsHeight - 430) / 40)
+                : 3 + Math.Floor(Math.Max(0, channelsHeight - 400) / 80));
+
         private void UpdateAppListHeight()
         {
             // Share one whole-row budget across the strips. Opening or closing
             // an app must never move a fader under the pointer.
-            double height = Channels.ActualHeight;
-            double rows = AppsExpanded
-                ? 5 + Math.Floor(Math.Max(0, height - 430) / 40)
-                : 3 + Math.Floor(Math.Max(0, height - 400) / 80);
-            AppListHeight = rows * AppRowHeight;
+            AppListHeight = CalculateAppRowCount(Channels.ActualHeight, AppsExpanded) * AppRowHeight;
         }
 
         private void Routing_Click(object sender, RoutedEventArgs e) => Shell.ShowPanel("App routing", new RoutingPanel());

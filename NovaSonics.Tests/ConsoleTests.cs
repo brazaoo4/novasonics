@@ -539,4 +539,17 @@ public sealed partial class ViewModelTests
         Assert.False(vm.CanUndo);
         Assert.Contains(nameof(EqualizerViewModel.CanUndo), changed);
     }
+
+    [Theory]
+    [InlineData(435, false, 3)]
+    [InlineData(435, true, 5)]
+    [InlineData(527, false, 4)]
+    [InlineData(527, true, 7)]
+    [InlineData(559, false, 4)]
+    [InlineData(559, true, 8)]
+    [InlineData(707, false, 6)]
+    public void Mixer_AppRowCount_AdaptsToHeightAndExpandedState(double channelsHeight, bool expanded, int expectedRows)
+    {
+        Assert.Equal(expectedRows, NovaSonics.Views.MixerView.CalculateAppRowCount(channelsHeight, expanded));
+    }
 }
