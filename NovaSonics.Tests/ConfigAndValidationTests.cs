@@ -9,6 +9,143 @@ namespace NovaSonics.Tests;
 
 public sealed class ConfigAndValidationTests
 {
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"SomeOtherApp":"settings"}""")]
+    public void Import_RejectsUnrelatedJsonWithoutReplacingExistingSettings(string json)
+    {
+        var dir = Directory.CreateTempSubdirectory("NovaSonics_");
+        try
+        {
+            string path = Path.Combine(dir.FullName, "other.json");
+            File.WriteAllText(path, json);
+            using var config = new ConfigService(dir.FullName);
+            config.Config.GameVolume = .34f;
+            Assert.False(config.ImportConfig(path));
+            Assert.Equal(.34f, config.Config.GameVolume);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void SaveImmediate_UnchangedExitKeepsLastDistinctBackup()
+    {
+        var dir = Directory.CreateTempSubdirectory("NovaSonics_");
+        try
+        {
+            using var config = new ConfigService(dir.FullName);
+            config.Config.GameVolume = .34f;
+            config.SaveImmediate();
+            config.Config.GameVolume = .52f;
+            config.SaveImmediate();
+            config.SaveImmediate();
+            Assert.Contains("0.34", File.ReadAllText(Path.Combine(dir.FullName, "config.bak.json")));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void Load_LockedPrimaryIsNotOverwrittenWithDefaultsOnExit()
+    {
+        var dir = Directory.CreateTempSubdirectory("NovaSonics_");
+        try
+        {
+            string primary = Path.Combine(dir.FullName, "config.json");
+            const string original = """{"GameVolume":0.31}""";
+            File.WriteAllText(primary, original);
+            using var exclusive = File.Open(primary, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            using var config = new ConfigService(dir.FullName);
+            exclusive.Dispose();
+            config.SaveImmediate();
+            Assert.Equal(original, File.ReadAllText(primary));
+            config.Load();
+            Assert.Equal(.31f, config.Config.GameVolume);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void Recovery_UnavailableBackupDoesNotGetHiddenByNewDefaults()
+    {
+        var dir = Directory.CreateTempSubdirectory("NovaSonics_");
+        try
+        {
+            string backup = Path.Combine(dir.FullName, "config.bak.json");
+            File.WriteAllText(backup, """{"GameVolume":0.41}""");
+            using (var locked = File.Open(backup, FileMode.Open, FileAccess.Read, FileShare.None))
+            using (var config = new ConfigService(dir.FullName))
+            {
+                config.SaveImmediate();
+                Assert.False(File.Exists(Path.Combine(dir.FullName, "config.json")));
+            }
+            using var recovered = new ConfigService(dir.FullName);
+            Assert.Equal(.41f, recovered.Config.GameVolume);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Dispose_FlushesPendingSettingsWithoutRotatingTheSameDataTwice(bool mixerChange)
+    {
+        var dir = Directory.CreateTempSubdirectory("NovaSonics_");
+        try
+        {
+            using (var config = new ConfigService(dir.FullName))
+            {
+                config.Config.GameVolume = .23f;
+                config.SaveImmediate();
+                config.Config.GameVolume = .82f;
+                config.Save(mixerChange);
+            }
+            using var reload = new ConfigService(dir.FullName);
+            Assert.Equal(.82f, reload.Config.GameVolume);
+            Assert.Contains("0.23", File.ReadAllText(Path.Combine(dir.FullName, "config.bak.json")));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true, 0.8f)]
+    [InlineData(false, 0.3f)]
+    public void Recovery_TriesEachCopyAndNeverRotatesCorruptionIntoBackup(bool validTemp, float expected)
+    {
+        var dir = Directory.CreateTempSubdirectory("NovaSonics_");
+        try
+        {
+            string primary = Path.Combine(dir.FullName, "config.json");
+            string backup = Path.Combine(dir.FullName, "config.bak.json");
+            const string goodBackup = """{"GameVolume":0.3}""";
+            File.WriteAllText(primary, "{bad");
+            File.WriteAllText(primary + ".tmp", validTemp ? """{"GameVolume":0.8}""" : "{bad");
+            File.WriteAllText(backup, goodBackup);
+
+            using var config = new ConfigService(dir.FullName);
+            Assert.Equal(expected, config.Config.GameVolume);
+            config.SaveImmediate();
+            using var reload = new ConfigService(dir.FullName);
+            Assert.Equal(expected, reload.Config.GameVolume);
+            if (!validTemp) Assert.Equal(goodBackup, File.ReadAllText(backup));
+            Assert.Single(dir.GetFiles("config.corrupt.*.json"));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void Assignments_DeduplicateProcessCasingBeforeMixerSnapshot()
+    {
+        var config = new NovaSonicsConfig
+        {
+            AppChannelAssignments = new() { ["Game"] = "game", ["GAME"] = "media", ["AudioDG.exe"] = "chat" }
+        };
+        config.ValidateAndSanitize();
+        Assert.Single(config.AppChannelAssignments);
+        Assert.Equal("media", config.AppChannelAssignments["game"]);
+        config.AppChannelAssignments["GaMe"] = "master";
+        Assert.Single(config.AppChannelAssignments);
+    }
+
     [Fact]
     public void ValidateAndSanitize_ClampsBoundsAndHealsCorruptValues()
     {

@@ -17,7 +17,7 @@ namespace NovaSonics.Services
         void NotifyGlobalHotkeysEnabledChanged(bool value);
         void NotifyHotkeyBindingsChanged();
         void Load();
-        void Save();
+        void Save(bool mixerChange = false);
         void SaveImmediate();
         bool ExportConfig(string filePath);
         bool ImportConfig(string filePath);

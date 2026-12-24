@@ -131,13 +131,21 @@ namespace NovaSonics
             catch { }
 
             _configService = new ConfigService();
+            if (_configService.SettingsUnavailable)
+            {
+                System.Windows.MessageBox.Show(
+                    "NovaSonics could not read your settings. Check permissions in %APPDATA%\\NovaSonics, close any program locking the configuration files, then try again.",
+                    "NovaSonics", MessageBoxButton.OK, MessageBoxImage.Warning);
+                Shutdown(1);
+                return;
+            }
             _powerMonitor = new SystemPowerMonitor();
             _notificationService = new ToastNotificationService();
             _updateService = new UpdateService();
             _headsetService = new ArctisNova7Device(_powerMonitor);
             _routingService = new AudioRoutingService();
-            _mixerService = new WasapiSessionMixer(_configService, _routingService);
             _deviceService = new DeviceSwitchService(_configService, _headsetService, _notificationService, _powerMonitor);
+            _mixerService = new WasapiSessionMixer(_configService, _routingService, () => _deviceService.OnlinePlaybackIds);
 
             // Respect installer/existing Run key on first launch; only enforce StartupHelper when explicitly configured
             bool? configuredLaunchAtStartup;

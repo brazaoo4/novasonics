@@ -5,6 +5,7 @@ using NovaSonics.Models;
 using NovaSonics.Services;
 using NovaSonics.Services.Interop;
 using Xunit;
+using PriorityAction = NovaSonics.Services.DeviceSwitchService.PriorityAction;
 
 namespace NovaSonics.Tests;
 
@@ -51,6 +52,93 @@ public sealed class DeviceAndAudioHelpersTests
     public void NormalizeProcessName_StripsOnlyExeExtension(string input, string? expected)
     {
         Assert.Equal(expected, AudioPolicyConfigInterop.NormalizeProcessName(input));
+    }
+
+    [Fact]
+    public void DefaultChanges_KeepCaptureLightweightAndCoalescePlaybackRoles()
+    {
+        var capture = WasapiSessionMixer.DefaultChangeTargets(DataFlow.Capture, Role.Communications);
+        Assert.Equal(WasapiSessionMixer.RefreshTargets.Capture, capture);
+        Assert.Equal(capture, WasapiSessionMixer.DefaultChangeTargets(DataFlow.Capture, Role.Console));
+        Assert.Equal(capture, WasapiSessionMixer.DefaultChangeTargets(DataFlow.Capture, Role.Multimedia));
+        var playback = WasapiSessionMixer.DefaultChangeTargets(DataFlow.Render, Role.Console);
+        Assert.Equal(WasapiSessionMixer.RefreshTargets.Render, playback);
+        Assert.Equal(playback, WasapiSessionMixer.DefaultChangeTargets(DataFlow.Render, Role.Multimedia));
+        Assert.Equal(WasapiSessionMixer.RefreshTargets.None, WasapiSessionMixer.DefaultChangeTargets(DataFlow.Render, Role.Communications));
+        Assert.Equal(WasapiSessionMixer.RefreshTargets.All, capture | playback);
+    }
+
+    [Fact]
+    public void Priority_KnownOutputsDoNotStealTheDefaultAndCyclingGuardsForcedChecks()
+    {
+        var cfg = new NovaSonicsConfig { AutoSwitchAtBoot = false };
+        var priority = new DeviceSwitchService.PlaybackPriority();
+        var top = new AudioDeviceModel { Id = "nova", PriorityOrder = 0 };
+        var current = new AudioDeviceModel { Id = "speakers", PriorityOrder = 1 };
+        PriorityAction Check(bool force = false) => priority.Evaluate(cfg, top, current, true, force);
+
+        priority.ObserveScan([top, current]);
+        Assert.Equal(PriorityAction.None, Check());
+        Assert.Equal(PriorityAction.Promote, Check(force: true));
+        priority.ConfirmManualSelection("SPEAKERS", DeviceSwitchService.Selection.Cycle);
+        Assert.Equal(PriorityAction.None, Check(force: true));
+        priority.ConfirmManualSelection(current.Id, DeviceSwitchService.Selection.Direct);
+        Assert.Equal(PriorityAction.Promote, Check(force: true));
+        priority.ConfirmManualSelection(current.Id, DeviceSwitchService.Selection.Cycle);
+        current.PriorityOrder = 999; // Windows promoted an unranked endpoint.
+        Assert.Equal(PriorityAction.Promote, Check());
+        top.PriorityOrder = current.PriorityOrder;
+        Assert.Equal(PriorityAction.None, Check(force: true));
+    }
+
+    [Fact]
+    public void Priority_ExtraScansDoNotConsumeArrivalsOrFailedSwitchRetries()
+    {
+        var cfg = new NovaSonicsConfig { AutoSwitchAtBoot = false };
+        var priority = new DeviceSwitchService.PlaybackPriority();
+        var top = new AudioDeviceModel { Id = "usb", PriorityOrder = 0 };
+        var current = new AudioDeviceModel { Id = "desktop", PriorityOrder = 1 };
+        PriorityAction Check() => priority.Evaluate(cfg, top, current, true, false);
+
+        priority.ObserveScan([]);
+        priority.ObserveScan([current]);
+        priority.ConfirmManualSelection(current.Id, DeviceSwitchService.Selection.Cycle);
+        priority.ObserveScan([top, current]);
+        priority.ObserveScan([top, current]);
+        Assert.Equal(PriorityAction.Connected, Check());
+        Assert.Null(priority.OverrideId);
+        priority.CompletePass(failedId: top.Id);
+        priority.ObserveScan([top, current]);
+        Assert.Equal(PriorityAction.Connected, Check());
+        priority.CompletePass(failedId: null);
+        Assert.Equal(PriorityAction.None, Check());
+
+        priority.ObserveScan([top]);
+        priority.CompletePass(failedId: null);
+        priority.ObserveScan([top, current]); // Windows moved to a newly connected lower-ranked output.
+        Assert.Equal(PriorityAction.Promote, Check());
+    }
+
+    [Fact]
+    public void Priority_DisabledSwitchingAndPowerOffRulesApplyEvenOnForcedRefresh()
+    {
+        var cfg = new NovaSonicsConfig { AutoSwitchEnabled = false };
+        var priority = new DeviceSwitchService.PlaybackPriority();
+        var top = new AudioDeviceModel { Id = "desktop", PriorityOrder = 0 };
+        var nova = new AudioDeviceModel { Id = "nova", Name = "Arctis Nova 7", PriorityOrder = 1 };
+        priority.ObserveScan([top, nova]);
+        PriorityAction Check(bool online) => priority.Evaluate(cfg, top, nova, online, force: true);
+        Assert.Equal(PriorityAction.None, Check(true));
+        Assert.Equal(PriorityAction.None, Check(false));
+        cfg.AutoSwitchEnabled = true;
+        cfg.AutoSwitchAtBoot = cfg.AutoSwitchOnPowerOff = false;
+        Assert.Equal(PriorityAction.None, Check(false));
+        cfg.AutoSwitchAtBoot = true;
+        Assert.Equal(PriorityAction.Fallback, Check(false));
+        Assert.Equal(PriorityAction.None, priority.Evaluate(cfg, null, null, false, force: true));
+        Assert.Equal(PriorityAction.Promote, priority.Evaluate(cfg, top, top, false, force: false));
+        cfg.MasterDeviceId = top.Id;
+        Assert.Equal(PriorityAction.None, priority.Evaluate(cfg, top, top, false, force: false));
     }
 
     [Fact]
@@ -307,6 +395,146 @@ public sealed class DeviceAndAudioHelpersTests
     }
 
     [Fact]
+    public async Task Routing_DisposalReleasesFlushWaitersAndDropsPendingRoutes()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(5);
+        var calls = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var routing = new AudioRoutingService((name, _) =>
+        {
+            calls.Enqueue(name);
+            started.TrySetResult();
+            release.Task.Wait(timeout);
+            finished.TrySetResult();
+        });
+        try
+        {
+            routing.ResetAppToDefault("one.exe");
+            await started.Task.WaitAsync(timeout);
+            routing.ResetAppToDefault("two.exe");
+            Task flush = routing.FlushAsync();
+            Assert.False(flush.IsCompleted);
+            routing.Dispose();
+            await flush.WaitAsync(timeout);
+            await routing.FlushAsync().WaitAsync(timeout);
+        }
+        finally { release.TrySetResult(); }
+        await finished.Task.WaitAsync(timeout);
+        Assert.Equal(["one"], calls.ToArray());
+    }
+
+    [Fact]
+    public async Task Routing_FlushPreservesFifoOrderAndSkipsSystemSessions()
+    {
+        var calls = new List<string>();
+        using var routing = new AudioRoutingService((name, id) => calls.Add($"{name}:{id}"));
+        routing.RouteAppsToDevice(["one.exe", "ONE", "SystemSounds", "two"], "{0.0.0.test}");
+        routing.ResetAppToDefault("one");
+        await routing.FlushAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(["one:{0.0.0.test}", "two:{0.0.0.test}", "one:"], calls);
+    }
+
+    [Fact]
+    public void PairedDesktopMic_ReplacesTheHeadsetButKeepsAnUnavailableDesktopPreference()
+    {
+        var cfg = new NovaSonicsConfig { MicDeviceId = "nova", MicDeviceName = "Arctis Nova 7" };
+        Assert.True(DeviceSwitchService.RememberCaptureDevice(cfg, "desk", "Microphone (2- Array)", pairedDesktop: true));
+        Assert.Equal("desk", cfg.MicDeviceId);
+        Assert.Equal("Microphone (Array)", cfg.MicDeviceName);
+        Assert.False(DeviceSwitchService.RememberCaptureDevice(cfg, "other", "Webcam", pairedDesktop: true));
+        Assert.Equal("desk", cfg.MicDeviceId);
+        Assert.True(DeviceSwitchService.RememberCaptureDevice(cfg, "other", "Webcam"));
+        Assert.Equal("other", cfg.MicDeviceId);
+    }
+
+    [Fact]
+    public void PairedMicrophone_PrefersIdThenNormalizedNameAndKeepsNovaSeparate()
+    {
+        List<AudioDeviceModel> microphones =
+        [
+            new() { Id = "nova", Name = "Headset (Nova 7)" },
+            new() { Id = "first", Name = "Webcam" },
+            new() { Id = "second", Name = "Microphone (2- Array)" },
+            new() { Id = "third", Name = "Microphone (2- Array)" }
+        ];
+        Assert.Equal("nova", DeviceSwitchService.ChoosePairedMicrophone(microphones, true, "third", "Webcam")?.Id);
+        Assert.Equal("third", DeviceSwitchService.ChoosePairedMicrophone(microphones, false, "THIRD", "Webcam")?.Id);
+        Assert.Equal("second", DeviceSwitchService.ChoosePairedMicrophone(microphones, false, "old", "Microphone (Array)")?.Id);
+        Assert.Equal("first", DeviceSwitchService.ChoosePairedMicrophone(microphones, false, "nova", null)?.Id);
+        Assert.Null(DeviceSwitchService.ChoosePairedMicrophone([microphones[0]], false, null, null));
+        Assert.Null(DeviceSwitchService.ChoosePairedMicrophone([microphones[1]], true, null, null));
+    }
+
+    [Fact]
+    public void MixerCleanup_RequiresEvidenceOfSonarOrAMissingLocalDiscordVersion()
+    {
+        var root = System.IO.Directory.CreateTempSubdirectory("NovaSonics_");
+        try
+        {
+            string discord = root.CreateSubdirectory("Discord").FullName;
+            System.IO.Directory.CreateDirectory(discord + @"\app-2.0.0");
+            Assert.False(DeviceSwitchService.IsStaleAudioEntry(@"ROOT#MEDIA#0000|Other virtual output", discord));
+            Assert.True(DeviceSwitchService.IsStaleAudioEntry(@"ROOT#MEDIA#0001|SteelSeries Sonar - Game", discord));
+            Assert.False(DeviceSwitchService.IsStaleAudioEntry(discord + @"\app-2.0.0\Discord.exe", discord));
+            Assert.False(DeviceSwitchService.IsStaleAudioEntry(discord + @"\app-tools\Discord.exe", discord));
+            Assert.False(DeviceSwitchService.IsStaleAudioEntry(@"D:\Different\Discord\app-1.0.0\Discord.exe", discord));
+            Assert.True(DeviceSwitchService.IsStaleAudioEntry(discord + @"\app-1.0.0\Discord.exe", discord));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public void BuildPlaybackDevices_RenamedHeadsetRetainsItsIdentityWhenPoweredOff()
+    {
+        var renamed = new DeviceSwitchService.EndpointSnapshot("nova", "Office audio", "Arctis Nova 7", DeviceState.Active);
+        var device = Assert.Single(DeviceSwitchService.BuildPlaybackDevices([renamed], "nova", false, [], []));
+        Assert.True(device.IsDefault);
+        Assert.False(device.IsOnline);
+        Assert.True(device.IsNovaHeadset);
+    }
+
+    [Fact]
+    public void EndpointFallback_RequiresUniqueIdentityBeforeReplacingAStoredId()
+    {
+        var a = new AudioDeviceModel { Id = "left", Name = "Speakers (USB)" };
+        var b = new AudioDeviceModel { Id = "right", Name = "Speakers (2- USB)" };
+        Assert.Null(DeviceSwitchService.ResolveEndpointWithFallback([a, b], "gone", a.Name, out bool healed));
+        Assert.False(healed);
+        Assert.Same(b, DeviceSwitchService.ResolveEndpointWithFallback([a, b], "right", a.Name, out healed));
+        Assert.False(healed);
+    }
+
+    [Fact]
+    public void SameNameEndpoints_SurviveEnumerationAndCollectionRefreshById()
+    {
+        const string name = "Speakers (USB Audio)";
+        var outputs = DeviceSwitchService.BuildPlaybackDevices(
+            [new("one", name, "USB", DeviceState.Active), new("two", name, "USB", DeviceState.Active),
+             new("old", name, "USB", DeviceState.NotPresent)], "two", false, [], []);
+        Assert.Equal(2, outputs.Count);
+        Assert.Equal(["one", "two"], outputs.Select(d => d.Id));
+        Assert.Equal("two", Assert.Single(outputs, d => d.IsDefault).Id);
+
+        var target = new ObservableCollection<AudioDeviceModel>();
+        CoreAudioHelper.SyncDeviceCollection(target, outputs);
+        var first = target.Single(d => d.Id == "one");
+        CoreAudioHelper.SyncDeviceCollection(target, [new() { Id = "one", Name = name, IsDefault = true }]);
+        Assert.Same(first, Assert.Single(target));
+        Assert.True(first.IsDefault);
+    }
+
+    [Fact]
+    public void SameNameMicrophones_AreSeparateRows()
+    {
+        var target = new ObservableCollection<AudioDeviceModel>();
+        CoreAudioHelper.SyncDeviceCollection(target,
+            [new() { Id = "1", Name = "Mic" }, new() { Id = "2", Name = "Mic" }]);
+        Assert.Equal(["1", "2"], target.Select(d => d.Id));
+    }
+
+    [Fact]
     public void WasapiSessionMixer_BuildSessionKey_UsesInstanceIdAndCleanFallbacks()
     {
         const string devId = "{0.0.0.00000000}.{dev-1}";
@@ -329,13 +557,82 @@ public sealed class DeviceAndAudioHelpersTests
     private sealed record FakeCandidate(string Key, int Pid, bool IsSys);
 
     [Fact]
+    public async Task Routing_CacheFollowsProcessesAcrossSessionsAndInvalidatesAfterResetOrRebind()
+    {
+        int clears = 0;
+        using var routing = new AudioRoutingService((_, _) => throw new InvalidOperationException(), () => clears++);
+        var cache = new WasapiSessionMixer.ProcessRouteCache();
+        bool NeedsRoute(int pid = 10, string process = "chat", string device = "usb", long endpoint = 1)
+        {
+            cache.BeginPass(endpoint, routing.ResetVersion);
+            bool result = cache.Update(pid, process, device);
+            Assert.False(cache.Update(pid, process, device)); // second session
+            cache.EndPass();
+            return result;
+        }
+        Assert.True(NeedsRoute());
+        Assert.False(NeedsRoute(process: "CHAT", device: "USB"));
+        Assert.True(NeedsRoute(pid: 11)); // restart
+        Assert.True(NeedsRoute()); // PID 10 was pruned
+        Assert.True(NeedsRoute(process: "music")); // PID reuse
+        Assert.True(NeedsRoute(process: "music", device: "desktop"));
+        Assert.True(NeedsRoute());
+        Assert.False(NeedsRoute());
+        routing.ClearAllPersistedEndpoints();
+        await routing.FlushAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, clears);
+        Assert.True(NeedsRoute());
+        Assert.False(NeedsRoute());
+        Assert.True(NeedsRoute(endpoint: 2));
+        cache.BeginPass(2, routing.ResetVersion);
+        cache.EndPass(); // linked mode
+        Assert.True(NeedsRoute(endpoint: 2));
+    }
+
+    [Fact]
+    public void SplitRouting_PoweredOffReceiverStaysOutOfTheRenderCacheUntilOnline()
+    {
+        var receiver = new DeviceSwitchService.EndpointSnapshot("nova", "Office audio", "Arctis Nova 7", DeviceState.Active);
+        var routes = new WasapiSessionMixer.ChannelRoutes(false, "desktop", "desktop", "monitor", "nova");
+        foreach (bool powered in new[] { false, true, false })
+        {
+            var outputs = DeviceSwitchService.BuildPlaybackDevices([receiver], "desktop", powered, [], []);
+            var online = outputs.Where(d => d.IsOnline).Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            online.Add("monitor");
+            var ids = routes.RenderIds("desktop", online);
+            Assert.Equal(powered ? "nova" : "desktop", routes.Resolve(AppChannel.Chat, ids, "desktop"));
+            Assert.Equal("monitor", routes.Resolve(AppChannel.Media, ids, "desktop"));
+            Assert.Equal("nova", routes.Chat);
+        }
+    }
+
+    [Fact]
+    public void SplitRouting_FollowsLiveMasterUntilTheConfiguredDeviceReturns()
+    {
+        var cfg = new NovaSonicsConfig
+        {
+            UseSameDeviceOnAllChannels = false, MasterDeviceId = "old", ChatDeviceId = "USB", MediaDeviceId = "monitor"
+        };
+        var routes = new WasapiSessionMixer.ChannelRoutes(cfg);
+        var online = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "speakers", "monitor" };
+        Assert.Equal("speakers", routes.Resolve(AppChannel.Master, online, "speakers"));
+        Assert.Equal("speakers", routes.Resolve(AppChannel.Chat, online, "speakers"));
+        Assert.Equal("monitor", routes.Resolve(AppChannel.Media, online, "speakers"));
+        online.Add("usb");
+        Assert.Equal("USB", routes.Resolve(AppChannel.Chat, online, "speakers"));
+        cfg.UseSameDeviceOnAllChannels = true;
+        Assert.Null(new WasapiSessionMixer.ChannelRoutes(cfg).Resolve(AppChannel.Chat, online, "speakers"));
+    }
+
+    [Fact]
     public void WasapiSessionMixer_ReconcileByKey_KeepsUnchangedAddsNewAndRemovesGone()
     {
         var existingChrome = new FakeTracked("dev|chrome-1", Epoch: 1, Pid: 100, IsSys: false);
         var existingDiscord = new FakeTracked("dev|discord-1", Epoch: 1, Pid: 200, IsSys: false);
         var existingSpotify = new FakeTracked("dev|spotify-1", Epoch: 1, Pid: 300, IsSys: false);
 
-        var existing = new[] { existingChrome, existingDiscord, existingSpotify };
+        var existing = new List<FakeTracked> { existingChrome, existingDiscord, existingSpotify };
+        var index = existing.ToDictionary(t => t.Key, StringComparer.OrdinalIgnoreCase);
         var candidates = new[]
         {
             new FakeCandidate("DEV|CHROME-1", Pid: 100, IsSys: false),    // unchanged (case-insensitive key) -> kept
@@ -344,23 +641,21 @@ public sealed class DeviceAndAudioHelpersTests
             // spotify-1 disappeared -> removed
         };
 
-        var plan = WasapiSessionMixer.ReconcileByKey(
-            existing,
-            candidates,
-            static e => e.Key,
-            static c => c.Key,
-            static (e, c) => WasapiSessionMixer.CanReuseSessionIdentity(e.Epoch, e.Pid, e.IsSys, currentEpoch: 1, c.Pid, c.IsSys));
+        var next = candidates.Select(c => index.TryGetValue(c.Key, out var e) &&
+            WasapiSessionMixer.CanReuseSessionIdentity(e.Epoch, e.Pid, e.IsSys, currentEpoch: 1, c.Pid, c.IsSys)
+            ? e : new FakeTracked(c.Key, 1, c.Pid, c.IsSys)).ToList();
+        var removed = WasapiSessionMixer.ReconcileByKey(index, existing, next, static t => t.Key);
 
-        Assert.Single(plan.Kept);
-        Assert.Same(existingChrome, plan.Kept[0].Existing);
-
-        Assert.Equal(2, plan.Added.Count);
-        Assert.Contains(plan.Added, c => c.Key == "dev|discord-1" && c.Pid == 201);
-        Assert.Contains(plan.Added, c => c.Key == "dev|vlc-1");
-
-        Assert.Equal(2, plan.Removed.Count);
-        Assert.Contains(existingDiscord, plan.Removed);
-        Assert.Contains(existingSpotify, plan.Removed);
+        Assert.Equal(3, index.Count);
+        Assert.Equal(next, existing);
+        Assert.Same(existingChrome, index["DEV|CHROME-1"]);
+        Assert.Equal(201, index["dev|discord-1"].Pid);
+        Assert.Equal(400, index["dev|vlc-1"].Pid);
+        Assert.Equal([existingDiscord, existingSpotify], removed);
+        Assert.Empty(WasapiSessionMixer.ReconcileByKey(index, existing, next, static t => t.Key));
+        Assert.Equal(next, WasapiSessionMixer.ReconcileByKey(index, existing, [], static t => t.Key));
+        Assert.Empty(index);
+        Assert.Empty(existing);
 
         // Epoch bump invalidates reuse even if key/PID match
         Assert.False(WasapiSessionMixer.CanReuseSessionIdentity(1, 100, false, 2, 100, false));
@@ -463,6 +758,43 @@ public sealed class DeviceAndAudioHelpersTests
         Assert.Equal("{new-jbl}", cfg.MediaDeviceId);
         Assert.Equal("{valid-speakers}", cfg.ChatDeviceId);
         Assert.Equal("{new-mic}", cfg.MicDeviceId);
+    }
+
+    [Fact]
+    public void AutoEqParser_IgnoresDisabledSlotsAndUsesLastDuplicateFrequency()
+    {
+        const string enabled = "Filter 1: ON PK Fc 1000 Hz Gain 4 dB Q 1";
+        Assert.True(AutoEqParser.TryParse(enabled + "\nFilter 2: OFF None", out var apo, out _));
+        Assert.Equal(4f, apo[5]);
+        Assert.True(AutoEqParser.TryParse("GraphicEQ: 1000 2; 31 1; 1000 -3; 16000 5", out var graphic, out _));
+        Assert.Equal(-3f, graphic[5]);
+    }
+
+    [Fact]
+    public void AutoEqParser_AcceptsFilterSettingsHeadersAlongsideRealFilters()
+    {
+        const string export = """
+            Filter Settings file
+            Room EQ Wizard
+            Filters: 2
+            Filter 1: ON PK Fc 1000 Hz Gain 4 dB Q 1
+            Filter 2: OFF None
+            """;
+        Assert.True(AutoEqParser.TryParse(export, out var bands, out var error), error);
+        Assert.Equal(4f, bands[5]);
+        Assert.False(AutoEqParser.TryParse(export + "\nFilter 3: ON PK Fc broken", out _, out _));
+    }
+
+    [Fact]
+    public void AutoEqParser_InvalidEnabledFiltersCannotSilentlyFlattenTheEq()
+    {
+        const string off = "Filter 1: OFF PK Fc 250 Hz Gain 2 dB Q 1";
+        Assert.True(AutoEqParser.TryParse(off, out var flat, out _));
+        Assert.All(flat, v => Assert.Equal(0f, v));
+        Assert.False(AutoEqParser.TryParse("Filter 1: ON PK Fc 250 Hz Gain 2 dB", out _, out _));
+        Assert.False(AutoEqParser.TryParse(off + "\nFilter 2: ON PK Fc 0 Hz Gain 3 dB Q 1", out _, out _));
+        Assert.False(AutoEqParser.TryParse(off + "\nFilter 2: ON PK Fc broken", out _, out _));
+        Assert.False(AutoEqParser.TryParse("Filter 1: ON LS Fc 250 Hz Gain 3 dB Q bad", out _, out _));
     }
 
     [Fact]

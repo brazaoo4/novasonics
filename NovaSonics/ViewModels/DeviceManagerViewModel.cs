@@ -169,14 +169,8 @@ namespace NovaSonics.ViewModels
             {
                 foreach (var d in target)
                 {
-                    for (int i = 0; i < PriorityDevices.Count; i++)
-                    {
-                        if (CoreAudioHelper.IsSameDevice(d, PriorityDevices[i]))
-                        {
-                            d.PriorityOrder = i;
-                            break;
-                        }
-                    }
+                    int index = PriorityDevices.IndexOf(d);
+                    if (index >= 0) d.PriorityOrder = index;
                 }
             }
 

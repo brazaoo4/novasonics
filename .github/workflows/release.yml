@@ -32,14 +32,23 @@ jobs:
       - name: Run Unit Tests
         shell: powershell
         run: |
-          dotnet test NovaSonics.sln -c Release --verbosity minimal
+          dotnet test NovaSonics.sln -c Release -warnaserror --verbosity minimal
+
+      - name: Test portable update in isolation
+        shell: powershell
+        run: ./NovaSonics.Tests/PortableUpdate.Tests.ps1
 
       - name: Build Release & Package Installer
         shell: powershell
         run: |
           ./build-release.ps1 -SkipLocalUpdate
 
+      - name: Verify release checksums and portable files
+        shell: powershell
+        run: ./NovaSonics.Tests/Release.Tests.ps1
+
       - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v3
         with:
           files: |
@@ -47,5 +56,6 @@ jobs:
             dist/NovaSonics-*-Portable-win-x64.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
+          fail_on_unmatched_files: true
           draft: false
           prerelease: false

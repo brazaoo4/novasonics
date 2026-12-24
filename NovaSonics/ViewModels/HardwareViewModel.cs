@@ -403,7 +403,9 @@ namespace NovaSonics.ViewModels
             _configService.NotifyHotkeyBindingsChanged();
         }
 
-        public void ReloadFromConfig()
+        public void ReloadFromConfig() => LoadSettings(applyChanges: false);
+
+        private void LoadSettings(bool applyChanges)
         {
             int batt, sidetone, inactive, led, micVol;
             bool limiter, tray, hotkeys, rememberVol, showNotif;
@@ -427,7 +429,7 @@ namespace NovaSonics.ViewModels
                 bindings = CloneHotkeys(cfg.HotkeyBindings);
             }
 
-            _isReloadingConfig = true;
+            _isReloadingConfig = !applyChanges;
             try
             {
                 EnsureSleepTimerOptionExists(inactive);
@@ -449,7 +451,7 @@ namespace NovaSonics.ViewModels
                 _isReloadingConfig = false;
             }
 
-            _configService.NotifyGlobalHotkeysEnabledChanged(hotkeys);
+            if (!applyChanges) _configService.NotifyGlobalHotkeysEnabledChanged(hotkeys);
             _configService.NotifyHotkeyBindingsChanged();
         }
 
@@ -690,42 +692,7 @@ namespace NovaSonics.ViewModels
                 return;
             }
 
-            int batt, sidetone, inactive, led, micVol;
-            bool limiter, tray, hotkeys, rememberVol, showNotif;
-            bool? startup;
-            Dictionary<string, HotkeyBinding> bindings;
-            lock (_configService.SyncRoot)
-            {
-                var cfg = _configService.Config;
-                batt = cfg.BatteryAlertThreshold;
-                sidetone = cfg.SidetoneLevel;
-                inactive = cfg.InactiveTimerMinutes;
-                led = cfg.MicMuteBrightness;
-                micVol = cfg.HardwareMicVolume;
-                limiter = cfg.VolumeLimiterEnabled;
-                tray = cfg.StartMinimizedToTray;
-                rememberVol = cfg.RememberVolumePerDevice;
-                startup = cfg.LaunchAtStartup;
-                hotkeys = cfg.GlobalHotkeysEnabled;
-                showNotif = cfg.ShowHotkeyNotifications;
-                bindings = CloneHotkeys(cfg.HotkeyBindings);
-            }
-
-            EnsureSleepTimerOptionExists(inactive);
-            BatteryAlertThreshold = batt;
-            SidetoneLevel = sidetone;
-            InactiveTimerMinutes = inactive;
-            MicMuteBrightness = led;
-            HardwareMicVolume = micVol;
-            VolumeLimiterEnabled = limiter;
-            StartMinimizedToTray = tray;
-            RememberVolumePerDevice = rememberVol;
-            if (startup.HasValue) LaunchAtStartup = startup.Value;
-            GlobalHotkeysEnabled = hotkeys;
-            ShowHotkeyNotifications = showNotif;
-            LoadHotkeyItems(bindings);
-            _configService.NotifyHotkeyBindingsChanged();
-
+            LoadSettings(applyChanges: true);
             BackupStatus = "Settings imported.";
             _notificationService.ShowCustomToast("NovaSonics", "Settings successfully imported!");
         }

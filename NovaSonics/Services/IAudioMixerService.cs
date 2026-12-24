@@ -31,7 +31,7 @@ namespace NovaSonics.Services
         void Initialize();
         void RefreshSessions();
         void SetAppChannel(AppSessionModel app, AppChannel channel);
-        void RebindEndpoint(string? targetDeviceId = null, bool force = false);
+        void RestoreMasterVolume(string deviceId, float volume);
         void SetActive(bool isActive);
 
         event EventHandler<(float volume, bool isMuted)>? MasterVolumeExternalChanged;

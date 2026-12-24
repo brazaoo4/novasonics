@@ -17,14 +17,18 @@ namespace NovaSonics.Services
     public class ConfigService : IConfigService
     {
         private readonly Lock _fileLock = new();
-        private readonly Lock _saveTimerLock = new();
         private readonly string _configDirectory;
         private readonly string _configFilePath;
         private readonly string _backupFilePath;
-        private System.Threading.Timer? _saveDebounceTimer;
+        private readonly System.Threading.Timer _saveDebounceTimer;
+        private long? _saveDueAt;
+        private bool _pendingMixerSave;
+        private bool _canBackUpPrimary;
+        private bool _settingsUnavailable;
         private bool _disposed;
 
         public Lock SyncRoot => _fileLock;
+        internal bool SettingsUnavailable => _settingsUnavailable;
         public NovaSonicsConfig Config { get; private set; } = new();
         public event EventHandler? ConfigImported;
         public event EventHandler<bool>? UseSameDeviceOnAllChannelsChanged;
@@ -56,155 +60,162 @@ namespace NovaSonics.Services
             _configDirectory = configDirectory;
             _configFilePath = Path.Combine(_configDirectory, "config.json");
             _backupFilePath = Path.Combine(_configDirectory, "config.bak.json");
-            _saveDebounceTimer = new System.Threading.Timer(_ => SaveImmediate(), null, Timeout.Infinite, Timeout.Infinite);
+            _saveDebounceTimer = new System.Threading.Timer(_ => SaveIfDue(), null, Timeout.Infinite, Timeout.Infinite);
             Load();
+        }
+
+        private static NovaSonicsConfig? ReadConfig(string path, out bool unavailable, long maxBytes = long.MaxValue)
+        {
+            unavailable = false;
+            try
+            {
+                using var file = File.OpenRead(path);
+                if (file.Length == 0 || file.Length > maxBytes) return null;
+                using var reader = new StreamReader(file);
+                var type = NovaSonicsJsonContext.Default.NovaSonicsConfig;
+                using var document = JsonDocument.Parse(reader.ReadToEnd());
+                var root = document.RootElement;
+                // System.Text.Json otherwise accepts any unrelated object as a factory reset.
+                if (root.ValueKind != JsonValueKind.Object || !type.Properties.Any(p => root.TryGetProperty(p.Name, out _)))
+                    return null;
+                var config = root.Deserialize(type);
+                config?.ValidateAndSanitize();
+                return config;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or JsonException)
+            {
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                unavailable = true;
+                return null;
+            }
         }
 
         public void Load()
         {
             lock (_fileLock)
             {
-                try
+                _saveDueAt = null;
+                var primary = ReadConfig(_configFilePath, out _settingsUnavailable);
+                _canBackUpPrimary = primary != null;
+                // A sharing violation is not evidence of corruption. Leave the file
+                // untouched until a successful reload (or the next launch).
+                if (_settingsUnavailable)
                 {
-                    if (File.Exists(_configFilePath))
-                    {
-                        string json = File.ReadAllText(_configFilePath);
-                        if (!string.IsNullOrWhiteSpace(json))
-                        {
-                            var loaded = JsonSerializer.Deserialize(json, NovaSonicsJsonContext.Default.NovaSonicsConfig);
-                            if (loaded != null)
-                            {
-                                loaded.ValidateAndSanitize();
-                                Config = loaded;
-                                return;
-                            }
-                        }
-                    }
-
-                    // Check if a valid .tmp file exists from an interrupted swap
-                    string tmpFile = _configFilePath + ".tmp";
-                    if (File.Exists(tmpFile))
-                    {
-                        string tmpJson = File.ReadAllText(tmpFile);
-                        if (!string.IsNullOrWhiteSpace(tmpJson))
-                        {
-                            var loaded = JsonSerializer.Deserialize(tmpJson, NovaSonicsJsonContext.Default.NovaSonicsConfig);
-                            if (loaded != null)
-                            {
-                                loaded.ValidateAndSanitize();
-                                Config = loaded;
-                                File.Move(tmpFile, _configFilePath, overwrite: true);
-                                return;
-                            }
-                        }
-                    }
-
-                    // Check if a valid config.bak.json fallback exists
-                    if (File.Exists(_backupFilePath))
-                    {
-                        string bakJson = File.ReadAllText(_backupFilePath);
-                        if (!string.IsNullOrWhiteSpace(bakJson))
-                        {
-                            var loaded = JsonSerializer.Deserialize(bakJson, NovaSonicsJsonContext.Default.NovaSonicsConfig);
-                            if (loaded != null)
-                            {
-                                loaded.ValidateAndSanitize();
-                                Config = loaded;
-                                Save();
-                                return;
-                            }
-                        }
-                    }
+                    Config.ValidateAndSanitize();
+                    return;
                 }
-                catch (Exception)
+                if (primary != null)
                 {
-                    // If file is corrupted, preserve it as a backup rather than silently overwriting
-                    try
-                    {
-                        if (File.Exists(_configFilePath))
-                        {
-                            string corruptBackup = Path.Combine(_configDirectory, $"config.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}.json");
-                            File.Copy(_configFilePath, corruptBackup, overwrite: true);
-                        }
-                    }
-                    catch { }
+                    Config = primary;
+                    return;
+                }
 
-                    // Attempt recovery from config.bak.json
+                if (File.Exists(_configFilePath))
+                {
                     try
                     {
-                        if (File.Exists(_backupFilePath))
-                        {
-                            string bakJson = File.ReadAllText(_backupFilePath);
-                            var loaded = JsonSerializer.Deserialize(bakJson, NovaSonicsJsonContext.Default.NovaSonicsConfig);
-                            if (loaded != null)
-                            {
-                                loaded.ValidateAndSanitize();
-                                Config = loaded;
-                                Save();
-                                return;
-                            }
-                        }
+                        string corrupt = Path.Combine(_configDirectory, $"config.corrupt.{DateTime.UtcNow:yyyyMMddHHmmssfff}.json");
+                        File.Copy(_configFilePath, corrupt);
                     }
                     catch { }
                 }
 
-                Config = new NovaSonicsConfig();
-                Config.ValidateAndSanitize();
+                // A failed swap can leave the newest valid settings in the temporary file.
+                string tmpFile = _configFilePath + ".tmp";
+                if (ReadConfig(tmpFile, out bool pendingUnavailable) is { } pending)
+                {
+                    Config = pending;
+                    try
+                    {
+                        File.Move(tmpFile, _configFilePath, overwrite: true);
+                        _canBackUpPrimary = true;
+                    }
+                    catch (Exception ex) { App.LogCrash("ConfigService.Recover", ex); }
+                    return;
+                }
+
+                var backup = ReadConfig(_backupFilePath, out bool backupUnavailable);
+                if (backup == null && (pendingUnavailable || backupUnavailable))
+                {
+                    // A fresh primary would hide the only recovery copy on the next launch.
+                    _settingsUnavailable = true;
+                    Config.ValidateAndSanitize();
+                    return;
+                }
+                Config = backup ?? new NovaSonicsConfig();
+                if (backup == null) Config.ValidateAndSanitize();
                 Save();
             }
         }
 
-        public void Save()
+        public void Save(bool mixerChange = false)
         {
-            lock (_saveTimerLock)
+            lock (_fileLock)
             {
-                if (_disposed) return;
-                try
-                {
-                    _saveDebounceTimer?.Change(150, System.Threading.Timeout.Infinite);
-                }
-                catch { }
+                if (_disposed || _settingsUnavailable) return;
+                // Preserve the mixer's one-second quiet period plus the usual 150 ms
+                // debounce. A slider drag must not postpone another setting's save.
+                long now = Environment.TickCount64;
+                if (mixerChange && !_pendingMixerSave && _saveDueAt > now) return;
+                _pendingMixerSave = mixerChange;
+                int delay = mixerChange ? 1150 : 150;
+                _saveDueAt = now + delay;
+                _saveDebounceTimer.Change(delay, Timeout.Infinite);
+            }
+        }
+
+        private void SaveIfDue()
+        {
+            lock (_fileLock)
+            {
+                if (_disposed || _saveDueAt is not long due) return;
+                long remaining = due - Environment.TickCount64;
+                if (remaining > 0) _saveDebounceTimer.Change(remaining, Timeout.Infinite);
+                else SaveImmediate();
             }
         }
 
         public void SaveImmediate()
         {
-            lock (_saveTimerLock)
-            {
-                try
-                {
-                    _saveDebounceTimer?.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
-                }
-                catch { }
-            }
-
             lock (_fileLock)
             {
+                if (_disposed || _settingsUnavailable) return;
+                _saveDebounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
                 try
                 {
-                    if (!Directory.Exists(_configDirectory))
-                    {
-                        Directory.CreateDirectory(_configDirectory);
-                    }
-
+                    Directory.CreateDirectory(_configDirectory);
                     Config.ValidateAndSanitize();
-                    string json = JsonSerializer.Serialize(Config, NovaSonicsJsonContext.Default.NovaSonicsConfig);
                     string tmpFile = _configFilePath + ".tmp";
 
-                    using (var fs = new FileStream(tmpFile, FileMode.Create, FileAccess.Write, FileShare.None))
-                    using (var sw = new StreamWriter(fs))
+                    byte[] data = JsonSerializer.SerializeToUtf8Bytes(Config, NovaSonicsJsonContext.Default.NovaSonicsConfig);
+                    var primary = new FileInfo(_configFilePath);
+                    // Closing the window after a debounced save should keep the last
+                    // distinct backup and avoid another synchronous disk flush.
+                    if (_canBackUpPrimary && primary.Exists && primary.Length == data.Length &&
+                        data.AsSpan().SequenceEqual(File.ReadAllBytes(_configFilePath)))
                     {
-                        sw.Write(json);
-                        sw.Flush();
+                        if (!File.Exists(_backupFilePath)) File.Copy(_configFilePath, _backupFilePath);
+                        _saveDueAt = null;
+                        return;
+                    }
+
+                    using (var fs = new FileStream(tmpFile, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        fs.Write(data);
                         fs.Flush(true);
                     }
 
-                    if (File.Exists(_configFilePath))
+                    if (_canBackUpPrimary && File.Exists(_configFilePath))
                     {
                         try { File.Copy(_configFilePath, _backupFilePath, overwrite: true); } catch { }
                     }
 
                     File.Move(tmpFile, _configFilePath, overwrite: true);
+                    _canBackUpPrimary = true;
+                    _saveDueAt = null;
                 }
                 catch (Exception ex)
                 {
@@ -215,12 +226,12 @@ namespace NovaSonics.Services
 
         public void Dispose()
         {
-            lock (_saveTimerLock)
+            lock (_fileLock)
             {
                 if (_disposed) return;
+                if (_saveDueAt.HasValue) SaveImmediate();
                 _disposed = true;
-                try { _saveDebounceTimer?.Dispose(); } catch { }
-                _saveDebounceTimer = null;
+                _saveDebounceTimer.Dispose();
             }
             GC.SuppressFinalize(this);
         }
@@ -245,36 +256,19 @@ namespace NovaSonics.Services
 
         public bool ImportConfig(string filePath)
         {
-            bool success = false;
+            if (string.IsNullOrWhiteSpace(filePath) || filePath.Contains('\0')) return false;
+            var imported = ReadConfig(filePath, out _, 2 * 1024 * 1024);
+            if (imported == null) return false;
             lock (_fileLock)
             {
-                try
-                {
-                    if (File.Exists(filePath))
-                    {
-                        var info = new FileInfo(filePath);
-                        if (info.Length <= 0 || info.Length > 2 * 1024 * 1024) return false;
-
-                        string json = File.ReadAllText(filePath);
-                        if (string.IsNullOrWhiteSpace(json)) return false;
-                        var imported = JsonSerializer.Deserialize(json, NovaSonicsJsonContext.Default.NovaSonicsConfig);
-                        if (imported != null)
-                        {
-                            imported.ValidateAndSanitize();
-                            Config = imported;
-                            Save();
-                            success = true;
-                        }
-                    }
-                }
-                catch { }
+                if (_disposed || _settingsUnavailable) return false;
+                Config = imported;
+                Save();
             }
 
-            if (success)
-            {
-                try { ConfigImported?.Invoke(this, EventArgs.Empty); } catch { }
-            }
-            return success;
+            try { ConfigImported?.Invoke(this, EventArgs.Empty); }
+            catch (Exception ex) { App.LogCrash("ConfigService.ConfigImported", ex); }
+            return true;
         }
     }
 }

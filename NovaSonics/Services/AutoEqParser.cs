@@ -17,7 +17,7 @@ namespace NovaSonics.Services
         };
 
         [GeneratedRegex(
-            @"^\s*Filter(?:\s+\d+)?\s*:\s*(?<state>ON|OFF)\s+(?<type>PK|LS|LSC|HS|HSC)\s+Fc\s+(?<fc>[+-]?\d+(?:\.\d+)?)\s*Hz\s+Gain\s+(?<gain>[+-]?\d+(?:\.\d+)?)\s*dB(?:\s+Q\s+(?<q>[+-]?\d+(?:\.\d+)?))?",
+            @"^Filter(?:\s+\d+)?\s*:\s*(?:(?<off>OFF)\b.*|ON\s+(?<type>PK|LSC?|HSC?)\s+Fc\s+(?<fc>[+-]?\d+(?:\.\d+)?)\s*Hz\s+Gain\s+(?<gain>[+-]?\d+(?:\.\d+)?)\s*dB(?:\s+Q\s+(?<q>[+-]?\d+(?:\.\d+)?))?\s*(?:#.*)?)$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
         private static partial Regex ApoFilterRegex();
 
@@ -73,7 +73,8 @@ namespace NovaSonics.Services
             using var reader = new StringReader(content);
             string? line;
             var apoFilters = new List<ApoFilter>();
-            int totalFilterLines = 0;
+            bool hasDisabledFilter = false;
+            bool invalidFilter = false;
 
             while ((line = reader.ReadLine()) != null)
             {
@@ -86,44 +87,41 @@ namespace NovaSonics.Services
                     return TryParseGraphicEq(payload, out bands, out error);
                 }
 
+                if (!trimmed.StartsWith("Filter", StringComparison.OrdinalIgnoreCase)) continue;
                 var match = ApoFilterRegex().Match(trimmed);
-                if (match.Success)
+                if (!match.Success)
                 {
-                    totalFilterLines++;
-                    if (!match.Groups["state"].Value.Equals("ON", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    if (!double.TryParse(match.Groups["fc"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double fc) ||
-                        !double.TryParse(match.Groups["gain"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double gain))
-                    {
-                        continue;
-                    }
-
-                    if (!double.IsFinite(fc) || fc <= 0 || fc >= ReferenceSampleRateHz / 2.0 || !double.IsFinite(gain))
-                    {
-                        continue;
-                    }
-
-                    string type = match.Groups["type"].Value.ToUpperInvariant();
-                    double q = 0.7071067811865476;
-                    if (match.Groups["q"].Success)
-                    {
-                        if (!double.TryParse(match.Groups["q"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out q) ||
-                            !double.IsFinite(q) || q <= 0.01)
-                        {
-                            continue;
-                        }
-                    }
-                    else if (type == "PK")
-                    {
-                        // Peaking filter requires Q
-                        continue;
-                    }
-
-                    apoFilters.Add(new ApoFilter(type, fc, gain, q));
+                    // Export headers such as "Filter Settings file" and "Filters: 2"
+                    // are metadata. A malformed Filter: or Filter N: is still an error.
+                    var suffix = trimmed.AsSpan("Filter".Length).TrimStart();
+                    if (!suffix.IsEmpty && (suffix[0] == ':' || char.IsAsciiDigit(suffix[0]))) invalidFilter = true;
+                    continue;
                 }
+                if (match.Groups["off"].Success)
+                {
+                    hasDisabledFilter = true;
+                    continue;
+                }
+
+                string type = match.Groups["type"].Value.ToUpperInvariant();
+                double q = 0.7071067811865476;
+                if (!double.TryParse(match.Groups["fc"].Value, CultureInfo.InvariantCulture, out double fc) ||
+                    !double.TryParse(match.Groups["gain"].Value, CultureInfo.InvariantCulture, out double gain) ||
+                    !double.IsFinite(fc) || fc <= 0 || fc >= ReferenceSampleRateHz / 2.0 || !double.IsFinite(gain) ||
+                    (match.Groups["q"].Success
+                        ? !double.TryParse(match.Groups["q"].Value, CultureInfo.InvariantCulture, out q) || !double.IsFinite(q) || q <= 0.01
+                        : type == "PK"))
+                {
+                    invalidFilter = true;
+                    continue;
+                }
+                apoFilters.Add(new ApoFilter(type, fc, gain, q));
+            }
+
+            if (invalidFilter)
+            {
+                error = "Invalid or unsupported EqualizerAPO filter. Check the filter type, frequency, gain and Q.";
+                return false;
             }
 
             if (apoFilters.Count > 0)
@@ -132,10 +130,9 @@ namespace NovaSonics.Services
                 return true;
             }
 
-            if (totalFilterLines > 0)
+            if (hasDisabledFilter)
             {
                 // All declared filters were OFF -> flat curve
-                bands = new float[10];
                 return true;
             }
 
@@ -183,11 +180,9 @@ namespace NovaSonics.Services
                 return false;
             }
 
-            points.Sort((a, b) => a.Freq.CompareTo(b.Freq));
-
             // Collapse exact duplicate frequencies (last value wins)
             var deduped = new List<(double Freq, double Gain)>(points.Count);
-            foreach (var pt in points)
+            foreach (var pt in points.OrderBy(p => p.Freq))
             {
                 if (deduped.Count > 0 && Math.Abs(deduped[^1].Freq - pt.Freq) < 1e-6)
                 {

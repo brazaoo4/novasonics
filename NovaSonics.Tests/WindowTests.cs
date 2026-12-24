@@ -436,6 +436,7 @@ public sealed partial class ViewModelTests
         using var routing = new FakeRoutingService();
         var toast = new FakeNotificationService();
         var cfg = config.Config;
+        devices.CapturePreferences = cfg;
         cfg.LaunchAtStartup = true;
         cfg.MasterVolume = .72f;
         cfg.GameVolume = .85f;
@@ -1161,7 +1162,9 @@ public sealed partial class ViewModelTests
             Assert.False(devices.Capture.Task.IsCompleted);
             KeyPress(Children<ComboBox>(strips[4]).Single(c => c.Name == "Picker"), Key.Down);
             Assert.True(devices.Capture.Task.Wait(TimeSpan.FromSeconds(3)));
+            Assert.Equal("capture2", devices.Capture.Task.Result);
             Assert.Equal("capture2", cfg.MicDeviceId);
+            Assert.Equal("Mic array", cfg.MicDeviceName);
             Assert.True(cfg.UseSameDeviceOnAllChannels);
             devices.CaptureDevices.RemoveAt(0);
             devices.PublishDevices();

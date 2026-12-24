@@ -9,6 +9,7 @@ namespace NovaSonics.Services
         void RouteAppToDevice(string processName, string? targetDeviceIdOrName);
         void RouteAppsToDevice(IEnumerable<string> processNames, string? targetDeviceIdOrName);
         void ResetAppToDefault(string processName);
+        int ResetVersion { get; }
         void ClearAllPersistedEndpoints();
         Task FlushAsync();
     }

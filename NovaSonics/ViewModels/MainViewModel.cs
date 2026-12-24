@@ -99,13 +99,11 @@ namespace NovaSonics.ViewModels
             // Start device discovery and HID polling on background task so UI startup is sub-second
             System.Threading.Tasks.Task.Run(() =>
             {
-                try
-                {
-                    _deviceService.RefreshDevices();
-                    _headsetService.Start();
-                    _deviceService.EnforcePriorityDevice(_headsetService.Status.IsHeadsetOnline);
-                }
-                catch { }
+                // Seed the known Windows outputs before a potentially slow receiver read.
+                _deviceService.RefreshDevices();
+                try { _headsetService.Start(); }
+                catch (Exception ex) { App.LogCrash("Headset.Start", ex); }
+                _deviceService.EnforcePriorityDevice(_headsetService.Status.IsHeadsetOnline);
             });
         }
 
@@ -203,7 +201,6 @@ namespace NovaSonics.ViewModels
             App.Current?.Dispatcher?.BeginInvoke(() =>
             {
                 if (!EqualizerVM.IsSaving) EqualizerVM.ClearStatus();
-                DeviceManagerVM.RefreshLists();
             });
         }
 

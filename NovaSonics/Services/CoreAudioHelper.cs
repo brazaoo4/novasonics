@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Linq;
 using NAudio.CoreAudioApi;
 using NovaSonics.Models;
 
@@ -12,14 +11,17 @@ namespace NovaSonics.Services
     /// </summary>
     internal static class CoreAudioHelper
     {
+        public static MMDevice? GetDefaultRenderEndpoint(MMDeviceEnumerator enumerator) =>
+            enumerator.TryGetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia, out var device) ? device : null;
+
         public static MMDevice? GetDefaultCaptureEndpoint(MMDeviceEnumerator enumerator)
         {
-            foreach (var role in new[] { Role.Multimedia, Role.Console, Role.Communications })
+            ReadOnlySpan<Role> roles = [Role.Multimedia, Role.Console, Role.Communications];
+            foreach (var role in roles)
             {
                 try
                 {
-                    var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, role);
-                    if (dev != null) return dev;
+                    if (enumerator.TryGetDefaultAudioEndpoint(DataFlow.Capture, role, out var device)) return device;
                 }
                 catch { }
             }
@@ -28,58 +30,36 @@ namespace NovaSonics.Services
 
         public static void SyncDeviceCollection(ObservableCollection<AudioDeviceModel> target, IReadOnlyList<AudioDeviceModel> source)
         {
-            for (int i = target.Count - 1; i >= 0; i--)
+            // Preserve row references and selection. Unchanged lists need one
+            // identity comparison per row and no searches or temporary collections.
+            int i = 0;
+            for (int j = 0; j < source.Count; j++)
             {
-                var item = target[i];
-                if (!source.Any(s => IsSameDevice(s, item)))
+                var s = source[j];
+                if (i >= target.Count || !target[i].Equals(s))
                 {
-                    target.RemoveAt(i);
+                    int from = target.IndexOf(s);
+                    if (from < 0)
+                    {
+                        target.Insert(i++, s);
+                        continue;
+                    }
+                    if (from < i) continue; // repeated endpoint ID in this snapshot
+                    target.Move(from, i);
                 }
+                var existing = target[i++];
+                existing.Id = s.Id;
+                existing.Name = s.Name;
+                existing.Description = s.Description;
+                existing.IsDefault = s.IsDefault;
+                existing.IsOnline = s.IsOnline;
+                existing.IsExcluded = s.IsExcluded;
+                existing.PriorityOrder = s.PriorityOrder;
+                existing.IsNextDevice = s.IsNextDevice;
+                existing.CanRemove = s.CanRemove;
+                existing.AliasNames = s.AliasNames;
             }
-
-            for (int i = 0; i < source.Count; i++)
-            {
-                var s = source[i];
-                var existing = target.FirstOrDefault(t => IsSameDevice(t, s));
-
-                if (existing != null)
-                {
-                    existing.Id = s.Id;
-                    existing.Name = s.Name;
-                    existing.Description = s.Description;
-                    existing.IsDefault = s.IsDefault;
-                    existing.IsOnline = s.IsOnline;
-                    existing.IsExcluded = s.IsExcluded;
-                    existing.PriorityOrder = s.PriorityOrder;
-                    existing.IsNextDevice = s.IsNextDevice;
-                    existing.CanRemove = s.CanRemove;
-                    existing.AliasNames = s.AliasNames;
-
-                    int currentIdx = target.IndexOf(existing);
-                    if (currentIdx != i && i < target.Count)
-                    {
-                        target.Move(currentIdx, i);
-                    }
-                }
-                else
-                {
-                    if (i < target.Count)
-                    {
-                        target.Insert(i, s);
-                    }
-                    else
-                    {
-                        target.Add(s);
-                    }
-                }
-            }
-        }
-
-        public static bool IsSameDevice(AudioDeviceModel a, AudioDeviceModel b)
-        {
-            return (!string.IsNullOrEmpty(a.Id) && !string.IsNullOrEmpty(b.Id) &&
-                    string.Equals(a.Id, b.Id, StringComparison.OrdinalIgnoreCase)) ||
-                   string.Equals(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            while (target.Count > i) target.RemoveAt(target.Count - 1);
         }
 
         public static void UpdateNextDeviceBadge(IList<AudioDeviceModel> activePriority)

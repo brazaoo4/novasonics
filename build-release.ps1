@@ -11,7 +11,7 @@
 [CmdletBinding()]
 param(
     [string]$Configuration = "Release",
-    [string]$Runtime = "win-x64",
+    [ValidateSet('win-x64')][string]$Runtime = "win-x64",
     [switch]$SkipLocalUpdate
 )
 
@@ -40,45 +40,31 @@ if (-not $hasDotnet10 -and (Test-Path "$env:USERPROFILE\.dotnet\dotnet.exe")) {
 }
 
 try {
-    & $dotnetCmd --version | Out-Null
+    if (!(& $dotnetCmd --list-sdks | Where-Object { $_ -match '^10\.' })) { throw 'SDK missing' }
 } catch {
     throw "Could not locate .NET 10 SDK. Please install .NET 10 SDK or ensure it is in PATH."
 }
 
 # 2. Read Version Metadata
 $csprojPath = Join-Path $ScriptRoot "NovaSonics\NovaSonics.csproj"
-if (-not (Test-Path $csprojPath)) {
+if (-not (Test-Path -LiteralPath $csprojPath)) {
     throw "NovaSonics.csproj not found at: $csprojPath"
 }
 
-[xml]$csprojXml = Get-Content $csprojPath
+[xml]$csprojXml = Get-Content -LiteralPath $csprojPath -Raw
 $version = $csprojXml.Project.PropertyGroup.Version
-if ([string]::IsNullOrWhiteSpace($version)) {
-    $versionMatch = [regex]::Match((Get-Content $csprojPath -Raw), '<Version>(.*?)</Version>')
-    if ($versionMatch.Success) {
-        $version = $versionMatch.Groups[1].Value.Trim()
-    } else {
-        $version = "1.0.0"
-    }
+if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+    throw "Expected a numeric release version in $csprojPath."
 }
 
 Write-Host "[1/5] Target Version: v$version ($Configuration, $Runtime)" -ForegroundColor Green
 
-# 3. Terminate running instances before publish (unless skipping local update)
-if (-not $SkipLocalUpdate) {
-    Get-Process -Name NovaSonics -ErrorAction SilentlyContinue | ForEach-Object {
-        Write-Host "Terminating running NovaSonics process (PID: $($_.Id))..." -ForegroundColor Yellow
-        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-    }
-    Start-Sleep -Milliseconds 300
-}
-
-# 4. Clean & Prepare Directories
+# Clean & Prepare Directories
 $publishDir = Join-Path $ScriptRoot "publish\win-x64"
 $distDir = Join-Path $ScriptRoot "dist"
 
-if (Test-Path $publishDir) {
-    Remove-Item -Path $publishDir -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $publishDir) {
+    Remove-Item -LiteralPath $publishDir -Recurse -Force
 }
 New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
@@ -102,25 +88,24 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Clean any stray temp files
-Get-ChildItem -Path $publishDir -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $publishDir -Filter "*.pdb" -Recurse | Remove-Item -Force
 
 # Copy standalone portable update script into publish directory
 $cliUpdateScript = Join-Path $ScriptRoot "Scripts\update-portable.ps1"
-if (Test-Path $cliUpdateScript) {
-    Copy-Item -Path $cliUpdateScript -Destination (Join-Path $publishDir "update-portable.ps1") -Force
-}
+Copy-Item -LiteralPath $cliUpdateScript -Destination (Join-Path $publishDir "update-portable.ps1") -Force
 
 # 6. Package Portable ZIP Archive
 Write-Host "[3/5] Creating portable ZIP archive..." -ForegroundColor Green
 $zipFilename = "NovaSonics-v$version-Portable-$Runtime.zip"
 $zipPath = Join-Path $distDir $zipFilename
 
-if (Test-Path $zipPath) {
-    Remove-Item -Path $zipPath -Force
+if (Test-Path -LiteralPath $zipPath) {
+    Remove-Item -LiteralPath $zipPath -Force
 }
 
-Compress-Archive -Path "$publishDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
-$zipItem = Get-Item $zipPath
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::CreateFromDirectory($publishDir, $zipPath)
+$zipItem = Get-Item -LiteralPath $zipPath
 $zipSizeMb = [math]::Round($zipItem.Length / 1MB, 2)
 Write-Host "  -> Portable ZIP created: $zipFilename ($zipSizeMb MB)" -ForegroundColor Cyan
 
@@ -174,7 +159,7 @@ Write-Host "  Found Inno Setup at: $isccPath" -ForegroundColor Gray
 
 # 8. Compile Inno Setup Script
 $issScriptPath = Join-Path $ScriptRoot "installer\NovaSonics.iss"
-if (-not (Test-Path $issScriptPath)) {
+if (-not (Test-Path -LiteralPath $issScriptPath)) {
     throw "Installer script not found at: $issScriptPath"
 }
 
@@ -187,8 +172,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
 }
 
-if (Test-Path $setupPath) {
-    $setupItem = Get-Item $setupPath
+if (Test-Path -LiteralPath $setupPath) {
+    $setupItem = Get-Item -LiteralPath $setupPath
     $setupSizeMb = [math]::Round($setupItem.Length / 1MB, 2)
     Write-Host "  -> Installer created: $setupFilename ($setupSizeMb MB)" -ForegroundColor Cyan
 } else {
@@ -198,8 +183,8 @@ if (Test-Path $setupPath) {
 # 8b. Generate SHA256SUMS.txt manifest for verified in-app & CLI updates
 $checksumsPath = Join-Path $distDir "SHA256SUMS.txt"
 $checksumLines = @(
-    "$((Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant())  $setupFilename",
-    "$((Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant())  $zipFilename"
+    "$((Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant())  $setupFilename",
+    "$((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant())  $zipFilename"
 )
 [System.IO.File]::WriteAllLines($checksumsPath, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "  -> Checksums created: SHA256SUMS.txt" -ForegroundColor Cyan
@@ -209,6 +194,7 @@ if ($SkipLocalUpdate) {
     Write-Host "`n[5/5] Skipping local installation update (-SkipLocalUpdate is set)." -ForegroundColor Yellow
 } else {
     Write-Host "`n[5/5] Updating local installed version..." -ForegroundColor Green
+    . $cliUpdateScript
     $targetDirs = @(
         "C:\Program Files\NovaSonics",
         "$env:LOCALAPPDATA\Programs\NovaSonics"
@@ -216,23 +202,18 @@ if ($SkipLocalUpdate) {
 
     $updatedExePath = $null
     foreach ($targetDir in $targetDirs) {
-        if (Test-Path $targetDir) {
+        if (Test-Path -LiteralPath (Join-Path $targetDir 'NovaSonics.exe') -PathType Leaf) {
             try {
                 Write-Host "  Attempting direct update to: $targetDir" -ForegroundColor Cyan
-                Copy-Item -Path "$publishDir\*" -Destination $targetDir -Recurse -Force -ErrorAction Stop
-                $newNames = @{}
-                Get-ChildItem -Path $publishDir -File | ForEach-Object { $newNames[$_.Name.ToLowerInvariant()] = $true }
-                Get-ChildItem -Path $targetDir -File | Where-Object {
-                    ($_.Extension -eq '.dll' -or $_.Extension -eq '.pdb' -or $_.Name -ieq 'update.ps1') -and
-                    (-not $newNames.ContainsKey($_.Name.ToLowerInvariant()))
-                } | Remove-Item -Force -ErrorAction SilentlyContinue
+                Stop-NovaSonicsInstallation $targetDir
+                Copy-NovaSonicsPayload -Source $publishDir -Destination $targetDir
                 Write-Host "  -> Successfully updated local binaries in: $targetDir" -ForegroundColor Green
                 $candidateExe = Join-Path $targetDir "NovaSonics.exe"
                 if (Test-Path $candidateExe) {
                     $updatedExePath = $candidateExe
                 }
             } catch {
-                Write-Warning "  Direct update to $targetDir requires administrator elevation."
+                Write-Warning "  Direct update failed for ${targetDir}: $_"
             }
         }
     }
@@ -242,7 +223,7 @@ if ($SkipLocalUpdate) {
         Start-Process -FilePath $updatedExePath -WorkingDirectory (Split-Path $updatedExePath -Parent)
     } else {
         Write-Host "  Launching setup installer to apply updates locally..." -ForegroundColor Cyan
-        cmd.exe /c start "" $setupPath
+        Start-Process -FilePath $setupPath
     }
 }
 
@@ -250,7 +231,7 @@ Write-Host "`n=====================================================" -Foreground
 Write-Host "             BUILD COMPLETED SUCCESSFULLY!           " -ForegroundColor Green
 Write-Host "=====================================================" -ForegroundColor Green
 Write-Host "Artifacts in dist/:" -ForegroundColor Green
-Get-ChildItem -Path $distDir | ForEach-Object {
+Get-ChildItem -LiteralPath $distDir | ForEach-Object {
     $size = [math]::Round($_.Length / 1MB, 2)
     Write-Host "  $($_.Name) ($size MB)" -ForegroundColor White
 }

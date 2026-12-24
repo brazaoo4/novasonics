@@ -7,30 +7,17 @@
 [![Framework](https://img.shields.io/badge/.NET-10.0%20WPF-512BD4.svg)](https://dotnet.microsoft.com/)
 [![Interop](https://img.shields.io/badge/Audio%20Routing-100%25%20Native%20WinRT%20COM-00E5FF.svg)](docs/ARCHITECTURE.md)
 
-**NovaSonics** is a lightweight, high-performance, native Windows audio mixer, routing engine, and hardware controller designed specifically for the **SteelSeries Arctis Nova 7** wireless headset family.
-
-It completely replaces the bloated **SteelSeries GG / Sonar** software suite. NovaSonics runs as a silent, zero-overhead system tray daemon with **zero kernel virtual audio drivers**, **zero telemetry**, and **zero external executables**.
+**NovaSonics** is a Windows audio mixer and hardware controller for the **SteelSeries Arctis Nova 7** wireless headset family. It runs in the system tray and works independently of SteelSeries GG and Sonar.
 
 ---
 
 ## ⚡ Why NovaSonics?
 
-SteelSeries GG installs heavy background processes, multiple virtual audio cables, electron runtimes, and background telemetry services consuming hundreds of megabytes of RAM and noticeable CPU cycles.
+- **Direct audio control.** NovaSonics uses Windows Core Audio (WASAPI and WinRT) and communicates with the headset transceiver over USB HID. It installs no virtual audio drivers.
+- **Lower background activity.** Hiding the mixer pauses the 33 ms peak meters and slows periodic session checks from 1 second to 15 seconds. Headset events, audio notifications, device checks and scheduled updates continue in the tray.
+- **Local settings.** Audio controls work offline. Settings live in `%APPDATA%\NovaSonics`; the updater contacts GitHub for releases.
 
-NovaSonics communicates **directly with the headset transceiver via USB HID** and manages audio streams via **native Windows Core Audio (WASAPI & WinRT)**.
-
-### Performance & Resource Comparison
-
-| Metric | SteelSeries GG / Sonar | NovaSonics |
-| :--- | :--- | :--- |
-| **Idle Memory (RAM)** | ~350 MB – 800 MB (Multiple Electron + Node.js processes) | **~35 MB – 55 MB** (Single native process) |
-| **Idle CPU Usage** | 0.5% – 3.0% (Constant background telemetry) | **0.0%** (Timers fully suspended in tray) |
-| **Audio Drivers** | 4–6 Kernel Virtual Audio Drivers (VADs) | **0 Virtual Drivers** (Native Windows WASAPI) |
-| **Audio Latency** | Introduces virtual cable buffer latency (~10–30ms) | **0ms Added Latency** (Direct hardware path) |
-| **Per-App Routing** | Proprietary virtual cable rerouting | **Pure Native WinRT Interop** (`IAudioPolicyConfig`) |
-| **External Binaries** | Multiple `.exe` processes and helper services | **100% Pure C#** (Zero external `.exe` binaries) |
-| **Installation Size** | ~500 MB – 1 GB | **~2 MB** (Installer: ~1.5 MB, framework-dependent .NET 10) |
-| **Telemetry & Cloud** | Mandatory accounts, analytics, cloud syncing | **100% Offline & Open Source** (No analytics) |
+See the [application audit](docs/AUDIT_2026-12-24.md) for measured costs of common operations, test results and checks that still need hardware.
 
 ---
 
@@ -39,7 +26,7 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
 | 🎚️ Multi-Channel Volume Mixer | 🎛️ 10-Band Hardware DAC Parametric EQ |
 | :---: | :---: |
 | ![Volume Mixer](docs/screenshots/01_mixer.png) | ![Hardware Equalizer](docs/screenshots/03_equalizer.png) |
-| *Per-channel routing (GAME, MEDIA, CHAT, MIC), VU peak meters & ChatMix* | *Direct DSP programming across 4 profiles with gaming presets* |
+| *Per-channel playback, microphone controls, peak meters & ChatMix* | *Direct DSP programming across 4 profiles with gaming presets* |
 
 | 🔄 Device Priority & Auto-Switching | ⚙️ Hardware Settings & Telemetry |
 | :---: | :---: |
@@ -51,9 +38,10 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
 ## ✨ Features
 
 - **🎛️ Physical ChatMix Wheel Synchronization**:
-  Hardware interrupt-driven (`MI_03` / `Col02`) ChatMix tracking. Turning the physical dial on the headset instantly attenuates Game vs. Chat audio non-destructively in Windows.
-- **⚡ 100% Pure Native WinRT Audio Routing**:
-  Per-channel routing (`GAME`, `MEDIA`, `CHAT`, `MIC`) implemented via native C# COM/WinRT interop (`Windows.Media.Internal.AudioPolicyConfig` / `IAudioPolicyConfigFactory`). Zero external binaries, sub-millisecond execution (<1ms).
+  Turning the physical dial attenuates Game and Media together or Chat independently. The stored fader levels stay the same.
+- **⚡ Windows audio routing**:
+  Assign playback apps to Master, Game, Media or Chat. The Mic strip controls the Windows capture device. **Link channels resets Windows per-app output choices**, including choices made outside NovaSonics. This happens when you link channels, when NovaSonics first detects the default output while linked and when that output changes.
+  In split mode, a temporarily unavailable output falls back to Master without losing its saved route. When NovaSonics actually switches Master, including during automatic fallback, empty routes, unavailable routes and channels following the previous Master move to the new output. Other active routes stay put.
 - **🎚️ 10-Band Hardware DAC Parametric EQ, Named Presets & AutoEQ Import**:
   Directly programmes the headset DSP's onboard digital-to-analog converter with persisted 2.4 GHz profile slots (`Game`, `Media`, `Voice`, `Custom`), Gen 2 hardware **Bluetooth** (`0x01`) and **Mic** (`0x02`) EQ banks, user-saved named custom presets, one-step EQ Undo, and direct **AutoEQ `.txt`** import (`GraphicEQ:` & EqualizerAPO `PK`/`LS`/`HS` filters). Settings persist in headset hardware even when plugged into a PlayStation, Nintendo Switch, or phone.
 - **🎙️ Live Physical Mic Mute Sync & Read-Only Bluetooth Telemetry**:
@@ -61,15 +49,16 @@ NovaSonics communicates **directly with the headset transceiver via USB HID** an
 - **🛡️ EEPROM Flash Wear Protection**:
   Slider adjustments coalesce per target (60ms latest-value-wins) and execute in volatile RAM with firmware-compliant `35ms` command spacing. An intelligent 2.5-second debounce timer commits to EEPROM (`0x09`) only when adjustments settle, protecting headset flash memory from premature wear.
 - **🔄 Intelligent Endpoint Auto-Switching, Per-Device Volume Memory & Durable Routing**:
-  In **Devices**, use **Switch** to change outputs while keeping your priority order. Drag an output to change its rank, or use **… → Make default and move to top**. Set headset fallback under **Switching rules** and per-device volume memory in **Settings → Windows**. NovaSonics matches saved device names to restore channel routes when Windows changes an endpoint ID.
+  In **Devices**, use **Switch** to change outputs while keeping your priority order. Drag an output to change its rank, or use **… → Make default and move to top**. Set headset fallback under **Switching rules** and per-device volume memory in **Settings → Windows**. If Windows changes a device ID, NovaSonics restores the route when a single available device matches the saved name or alias.
+  Turning off **Auto-switch** disables automatic output priority changes. Changing the output in Windows still pairs the headset or desktop microphone.
 - **📋 Rich System Tray Quick Menu**:
-  On-demand tray menu populated from cached state with live headset & output status, **Output Device**, **Input Mic**, and **EQ Profile** (including saved custom presets) submenus, plus checkable **Mute Master** and **Mute Mic** toggles—all at 0.0% idle CPU.
+  The tray menu uses cached headset and output status. Choose **Output Device**, **Input Mic**, **EQ Profile** (including named presets), **Mute Master** or **Mute Mic**.
 - **🧹 Volume Mixer Cache Purge**:
-  One-click cleanup of Windows Volume Mixer ghost sliders, legacy Sonar keys, and persisted per-app routing (`HKCU\...\PropertyStore` + `ClearAllPersistedApplicationEndpoints`).
+  **Clean Windows mixer…** resets Windows per-app routing and removes matching legacy Sonar entries and entries for missing Discord versions. Use it only when you want to reset those routes.
 - **🔋 Live Dynamic Battery Tray Icon**:
   Pixel-perfect GDI battery gauge rendered live in the system tray with distinct charging colors and configurable Windows toast notifications (default `30%`, range `10%–50%`).
 - **🔄 Periodic & One-Click Verified In-App Updates**:
-  Built-in GitHub Release updater that checks automatically on startup and every 8 hours (with offline boot retry, sleep/wake-aware checks, and ETag `304` caching), surfacing updates via a dismissible in-app banner, Settings & section badges, release notes preview, a top-right amber system tray icon badge, bold tray menu actions (`Update Available` / `Check for Updates`), clickable update toasts, SHA-256 (`SHA256SUMS.txt`) verification for both Installed (Inno Setup) and Portable (ZIP) editions, automatic obsolete-file cleanup, and a standalone `update-portable.ps1` CLI script.
+  NovaSonics checks GitHub at startup and every 8 hours. Review release notes and update from **Settings → Backup & updates**. Both editions check the downloaded package against the release's `SHA256SUMS.txt`. Portable updates stage files before exit, attempt rollback on a replacement failure and only prune known retired libraries listed in the previous installation's dependency manifest. Cleanup of the old `update.ps1` requires an exact match to the original script.
 - **⌨️ Customizable Global Hotkeys & Switch Feedback** *(rebindable in Settings with duplicate prevention, live per-action conflict detection & optional toast feedback)*:
   - `Ctrl + Alt + Up`: Switch to Previous Playback Device
   - `Ctrl + Alt + Down`: Switch to Next Playback Device
@@ -105,20 +94,22 @@ NovaSonics supports all variants of the SteelSeries Arctis Nova 7 wireless heads
 
 ## 🚀 Installation
 
+Both editions require the [.NET 10 Desktop Runtime for Windows x64](https://dotnet.microsoft.com/download/dotnet/10.0). Both use `%APPDATA%\NovaSonics\config.json`. If the file is damaged, NovaSonics checks for a pending save and then `config.bak.json`. If settings are locked, close the program holding them and restart NovaSonics.
+
 ### Option 1: Inno Setup Installer (Recommended)
-1. Download the latest installer `NovaSonics-Setup-v2.2.1.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
+1. Download the latest installer `NovaSonics-Setup-v2.3.0.exe` from the [Releases](https://github.com/brazaoo4/novasonics/releases) page.
 2. Run the setup wizard.
    - Choose whether to create a desktop shortcut.
    - Choose whether to launch automatically with Windows (minimized to system tray).
 3. NovaSonics will launch and immediately link with your Nova 7 transceiver.
 
 > [!NOTE]
-> **Windows SmartScreen Note**: Because NovaSonics is a freshly built community open-source application without an expensive commercial EV code-signing certificate, Windows SmartScreen may display an alert. Click **"More info"** and then **"Run anyway"**. You can inspect 100% of the source code in this repository.
+> Windows SmartScreen may flag an unsigned download. Use the project's GitHub Releases page and compare `Get-FileHash` output for the downloaded file with that release's `SHA256SUMS.txt`.
 
 ### Option 2: Portable Archive (.zip)
-1. Download `NovaSonics-v2.2.1-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
+1. Download `NovaSonics-v2.3.0-Portable-win-x64.zip` from [Releases](https://github.com/brazaoo4/novasonics/releases).
 2. Extract the archive into any folder (e.g. `C:\Tools\NovaSonics`).
-3. Run `NovaSonics.exe`. Settings are saved to `%APPDATA%\NovaSonics\config.json`.
+3. Run `NovaSonics.exe`. Use the in-app updater or exit NovaSonics from the tray and run `.\update-portable.ps1` from the extracted directory.
 
 ---
 
@@ -149,8 +140,12 @@ dotnet run --project NovaSonics/NovaSonics.csproj
 To build both the standalone portable ZIP and Inno Setup installer executable:
 
 ```powershell
-# Run automated release pipeline
-./build-release.ps1
+# Test the updater without contacting GitHub or changing the installed app
+./NovaSonics.Tests/PortableUpdate.Tests.ps1
+
+# Build and verify both artifacts without updating the local installation
+./build-release.ps1 -SkipLocalUpdate
+./NovaSonics.Tests/Release.Tests.ps1
 ```
 
 The script will:
@@ -158,6 +153,10 @@ The script will:
 2. Publish optimized win-x64 binaries into `publish/win-x64`.
 3. Package `dist/NovaSonics-v{Version}-Portable-win-x64.zip`.
 4. Locate or install Inno Setup 6 (via `winget`) and generate `dist/NovaSonics-Setup-v{Version}.exe`.
+5. Write `dist/SHA256SUMS.txt` for both artifacts. The verification script checks the assembly version, checksums and every portable file against the publish directory.
+
+> [!IMPORTANT]
+> The build recreates `publish/win-x64`. Omitting `-SkipLocalUpdate` also attempts to stop and update local copies in the standard installation folders or launch Setup.
 
 ---
 
@@ -167,7 +166,8 @@ Detailed deep-dive architectural specifications, reverse-engineered USB HID prot
 
 - [**Technical Architecture & Data Flow**](docs/ARCHITECTURE.md): Complete component breakdown, WinRT COM vtable layouts, and threading model.
 - [**Production Hardening Plan**](docs/HARDENING_PLAN.md): Fault-tolerance, single-instance mutexes, atomic file persistence, and sleep/wake recovery.
-- [**Bug & Reliability Audit**](docs/BUG_AUDIT.md): Comprehensive analysis of edge cases and fixes applied across the audio engine.
+- [**Application audit, December 2026**](docs/AUDIT_2026-12-24.md): Findings, measurements, automated checks and remaining integration risks.
+- [**Earlier bug audit**](docs/BUG_AUDIT.md): Historical findings and fixes.
 
 ---
 

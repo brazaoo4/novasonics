@@ -144,6 +144,83 @@ public sealed partial class ViewModelTests
     }
 
     [Fact]
+    public void LinkedMixer_ClearsPinsOncePerLiveMasterAndIgnoresUnchangedRefreshes()
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var routing = new FakeRoutingService();
+        using var audio = new FakeAudioMixerService();
+        var vm = new MixerViewModel(audio, devices, config, routing);
+        Assert.True(config.Config.UseSameDeviceOnAllChannels);
+        Assert.Equal(1, routing.ClearAllCount);
+        vm.RebindSelectedDevices();
+        vm.ReloadFromConfig();
+        Assert.Equal(1, routing.ClearAllCount);
+        devices.PublishDefault(devices.PlaybackDevices[1]);
+        vm.RebindSelectedDevices();
+        Assert.Same(devices.PlaybackDevices[1], vm.SelectedGameDevice);
+        Assert.Equal(2, routing.ClearAllCount);
+        vm.RebindSelectedDevices();
+        Assert.Equal(2, routing.ClearAllCount);
+        Assert.Empty(devices.SwitchedDeviceIds);
+    }
+
+    [Fact]
+    public async Task AssigningAnAppWhileLinkedClearsOnlyItsPinAndIgnoresOldSplitIds()
+    {
+        using var config = new FakeConfigService();
+        var calls = new List<(string Name, string? Device)>();
+        int resets = 0;
+        using var routing = new AudioRoutingService((name, id) => calls.Add((name, id)), () => resets++);
+        using var audio = new WasapiSessionMixer(config, routing); // No live endpoint binding.
+        var app = new AppSessionModel { ProcessName = "chat.client" };
+        config.Config.ChatDeviceId = "{0.0.0.test}";
+        config.Config.UseSameDeviceOnAllChannels = false;
+        audio.SetAppChannel(app, AppChannel.Chat);
+        config.Config.UseSameDeviceOnAllChannels = true;
+        audio.SetAppChannel(app, AppChannel.Chat);
+        await routing.FlushAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal([("chat.client", "{0.0.0.test}"), ("chat.client", (string?)null)], calls);
+        Assert.Equal(0, resets);
+        Assert.Equal("chat", config.Config.AppChannelAssignments[app.ProcessName]);
+    }
+
+    [Fact]
+    public void LinkedMixer_DoesNotClearForAnUnconfirmedPickerFallback()
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var routing = new FakeRoutingService();
+        using var audio = new FakeAudioMixerService();
+        devices.PlaybackDevices[0].IsDefault = false;
+        devices.CurrentDefaultDevice = null;
+        var vm = new MixerViewModel(audio, devices, config, routing);
+        Assert.Equal(0, routing.ClearAllCount);
+        devices.PublishDefault(devices.PlaybackDevices[0]);
+        vm.RebindSelectedDevices();
+        Assert.Equal(1, routing.ClearAllCount);
+    }
+
+    [Fact]
+    public void ConfirmedFallback_MigratesOfflineAndPreviousRoutesWithoutRelinking()
+    {
+        var cfg = new NovaSonicsConfig
+        {
+            UseSameDeviceOnAllChannels = false,
+            MasterDeviceId = "headset", GameDeviceId = "headset",
+            MediaDeviceId = "monitor", MediaDeviceName = "Display audio"
+        };
+        var online = new HashSet<string> { "speakers" };
+        DeviceSwitchService.ApplyPlaybackSwitch(cfg, "speakers", online, "Desktop");
+        Assert.Equal("speakers", cfg.MasterDeviceId);
+        Assert.Equal("speakers", cfg.GameDeviceId);
+        Assert.Equal("speakers", cfg.ChatDeviceId);
+        Assert.Equal("speakers", cfg.MediaDeviceId);
+        Assert.Equal("Desktop", cfg.MediaDeviceName);
+        Assert.False(cfg.UseSameDeviceOnAllChannels);
+    }
+
+    [Fact]
     public void ImportedRoutes_UseLiveMasterAndOnlyClearWhenRejoining()
     {
         using var config = new FakeConfigService();
@@ -218,6 +295,46 @@ public sealed partial class ViewModelTests
     {
         public string Path { get; } = Directory.CreateTempSubdirectory("NovaSonics-").FullName;
         public void Dispose() => Directory.Delete(Path, true);
+    }
+
+    [Fact]
+    public void SessionLevels_ChannelAndMasterMutePreserveTheUnderlyingFaders()
+    {
+        using var config = new FakeConfigService();
+        using var mixer = new WasapiSessionMixer(config) { GameVolume = .8f, MediaVolume = .6f, ChatVolume = .4f };
+        mixer.MediaMuted = true;
+        var first = mixer.GetSessionLevels();
+        Assert.Equal((0f, true), first.For(AppChannel.Media));
+        Assert.Equal((.8f, false), first.For(AppChannel.Game));
+        mixer.MediaMuted = false;
+        mixer.MasterMuted = true;
+        var muted = mixer.GetSessionLevels();
+        Assert.Equal((.6f, true), muted.For(AppChannel.Media));
+        Assert.Equal((.4f, true), muted.For(AppChannel.Chat));
+        Assert.Equal((1f, true), muted.For(AppChannel.Master));
+        mixer.MasterMuted = false;
+        Assert.Equal((.6f, false), mixer.GetSessionLevels().For(AppChannel.Media));
+    }
+
+    [Theory]
+    [InlineData(-1f, .8f, .6f, 0f)]
+    [InlineData(-.5f, .8f, .6f, .2f)]
+    [InlineData(0f, .8f, .6f, .4f)]
+    [InlineData(.5f, .4f, .3f, .4f)]
+    [InlineData(1f, 0f, 0f, .4f)]
+    public void SessionLevels_ChatMixAttenuatesOnlyOneSide(float balance, float game, float media, float chat)
+    {
+        using var config = new FakeConfigService();
+        using var mixer = new WasapiSessionMixer(config)
+        {
+            MasterVolume = .3f, GameVolume = .8f, MediaVolume = .6f, ChatVolume = .4f, ChatMixBalance = balance
+        };
+        var levels = mixer.GetSessionLevels();
+        Assert.Equal((game, false), levels.For(AppChannel.Game));
+        Assert.Equal((media, false), levels.For(AppChannel.Media));
+        Assert.Equal((chat, false), levels.For(AppChannel.Chat));
+        Assert.Equal((1f, false), levels.For(AppChannel.Master));
+        Assert.Equal((.8f, .6f, .4f), (mixer.GameVolume, mixer.MediaVolume, mixer.ChatVolume));
     }
 
     [Fact]
@@ -314,6 +431,76 @@ public sealed partial class ViewModelTests
         await vm.ApplyToHeadsetAsync();
         Assert.Contains("failed", vm.StatusMessage);
         Assert.False(vm.IsSaving);
+    }
+
+    [Fact]
+    public void Equalizer_RenamingPresetCasingKeepsOtherTargetsAndProfilesLinked()
+    {
+        using var config = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        headset.Status.IsGen2PeqSupported = true;
+        var eq = new EqualizerViewModel(headset, config, new FakeNotificationService());
+        eq.Bands[0].GainDb = -4;
+        Assert.True(eq.SaveCustomPreset("Night", out _));
+        eq.SelectTarget("Bluetooth");
+        eq.SelectedPreset = "Night";
+        eq.SelectProfile("Media");
+        Assert.True(eq.SaveCustomPreset("NIGHT", out _));
+        eq.SelectProfile("Game");
+        Assert.Equal("NIGHT", eq.SelectedPreset);
+        eq.SelectTarget("Bluetooth");
+        Assert.Equal("NIGHT", eq.SelectedPreset);
+    }
+
+    [Fact]
+    public async Task Equalizer_FailedWriteDoesNotCommitOrReportSuccess()
+    {
+        using var config = new FakeConfigService();
+        using var headset = new FakeHeadsetService { EqWriteResult = false };
+        headset.Status.IsHeadsetOnline = true;
+        var eq = new EqualizerViewModel(headset, config, new FakeNotificationService());
+        await eq.ApplyToHeadsetAsync();
+
+        Assert.False(eq.IsCommitted);
+        Assert.Contains("failed", eq.StatusMessage);
+        Assert.Equal(0, headset.CommitCalls);
+    }
+
+    [Fact]
+    public async Task Equalizer_TargetChangeInvalidatesPendingCommitAndLoadsIndependentCustomSlot()
+    {
+        using var config = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        headset.Status.IsHeadsetOnline = headset.Status.IsGen2PeqSupported = true;
+        var eq = new EqualizerViewModel(headset, config, new FakeNotificationService());
+        eq.Bands[0].GainDb = -4;
+        headset.PendingCommit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var save = eq.ApplyToHeadsetAsync();
+        eq.SelectTarget("Bluetooth");
+        headset.PendingCommit.SetResult(true);
+        await save;
+        Assert.False(eq.IsCommitted);
+        Assert.False(eq.HasStatusMessage);
+        eq.Bands[0].GainDb = 7;
+        eq.SelectProfile("Custom");
+        Assert.All(eq.Bands, b => Assert.Equal(0, b.GainDb));
+        eq.SelectProfile("Game");
+        Assert.Equal(-4, eq.Bands[0].GainDb);
+    }
+
+    [Fact]
+    public void Equalizer_ImportOnBluetoothPreservesImportedWirelessProfile()
+    {
+        using var config = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        headset.Status.IsGen2PeqSupported = true;
+        var eq = new EqualizerViewModel(headset, config, new FakeNotificationService());
+        eq.SelectTarget("Bluetooth");
+        config.Config.SelectedEqualizerProfile = "Voice";
+        eq.ReloadFromConfig();
+        eq.SelectTarget("2.4 GHz");
+        Assert.Equal("Voice", eq.SelectedProfile);
+        Assert.Equal("Voice Clarity", eq.SelectedPreset);
     }
 
     [Fact]
@@ -494,6 +681,25 @@ public sealed partial class ViewModelTests
     }
 
     [Fact]
+    public async Task CaptureSwitchFailure_PreservesSavedDesktopMicWhileHeadsetIsActive()
+    {
+        using var cfg = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routing = new FakeRoutingService();
+        cfg.Config.MicDeviceId = "desktop";
+        cfg.Config.MicDeviceName = "Desktop mic";
+        devices.CurrentDefaultCaptureDevice = devices.CaptureDevices[0];
+        devices.CaptureSwitchResult = false;
+        var vm = new MixerViewModel(audio, devices, cfg, routing);
+
+        vm.SelectedMicDevice = devices.CaptureDevices[1];
+        await devices.Refreshed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("desktop", cfg.Config.MicDeviceId);
+        Assert.Equal("Desktop mic", cfg.Config.MicDeviceName);
+    }
+
+    [Fact]
     public async Task CaptureSwitchFailure_RevertsConfigAndRefreshes()
     {
         using var cfg = new FakeConfigService();
@@ -603,6 +809,80 @@ public sealed partial class ViewModelTests
         cfg.RememberVolumePerDevice = false;
         await vm.SwitchMasterDeviceAsync(speakers);
         Assert.Equal(0.75f, vm.MasterVolume, 3);
+    }
+
+    [Fact]
+    public async Task Mixer_TrayTransitionsAndRecallDoNotWaitForBusySessionWorker()
+    {
+        using var config = new FakeConfigService();
+        using var routing = new FakeRoutingService();
+        using var audio = new WasapiSessionMixer(config, routing); // no COM endpoints
+        config.Config.UseSameDeviceOnAllChannels = false;
+        config.Config.MasterDeviceId = "desktop";
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        routing.BeforeRoute = () =>
+        {
+            entered.TrySetResult();
+            release.Task.Wait(TimeSpan.FromSeconds(10));
+        };
+        var worker = Task.Run(() => audio.SetAppChannel(new AppSessionModel { ProcessName = "game" }, AppChannel.Master));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Run(() =>
+            {
+                audio.SetActive(false);
+                audio.RestoreMasterVolume("desktop", .4f);
+                audio.SetActive(true);
+            }).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(worker.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await worker;
+        }
+    }
+
+    [Fact]
+    public void Rebind_VolumeRecallLeavesThePreviouslyBoundEndpointUntouched()
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new WasapiSessionMixer(config); // No COM device is bound yet.
+        using var routes = new FakeRoutingService();
+        config.Config.MasterVolume = .8f;
+        config.Config.SetRememberedDeviceVolume("Speakers", .25f);
+        var vm = new MixerViewModel(audio, devices, config, routes);
+        devices.PublishDefault(devices.PlaybackDevices[1]);
+        vm.RebindSelectedDevices();
+        Assert.Equal(.25f, vm.MasterVolume);
+        Assert.Equal(.8f, audio.MasterVolume);
+    }
+
+    [Fact]
+    public void Rebind_TemporaryFallbackDoesNotRenameOrReplaceUnavailableRoutes()
+    {
+        using var config = new FakeConfigService();
+        using var devices = Outputs();
+        using var audio = new FakeAudioMixerService();
+        using var routes = new FakeRoutingService();
+        var cfg = config.Config;
+        cfg.UseSameDeviceOnAllChannels = false;
+        cfg.GameDeviceId = "disconnected-output";
+        cfg.MicDeviceId = "disconnected-mic";
+        cfg.MediaDeviceId = "Speakers";
+        var vm = new MixerViewModel(audio, devices, config, routes);
+
+        Assert.Same(vm.SelectedMasterDevice, vm.SelectedGameDevice);
+        Assert.Same(devices.CaptureDevices[0], vm.SelectedMicDevice);
+        Assert.Equal("Speakers", cfg.MediaDeviceName);
+        vm.RebindSelectedDevices();
+        Assert.Equal("disconnected-output", cfg.GameDeviceId);
+        Assert.Null(cfg.GameDeviceName);
+        Assert.Equal("disconnected-mic", cfg.MicDeviceId);
+        Assert.Null(cfg.MicDeviceName);
     }
 
     [Fact]

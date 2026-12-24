@@ -9,9 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>NovaSonics</RootNamespace>
     <AssemblyName>NovaSonics</AssemblyName>
-    <Version>2.2.1</Version>
-    <AssemblyVersion>2.2.1.0</AssemblyVersion>
-    <FileVersion>2.2.1.0</FileVersion>
+    <Version>2.3.0</Version>
     <Product>NovaSonics</Product>
     <Description>Lightweight native Windows audio mixer and hardware controller for SteelSeries Arctis Nova 7</Description>
     <Copyright>Copyright © 2026</Copyright>
@@ -43,6 +41,8 @@
     </None>
     <Resource Include="Resources\app.ico" />
     <Resource Include="Resources\headset.png" />
+    <EmbeddedResource Include="..\Scripts\update-portable.ps1" LogicalName="NovaSonics.update-portable.ps1" />
+    <EmbeddedResource Include="..\Scripts\apply-update.ps1" LogicalName="NovaSonics.apply-update.ps1" />
   </ItemGroup>
 
 </Project>

@@ -49,7 +49,7 @@ public sealed partial class ViewModelTests
 
         public void RaiseConfigImported() => ConfigImported?.Invoke(this, EventArgs.Empty);
         public void Load() { }
-        public void Save() => SaveCount++;
+        public void Save(bool mixerChange = false) => SaveCount++;
         public void SaveImmediate() => SaveCount++;
         public bool ExportConfig(string filePath) => true;
         public bool ImportConfig(string filePath) => true;
@@ -66,6 +66,7 @@ public sealed partial class ViewModelTests
         public int CommitCalls { get; private set; }
         public int MicResetCalls { get; private set; }
         public bool CommitResult { get; set; } = true;
+        public bool EqWriteResult { get; set; } = true;
         public TaskCompletionSource<bool>? PendingCommit { get; set; }
         public List<(string Setting, int Value)> Writes { get; } = new();
 
@@ -78,7 +79,8 @@ public sealed partial class ViewModelTests
 
         public void RaiseSettingsSynced() => SettingsSyncedFromDevice?.Invoke(this, EventArgs.Empty);
 
-        public void Start() { }
+        public Action? OnStart { get; set; }
+        public void Start() => OnStart?.Invoke();
         public void Stop() { }
         public int TopologyChanges { get; private set; }
         public void NotifyDeviceTopologyChanged() => TopologyChanges++;
@@ -98,12 +100,12 @@ public sealed partial class ViewModelTests
         }
         public Task SetVolumeLimiterAsync(bool enabled) => Record("limiter", enabled ? 1 : 0);
 
-        public Task SetEqualizerBandsAsync(float[] bands, EqualizerTarget target = EqualizerTarget.Wireless24G)
+        public Task<bool> SetEqualizerBandsAsync(float[] bands, EqualizerTarget target = EqualizerTarget.Wireless24G)
         {
             LastEqBands = bands.ToArray();
             LastEqTarget = target;
             EqWrites.Add((target, bands.ToArray()));
-            return Task.CompletedTask;
+            return Task.FromResult(EqWriteResult);
         }
 
         public Task<bool> CommitToFlashAsync()
@@ -154,10 +156,16 @@ public sealed partial class ViewModelTests
     private sealed class FakeRoutingService : IAudioRoutingService
     {
         public int ClearAllCount { get; private set; }
+        public int ResetVersion => ClearAllCount;
         public int FlushCount { get; private set; }
 
         public List<(string Process, string? Device)> Routes { get; } = new();
-        public void RouteAppToDevice(string processName, string? targetDeviceIdOrName) => Routes.Add((processName, targetDeviceIdOrName));
+        public Action? BeforeRoute { get; set; }
+        public void RouteAppToDevice(string processName, string? targetDeviceIdOrName)
+        {
+            BeforeRoute?.Invoke();
+            Routes.Add((processName, targetDeviceIdOrName));
+        }
         public void RouteAppsToDevice(IEnumerable<string> processNames, string? targetDeviceIdOrName)
         {
             foreach (var name in processNames) RouteAppToDevice(name, targetDeviceIdOrName);
@@ -187,6 +195,7 @@ public sealed partial class ViewModelTests
         public TaskCompletionSource<bool> Refreshed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool SwitchResult { get; set; } = true;
         public bool CaptureSwitchResult { get; set; } = true;
+        public NovaSonicsConfig? CapturePreferences { get; set; }
         public int Purges { get; private set; }
         public Action<string>? OnSwitch { get; set; }
 
@@ -217,6 +226,8 @@ public sealed partial class ViewModelTests
         }
         public bool SwitchCaptureDevice(string deviceId)
         {
+            if (CaptureSwitchResult && CapturePreferences != null)
+                DeviceSwitchService.RememberCaptureDevice(CapturePreferences, deviceId, CaptureDevices.Single(d => d.Id == deviceId).Name);
             Capture.TrySetResult(deviceId);
             return CaptureSwitchResult;
         }
@@ -272,7 +283,7 @@ public sealed partial class ViewModelTests
         public void Initialize() { }
         public void RefreshSessions() => SessionsRefreshed?.Invoke(this, EventArgs.Empty);
         public void SetAppChannel(AppSessionModel app, AppChannel channel) => app.Channel = channel;
-        public void RebindEndpoint(string? targetDeviceId = null, bool force = false) { }
+        public void RestoreMasterVolume(string deviceId, float volume) => MasterVolume = volume;
         public void SetActive(bool isActive) => SetActiveCalls.Add(isActive);
         public void Dispose() { }
     }
@@ -531,6 +542,26 @@ public sealed partial class ViewModelTests
         headset.RaiseSettingsSynced();
         Assert.Equal(6, vm.HardwareMicVolume);
         Assert.Equal(6, headset.LastMicVolumeLevel);
+    }
+
+    [Fact]
+    public async Task TrayStartup_DiscoversWindowsOutputsBeforeWaitingForHid()
+    {
+        using var cfg = new FakeConfigService();
+        using var headset = new FakeHeadsetService();
+        using var mixer = new FakeAudioMixerService();
+        using var devices = Outputs();
+        using var routing = new FakeRoutingService();
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        headset.OnStart = () => started.TrySetResult(devices.Refreshed.Task.IsCompleted);
+        var vm = new MainViewModel(headset, mixer, devices, cfg, new FakeNotificationService(), routing, new FakeUpdateService());
+        using var hardware = vm.HardwareVM;
+        vm.SetUiActive(false);
+        vm.StartServices();
+        Assert.True(await started.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Empty(headset.Writes);
+        Assert.Empty(headset.EqWrites);
+        Assert.Equal(0, headset.CommitCalls);
     }
 
     [Fact]

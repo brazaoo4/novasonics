@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -11,37 +10,56 @@ namespace NovaSonics.Services
 {
     public class AudioRoutingService : IAudioRoutingService
     {
-        private readonly ConcurrentQueue<Action> _workQueue = new();
-        private int _isDraining;
+        private readonly Lock _queueLock = new();
+        private readonly Queue<(Action? Work, TaskCompletionSource? Barrier)> _workQueue = new();
+        private readonly Action<string, string?> _setEndpoint;
+        private readonly Action _clearEndpoints;
+        private int _resetVersion;
+        public int ResetVersion => Volatile.Read(ref _resetVersion);
+        private bool _isDraining;
         private volatile bool _disposed;
 
-        private void EnqueueWork(Action work)
+        public AudioRoutingService() : this(static (name, id) =>
+            AudioPolicyConfigInterop.SetEndpointForProcessName(name, id, DataFlow.Render)) { }
+
+        internal AudioRoutingService(Action<string, string?> setEndpoint, Action? clearEndpoints = null)
         {
-            if (_disposed) return;
-            _workQueue.Enqueue(work);
-            if (Interlocked.CompareExchange(ref _isDraining, 1, 0) == 0)
+            _setEndpoint = setEndpoint;
+            _clearEndpoints = clearEndpoints ?? (() => AudioPolicyConfigInterop.ClearAllPersistedEndpoints());
+        }
+
+        private void EnqueueWork(Action? work, TaskCompletionSource? barrier = null)
+        {
+            lock (_queueLock)
             {
+                if (_disposed)
+                {
+                    barrier?.TrySetResult();
+                    return;
+                }
+                _workQueue.Enqueue((work, barrier));
+                if (_isDraining) return;
+                _isDraining = true;
                 Task.Run(DrainQueueLoop);
             }
         }
 
         private void DrainQueueLoop()
         {
-            try
+            while (true)
             {
-                while (!_disposed && _workQueue.TryDequeue(out var work))
+                (Action? Work, TaskCompletionSource? Barrier) item;
+                lock (_queueLock)
                 {
-                    try { work(); } catch { }
+                    if (!_workQueue.TryDequeue(out item))
+                    {
+                        _isDraining = false;
+                        return;
+                    }
                 }
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _isDraining, 0);
-                if (!_disposed && !_workQueue.IsEmpty &&
-                    Interlocked.CompareExchange(ref _isDraining, 1, 0) == 0)
-                {
-                    Task.Run(DrainQueueLoop);
-                }
+                try { item.Work?.Invoke(); }
+                catch (Exception ex) { App.LogCrash("AudioRoutingService", ex); }
+                finally { item.Barrier?.TrySetResult(); }
             }
         }
 
@@ -111,7 +129,7 @@ namespace NovaSonics.Services
             {
                 if (TryResolveTargetDeviceId(targetDeviceIdOrName, out string? targetDeviceId))
                 {
-                    AudioPolicyConfigInterop.SetEndpointForProcessName(cleanProc, targetDeviceId, DataFlow.Render);
+                    _setEndpoint(cleanProc, targetDeviceId);
                 }
             });
         }
@@ -133,7 +151,7 @@ namespace NovaSonics.Services
                 {
                     foreach (var p in distinctProcs)
                     {
-                        AudioPolicyConfigInterop.SetEndpointForProcessName(p, targetDeviceId, DataFlow.Render);
+                        _setEndpoint(p, targetDeviceId);
                     }
                 }
             });
@@ -148,7 +166,8 @@ namespace NovaSonics.Services
         {
             EnqueueWork(() =>
             {
-                AudioPolicyConfigInterop.ClearAllPersistedEndpoints();
+                _clearEndpoints();
+                Interlocked.Increment(ref _resetVersion);
             });
         }
 
@@ -156,14 +175,17 @@ namespace NovaSonics.Services
         {
             if (_disposed) return Task.CompletedTask;
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            EnqueueWork(() => tcs.TrySetResult());
+            EnqueueWork(null, tcs);
             return tcs.Task;
         }
 
         public void Dispose()
         {
-            _disposed = true;
-            while (_workQueue.TryDequeue(out _)) { }
+            lock (_queueLock)
+            {
+                _disposed = true;
+                while (_workQueue.TryDequeue(out var item)) item.Barrier?.TrySetResult();
+            }
             GC.SuppressFinalize(this);
         }
     }

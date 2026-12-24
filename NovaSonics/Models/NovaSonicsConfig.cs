@@ -26,10 +26,10 @@ namespace NovaSonics.Models
         public int HardwareMicVolume { get; set; } = 7; // 1..7 hardware mic level
         public bool VolumeLimiterEnabled { get; set; } = true; // 0=105dB max, 1=99dB max
 
-        public float[] EqualizerBands { get; set; } = new float[10] { 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f }; // 10 bands (-10 to +10 dB)
+        public float[] EqualizerBands { get; set; } = new float[10]; // -10 to +10 dB
         public string EqualizerPreset { get; set; } = "Flat";
         public string SelectedEqualizerProfile { get; set; } = "Game";
-        public Dictionary<string, float[]> CustomEqualizerPresets { get; set; } = new();
+        public Dictionary<string, float[]> CustomEqualizerPresets { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, float[]> TargetEqualizerBands { get; set; } = new();
         public Dictionary<string, string> TargetEqualizerPresets { get; set; } = new();
 
@@ -45,8 +45,7 @@ namespace NovaSonics.Models
         public string? DismissedUpdateVersion { get; set; }
         public Dictionary<string, HotkeyBinding>? HotkeyBindings { get; set; }
 
-        public Dictionary<string, float> DeviceMasterVolumes { get; set; } = new();
-
+        public Dictionary<string, float> DeviceMasterVolumes { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
 
         public List<string> PriorityDevices { get; set; } = new()
         {
@@ -70,15 +69,17 @@ namespace NovaSonics.Models
         public Dictionary<string, float[]> ChannelEqualizerBands { get; set; } = new();
         public Dictionary<string, string> ChannelEqualizerPresets { get; set; } = new();
 
-        public Dictionary<string, string> AppChannelAssignments { get; set; } = new(); // processName -> channel ("game", "media", "chat", "master")
+        public Dictionary<string, string> AppChannelAssignments { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
+
+        private static float ClampVolume(float value) => float.IsFinite(value) ? System.Math.Clamp(value, 0f, 1f) : 1f;
 
         public void ValidateAndSanitize()
         {
-            MasterVolume = System.Math.Clamp(float.IsFinite(MasterVolume) ? MasterVolume : 1.0f, 0.0f, 1.0f);
-            GameVolume = System.Math.Clamp(float.IsFinite(GameVolume) ? GameVolume : 1.0f, 0.0f, 1.0f);
-            MediaVolume = System.Math.Clamp(float.IsFinite(MediaVolume) ? MediaVolume : 1.0f, 0.0f, 1.0f);
-            ChatVolume = System.Math.Clamp(float.IsFinite(ChatVolume) ? ChatVolume : 1.0f, 0.0f, 1.0f);
-            MicVolume = System.Math.Clamp(float.IsFinite(MicVolume) ? MicVolume : 1.0f, 0.0f, 1.0f);
+            MasterVolume = ClampVolume(MasterVolume);
+            GameVolume = ClampVolume(GameVolume);
+            MediaVolume = ClampVolume(MediaVolume);
+            ChatVolume = ClampVolume(ChatVolume);
+            MicVolume = ClampVolume(MicVolume);
             ChatMixBalance = System.Math.Clamp(float.IsFinite(ChatMixBalance) ? ChatMixBalance : 0.0f, -1.0f, 1.0f);
 
             BatteryAlertThreshold = System.Math.Clamp(BatteryAlertThreshold, 5, 90);
@@ -93,17 +94,8 @@ namespace NovaSonics.Models
                 HardwareMicVolume = 7;
             }
 
-            if (EqualizerBands == null || EqualizerBands.Length != 10)
-            {
-                EqualizerBands = new float[10];
-            }
-            else
-            {
-                for (int i = 0; i < 10; i++)
-                {
-                    EqualizerBands[i] = System.Math.Clamp(float.IsFinite(EqualizerBands[i]) ? EqualizerBands[i] : 0f, -10.0f, 10.0f);
-                }
-            }
+            if (EqualizerBands is not { Length: 10 }) EqualizerBands = new float[10];
+            else ClampBands(EqualizerBands);
 
             if (string.IsNullOrWhiteSpace(EqualizerPreset))
             {
@@ -121,10 +113,10 @@ namespace NovaSonics.Models
             DeduplicateDeviceNames(ExcludedDevices);
 
             ChannelEqualizerBands = SanitizeBandDictionary(ChannelEqualizerBands, rejectBuiltInNames: false);
-            ChannelEqualizerPresets ??= new Dictionary<string, string>();
+            ChannelEqualizerPresets = IgnoreCase(ChannelEqualizerPresets);
             CustomEqualizerPresets = SanitizeBandDictionary(CustomEqualizerPresets, rejectBuiltInNames: true);
             TargetEqualizerBands = SanitizeBandDictionary(TargetEqualizerBands, rejectBuiltInNames: false);
-            TargetEqualizerPresets ??= new Dictionary<string, string>();
+            TargetEqualizerPresets = IgnoreCase(TargetEqualizerPresets);
 
             SanitizeDeviceMasterVolumes();
             MasterDeviceName = NormalizeOptionalDeviceName(MasterDeviceName);
@@ -135,7 +127,9 @@ namespace NovaSonics.Models
 
             SanitizeHotkeyBindings();
 
-            AppChannelAssignments ??= new Dictionary<string, string>();
+            // JSON dictionaries default to case-sensitive keys. Merge aliases before
+            // the mixer takes its case-insensitive snapshot (last assignment wins).
+            AppChannelAssignments = IgnoreCase(AppChannelAssignments);
             AppChannelAssignments.Remove("audiodg");
             AppChannelAssignments.Remove("audiodg.exe");
         }
@@ -174,30 +168,39 @@ namespace NovaSonics.Models
             };
         }
 
+        private static Dictionary<string, T> IgnoreCase<T>(Dictionary<string, T>? source)
+        {
+            if (source?.Comparer == System.StringComparer.OrdinalIgnoreCase) return source;
+            var result = new Dictionary<string, T>(source?.Count ?? 0, System.StringComparer.OrdinalIgnoreCase);
+            if (source != null)
+                foreach (var (key, value) in source) result[key] = value;
+            return result;
+        }
+
+        private static void ClampBands(float[] bands)
+        {
+            for (int i = 0; i < bands.Length; i++)
+                bands[i] = float.IsFinite(bands[i]) ? System.Math.Clamp(bands[i], -10f, 10f) : 0f;
+        }
+
         private static Dictionary<string, float[]> SanitizeBandDictionary(Dictionary<string, float[]>? source, bool rejectBuiltInNames)
         {
-            var result = new Dictionary<string, float[]>(System.StringComparer.OrdinalIgnoreCase);
+            // Reuse already normalized maps and arrays during debounced saves.
+            var result = source?.Comparer == System.StringComparer.OrdinalIgnoreCase &&
+                         !source.Keys.Any(static k => k.Length != k.Trim().Length)
+                ? source : new Dictionary<string, float[]>(System.StringComparer.OrdinalIgnoreCase);
             if (source == null) return result;
 
-            foreach (var kvp in source)
+            foreach (var (name, bands) in source)
             {
-                string key = kvp.Key?.Trim() ?? string.Empty;
-                if (string.IsNullOrEmpty(key) || kvp.Value == null || kvp.Value.Length != 10)
+                string key = name.Trim();
+                if (key.Length == 0 || bands is not { Length: 10 } || (rejectBuiltInNames && IsBuiltInEqualizerPreset(key)))
                 {
+                    if (result == source) result.Remove(name);
                     continue;
                 }
-                if (rejectBuiltInNames && IsBuiltInEqualizerPreset(key))
-                {
-                    continue;
-                }
-
-                float[] clamped = new float[10];
-                for (int i = 0; i < 10; i++)
-                {
-                    float raw = float.IsFinite(kvp.Value[i]) ? kvp.Value[i] : 0f;
-                    clamped[i] = System.Math.Clamp(raw, -10.0f, 10.0f);
-                }
-                result[key] = clamped;
+                ClampBands(bands);
+                if (result != source) result[key] = bands;
             }
             return result;
         }
@@ -211,15 +214,17 @@ namespace NovaSonics.Models
 
         private void SanitizeDeviceMasterVolumes()
         {
-            var sanitized = new Dictionary<string, float>(System.StringComparer.OrdinalIgnoreCase);
+            if (DeviceMasterVolumes?.Comparer == System.StringComparer.OrdinalIgnoreCase &&
+                DeviceMasterVolumes.All(static p => p.Key.Length != 0 && p.Value is >= 0f and <= 1f &&
+                    p.Key == Services.DeviceSwitchService.NormalizeDeviceName(p.Key))) return;
+            var sanitized = new Dictionary<string, float>(DeviceMasterVolumes?.Count ?? 0, System.StringComparer.OrdinalIgnoreCase);
             if (DeviceMasterVolumes != null)
             {
                 foreach (var kvp in DeviceMasterVolumes)
                 {
                     string normalized = Services.DeviceSwitchService.NormalizeDeviceName(kvp.Key);
                     if (string.IsNullOrEmpty(normalized)) continue;
-                    float vol = float.IsFinite(kvp.Value) ? System.Math.Clamp(kvp.Value, 0.0f, 1.0f) : 1.0f;
-                    sanitized[normalized] = vol;
+                    sanitized[normalized] = ClampVolume(kvp.Value);
                 }
             }
             DeviceMasterVolumes = sanitized;
@@ -238,7 +243,7 @@ namespace NovaSonics.Models
 
             if (DeviceMasterVolumes.TryGetValue(normalized, out float exact))
             {
-                volume = System.Math.Clamp(float.IsFinite(exact) ? exact : 1.0f, 0.0f, 1.0f);
+                volume = ClampVolume(exact);
                 return true;
             }
 
@@ -246,7 +251,7 @@ namespace NovaSonics.Models
             {
                 if (Services.DeviceSwitchService.NormalizedDeviceNameEquals(kvp.Key, normalized))
                 {
-                    volume = System.Math.Clamp(float.IsFinite(kvp.Value) ? kvp.Value : 1.0f, 0.0f, 1.0f);
+                    volume = ClampVolume(kvp.Value);
                     return true;
                 }
             }
@@ -260,27 +265,22 @@ namespace NovaSonics.Models
             string normalized = Services.DeviceSwitchService.NormalizeDeviceName(deviceName);
             if (string.IsNullOrEmpty(normalized)) return false;
 
-            float clamped = System.Math.Clamp(float.IsFinite(volume) ? volume : 1.0f, 0.0f, 1.0f);
+            float clamped = ClampVolume(volume);
             DeviceMasterVolumes ??= new Dictionary<string, float>(System.StringComparer.OrdinalIgnoreCase);
 
-            string? existingKey = null;
-            foreach (var key in DeviceMasterVolumes.Keys)
+            if (DeviceMasterVolumes.TryGetValue(normalized, out float prev))
             {
-                if (Services.DeviceSwitchService.NormalizedDeviceNameEquals(key, normalized))
+                if (System.MathF.Abs(prev - clamped) < 0.001f) return false;
+            }
+            else
+            {
+                // Only search for pre-normalization aliases on a miss, never on every slider tick.
+                foreach (string key in DeviceMasterVolumes.Keys)
                 {
-                    existingKey = key;
+                    if (!Services.DeviceSwitchService.NormalizedDeviceNameEquals(key, normalized)) continue;
+                    DeviceMasterVolumes.Remove(key);
                     break;
                 }
-            }
-
-            if (existingKey != null && !string.Equals(existingKey, normalized, System.StringComparison.Ordinal))
-            {
-                DeviceMasterVolumes.Remove(existingKey);
-            }
-
-            if (DeviceMasterVolumes.TryGetValue(normalized, out float prev) && System.MathF.Abs(prev - clamped) < 0.001f)
-            {
-                return false;
             }
 
             DeviceMasterVolumes[normalized] = clamped;
@@ -289,49 +289,19 @@ namespace NovaSonics.Models
 
         private void SanitizeHotkeyBindings()
         {
-            var defaults = HotkeyActions.CreateDefaults();
-            var sanitized = new Dictionary<string, HotkeyBinding>(System.StringComparer.OrdinalIgnoreCase);
-            var used = new List<HotkeyBinding>();
+            var bindings = IgnoreCase(HotkeyBindings);
+            Dictionary<string, HotkeyBinding>? defaults = null;
+            var sanitized = new Dictionary<string, HotkeyBinding>(HotkeyActions.OrderedKeys.Length, System.StringComparer.OrdinalIgnoreCase);
+            var used = new HashSet<(uint Modifiers, uint Key)>();
 
             foreach (var action in HotkeyActions.OrderedKeys)
             {
-                HotkeyBinding? raw = null;
-                bool hasEntry = false;
-                if (HotkeyBindings != null)
-                {
-                    foreach (var kvp in HotkeyBindings)
-                    {
-                        if (string.Equals(kvp.Key, action, System.StringComparison.OrdinalIgnoreCase))
-                        {
-                            raw = kvp.Value;
-                            hasEntry = true;
-                            break;
-                        }
-                    }
-                }
-
-                HotkeyBinding candidate = hasEntry
+                HotkeyBinding candidate = bindings.TryGetValue(action, out var raw)
                     ? (raw?.Clone() ?? new HotkeyBinding())
-                    : defaults[action].Clone();
+                    : (defaults ??= HotkeyActions.CreateDefaults())[action];
 
-                if (!candidate.IsEmpty)
-                {
-                    candidate.Modifiers &= HotkeyBinding.ModMask;
-                    if (!candidate.IsValid)
-                    {
-                        candidate = new HotkeyBinding();
-                    }
-                    else if (used.Exists(u => u.Matches(candidate)))
-                    {
-                        candidate = new HotkeyBinding();
-                    }
-                    else
-                    {
-                        used.Add(candidate);
-                    }
-                }
-
-                sanitized[action] = candidate;
+                sanitized[action] = candidate.IsValid && used.Add((candidate.Modifiers, candidate.VirtualKey))
+                    ? candidate : new HotkeyBinding();
             }
 
             HotkeyBindings = sanitized;
@@ -339,7 +309,7 @@ namespace NovaSonics.Models
 
         private static void DeduplicateDeviceNames(List<string> names)
         {
-            if (names.Count <= 1) return;
+            if (names.Count == 0) return;
 
             var seenNormalized = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
             int writeIdx = 0;

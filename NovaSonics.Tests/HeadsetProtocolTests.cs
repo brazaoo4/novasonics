@@ -1,3 +1,5 @@
+using System.IO;
+using NovaSonics.Models;
 using NovaSonics.Services;
 using Xunit;
 
@@ -5,6 +7,172 @@ namespace NovaSonics.Tests;
 
 public sealed class HeadsetProtocolTests
 {
+    [Fact]
+    public void CommandResponse_RespectsReportLengthAndRejectsMismatchedOpcodes()
+    {
+        using var incomplete = new MemoryStream([0]);
+        Assert.Null(ArctisNova7Device.ReadCommandResponse(incomplete, 0xB0));
+        using var shortReport = new MemoryStream([0, 0x20, 7]);
+        Assert.Equal(new byte[] { 0, 0x20, 7 }, ArctisNova7Device.ReadCommandResponse(shortReport, 0x20));
+
+        var stale = new byte[65];
+        stale[1] = 0xA0;
+        using var retry = new MemoryStream([.. stale, 0, 0xB0, 3, 60]);
+        Assert.Equal(new byte[] { 0, 0xB0, 3, 60 }, ArctisNova7Device.ReadCommandResponse(retry, 0xB0));
+        using var mismatch = new MemoryStream([.. stale, .. stale]);
+        Assert.Null(ArctisNova7Device.ReadCommandResponse(mismatch, 0xB0));
+    }
+
+    [Fact]
+    public async Task Writes_CoalesceByTargetAndExplicitSaveCommitsOnce()
+    {
+        var calls = new List<string>();
+        using var queue = new HeadsetWriteQueue(_ => { calls.Add("flash"); return true; });
+        var old = queue.Enqueue(0x33, _ => { calls.Add("old"); return true; });
+        var latest = queue.Enqueue(0x33, _ => { calls.Add("wireless"); return true; });
+        var mic = queue.Enqueue(0x33, _ => { calls.Add("mic"); return true; }, EqualizerTarget.Microphone);
+        var failed = queue.Enqueue(0x37, _ => false);
+        Assert.True(queue.FlushAndCommit());
+        Assert.False(await old);
+        Assert.True(await latest);
+        Assert.True(await mic);
+        Assert.False(await failed);
+        Assert.False(queue.FlushAndCommit());
+        Assert.Equal(["wireless", "mic", "flash"], calls);
+    }
+
+    [Fact]
+    public async Task Writes_DisconnectCancelsQueuedAndInFlightWorkWithoutCommitting()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(5);
+        int commits = 0;
+        using var queue = new HeadsetWriteQueue(_ => ++commits > 0);
+        var inFlight = queue.Enqueue(0x33, _ =>
+        {
+            started.TrySetResult();
+            return release.Task.Wait(timeout);
+        });
+        try
+        {
+            await started.Task.WaitAsync(timeout);
+            var pending = queue.Enqueue(0x39, _ => true);
+            queue.Clear();
+            Assert.False(await pending.WaitAsync(timeout));
+        }
+        finally { release.TrySetResult(); }
+        Assert.False(await inFlight.WaitAsync(timeout));
+        Assert.False(queue.FlushAndCommit());
+        queue.Dispose();
+        Assert.False(await queue.Enqueue(0x33, _ => true));
+        Assert.Equal(0, commits);
+    }
+
+    [Fact]
+    public async Task Writes_DisconnectCancelsTheCommandDuringFirmwareSpacing()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var queue = new HeadsetWriteQueue(_ => throw new InvalidOperationException("Unexpected flash"));
+        bool sent = false;
+        var queued = queue.Enqueue(0x33, token =>
+        {
+            entered.TrySetResult();
+            if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(3))) return false;
+            return sent = true;
+        });
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        queue.Clear();
+        Assert.False(await queued.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(sent);
+    }
+
+    [Fact]
+    public async Task Writes_FailedFlashCanBeRetriedWithoutResendingTheRegister()
+    {
+        int attempts = 0, writes = 0;
+        using var queue = new HeadsetWriteQueue(_ => ++attempts == 2);
+        var queued = queue.Enqueue(0x39, _ => ++writes == 1);
+        Assert.False(queue.FlushAndCommit());
+        Assert.True(await queued);
+        Assert.True(queue.FlushAndCommit());
+        Assert.False(queue.FlushAndCommit());
+        Assert.Equal(1, writes);
+        Assert.Equal(2, attempts);
+    }
+
+    [Fact]
+    public async Task Writes_DisconnectDuringFlashInvalidatesItsResult()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(5);
+        using var queue = new HeadsetWriteQueue(_ =>
+        {
+            entered.TrySetResult();
+            return release.Task.Wait(timeout);
+        });
+        var queued = queue.Enqueue(0x39, _ => true);
+        var flush = Task.Run(() => queue.FlushAndCommit());
+        try
+        {
+            await entered.Task.WaitAsync(timeout);
+            Assert.True(await queued);
+            queue.Clear();
+        }
+        finally { release.TrySetResult(); }
+        Assert.False(await flush.WaitAsync(timeout));
+        Assert.False(queue.FlushAndCommit());
+    }
+
+    [Fact]
+    public async Task Writes_ShutdownRejectsNewEditsAndDisconnectCanStillCancelTheFinalCommit()
+    {
+        var committing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var queue = new HeadsetWriteQueue(token =>
+        {
+            committing.SetResult();
+            return !token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+        });
+        var queued = queue.Enqueue(0x33, _ => true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var exit = Task.Run(() => queue.FlushOnExit(timeout.Token));
+        await committing.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.True(await queued);
+        Assert.False(await queue.Enqueue(0x37, _ => true));
+        queue.Clear();
+        Assert.False(await exit.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.False(queue.FlushAndCommit());
+    }
+
+    [Fact]
+    public async Task Writes_LateManualSaveCannotRetryAfterTheFinalExitAttempt()
+    {
+        int attempts = 0;
+        using var queue = new HeadsetWriteQueue(_ => ++attempts > 1);
+        var queued = queue.Enqueue(0x39, _ => true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        Assert.False(queue.FlushOnExit(timeout.Token));
+        Assert.True(await queued);
+        // A Save task scheduled before Stop may only get the writer after exit's flush.
+        Assert.False(queue.FlushAndCommit());
+        Assert.Equal(1, attempts);
+    }
+
+    [Fact]
+    public async Task Writes_TimerCommitsOnlySuccessfulBatches()
+    {
+        var flash = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var queue = new HeadsetWriteQueue(_ => flash.TrySetResult());
+        var failed = queue.Enqueue(0x33, _ => false);
+        Assert.False(queue.FlushAndCommit());
+        Assert.False(await failed);
+        Assert.False(flash.Task.IsCompleted);
+        Assert.True(await queue.Enqueue(0x39, _ => true).WaitAsync(TimeSpan.FromSeconds(5)));
+        await flash.Task.WaitAsync(TimeSpan.FromSeconds(7));
+        Assert.False(queue.FlushAndCommit());
+    }
+
     [Theory]
     [InlineData(0x2202, 0, 0)]
     [InlineData(0x2202, 2, 50)]
@@ -29,6 +197,25 @@ public sealed class HeadsetProtocolTests
     public void ComputeChatMixBalance_SnapsCenterDetentAndComputesRange(byte rawGame, byte rawChat, float expected)
     {
         Assert.Equal(expected, ArctisNova7Device.ComputeChatMixBalance(rawGame, rawChat), 3);
+    }
+
+    [Fact]
+    public void EqProtocol_UpgradeReceiverCannotInterpretAGraphicGainAsTheMicTarget()
+    {
+        float[] bands = [-9, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        var wireless = EqualizerTarget.Wireless24G;
+        var gen1 = Assert.Single(ArctisNova7Device.BuildEqualizerPackets(0x2202, wireless, bands));
+        Assert.Equal(0x02, gen1[2]); // -9 dB in Gen 1, but microphone bank on Gen 2.
+        Assert.Empty(ArctisNova7Device.BuildEqualizerPackets(0x2202, EqualizerTarget.Microphone, bands));
+        Assert.Empty(ArctisNova7Device.BuildEqualizerPackets(0, wireless, bands));
+        Assert.Empty(ArctisNova7Device.BuildEqualizerPackets(0x22A1, (EqualizerTarget)99, bands));
+        var upgrade = ArctisNova7Device.BuildEqualizerPackets(0x22A1, wireless, bands);
+        Assert.Equal(new byte[] { 0xA7, 0x33, 0x27 }, upgrade.Select(p => p[1]));
+        Assert.Equal(0x00, upgrade[0][2]);
+        Assert.Equal(0x00, upgrade[1][2]);
+        var reset = ArctisNova7Device.BuildEqualizerPackets(0x22A1, EqualizerTarget.Microphone, new float[10], reset: true);
+        Assert.Equal(ArctisNova7Device.BuildGen2PresetNamePacket(0x02, 0, "Flat"), reset[0]);
+        Assert.Equal(0x02, reset[1][2]);
     }
 
     [Fact]
@@ -130,6 +317,27 @@ public sealed class HeadsetProtocolTests
     public void IsGen2PeqPid_DistinguishesGen1AndGen2UpgradeHardware(int pid, bool expected)
     {
         Assert.Equal(expected, ArctisNova7Device.IsGen2PeqPid(pid));
+    }
+
+    [Fact]
+    public void StartupStatus_FollowedByTheSameInterruptDoesNotSignalANewConnection()
+    {
+        using var device = new ArctisNova7Device(); // Packet parsing only; no HID discovery.
+        var changes = new List<bool>();
+        device.PowerStateChanged += (_, online) => changes.Add(online);
+        byte[] online = [0, 0xB0, 3, 60, 0, 100, 100, 0];
+        Assert.True(device.ApplyStatusResponse(online, suppressPowerEvent: true));
+        device.ProcessSyncEventPacket([0, 0xB9, 3]);
+        device.ProcessSyncEventPacket([0, 0xB7, 61]);
+        Assert.True(device.ApplyStatusResponse(online));
+        Assert.Empty(changes);
+        device.ProcessSyncEventPacket([0, 0xB9, 2]);
+        device.ProcessSyncEventPacket([0, 0xB9, 2]);
+        Assert.False(device.Status.IsHeadsetOnline);
+        device.ProcessSyncEventPacket([0, 0xB7, 62]);
+        device.ProcessSyncEventPacket([0, 0xB9, 3]);
+        Assert.True(device.Status.IsHeadsetOnline);
+        Assert.Equal([false, true], changes);
     }
 
     [Fact]

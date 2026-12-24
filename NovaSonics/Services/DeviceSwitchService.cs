@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -45,31 +46,10 @@ namespace NovaSonics.Services
             public EndpointSnapshot Chosen { get; }
             public HashSet<string> AliasNames { get; }
 
-            public MergedEndpointGroup(EndpointSnapshot chosen, IEnumerable<string>? extraAliases = null)
+            public MergedEndpointGroup(EndpointSnapshot chosen)
             {
                 Chosen = chosen;
                 AliasNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { chosen.FriendlyName };
-                if (extraAliases != null)
-                {
-                    foreach (var alias in extraAliases)
-                    {
-                        if (!string.IsNullOrWhiteSpace(alias))
-                        {
-                            AliasNames.Add(alias);
-                        }
-                    }
-                }
-            }
-
-            public void AbsorbAliases(IEnumerable<string> aliases)
-            {
-                foreach (var alias in aliases)
-                {
-                    if (!string.IsNullOrWhiteSpace(alias))
-                    {
-                        AliasNames.Add(alias);
-                    }
-                }
             }
         }
 
@@ -85,10 +65,9 @@ namespace NovaSonics.Services
         private volatile bool _lastKnownHeadsetOnline;
         private readonly System.Threading.Timer _topologyDebounceTimer;
         private readonly System.Threading.Timer _watchdogTimer;
+        // Enumeration, remembered online IDs and Windows role changes share one
+        // ordering. OS callbacks enqueue work without waiting for this lock.
         private readonly Lock _topologyLock = new();
-        private readonly Lock _refreshLock = new();
-        private readonly Lock _knownOnlineLock = new();
-        private readonly Lock _watchdogStateLock = new();
         private readonly Lock _retryLock = new();
 
         private volatile bool _isSystemSuspended;
@@ -97,24 +76,24 @@ namespace NovaSonics.Services
         private int _isWatchdogRunning;
         private int _pendingForceEvaluatePriority;
         private int _resumeGeneration;
+        private int _powerGeneration;
 
-        private readonly HashSet<string> _knownOnlineDeviceIds = new(StringComparer.OrdinalIgnoreCase);
-        private HashSet<string> _lastWatchdogActiveIds = new(StringComparer.OrdinalIgnoreCase);
+        private readonly PlaybackPriority _priority = new();
+        internal IReadOnlySet<string>? OnlinePlaybackIds => _priority.OnlineIds;
         private string _lastWatchdogDefaultId = string.Empty;
-        private long _lastNotificationTicks = DateTime.UtcNow.Ticks;
+        private long _lastNotificationMs = Environment.TickCount64;
 
-        private volatile string? _userManualOverrideDeviceId;
         private volatile string? _pendingDefaultDeviceId;
-        private long _pendingDefaultDeviceExpiryTicks;
-        private long _switchCooldownExpiryTicks;
+        private long _pendingDefaultDeviceExpiryMs;
+        private long _switchCooldownExpiryMs;
         private string? _lastExternalRenderDefaultId;
-        private long _lastExternalRenderDefaultTicks;
+        private long _lastExternalRenderDefaultMs;
 
         private System.Threading.Timer? _retryTimer;
         private string? _retryTargetDeviceId;
         private int _retryAttempts;
         private System.Threading.Timer? _postConnectVerifyTimer;
-        private long _lastErrorLogTicks;
+        private long _lastErrorLogMs = -30_000;
 
         private volatile AudioDeviceModel? _currentDefaultDevice;
         private volatile AudioDeviceModel? _currentDefaultCaptureDevice;
@@ -154,7 +133,7 @@ namespace NovaSonics.Services
         {
             if (string.IsNullOrWhiteSpace(name)) return string.Empty;
             // Strip Windows USB re-enumeration prefixes such as "(2- Arctis Nova 7)" -> "(Arctis Nova 7)"
-            return WindowsNumericPrefixRegex().Replace(name, "(").Trim();
+            return (name.Contains('-') ? WindowsNumericPrefixRegex().Replace(name, "(") : name).Trim();
         }
 
         internal static bool NormalizedDeviceNameEquals(string? a, string? b)
@@ -204,20 +183,20 @@ namespace NovaSonics.Services
                 if (byId != null) return byId;
             }
 
-            if (!string.IsNullOrWhiteSpace(savedName))
+            if (string.IsNullOrWhiteSpace(savedName)) return null;
+            AudioDeviceModel? match = null;
+            foreach (var device in list)
             {
-                var byName = list.FirstOrDefault(d =>
-                    !string.IsNullOrWhiteSpace(d.Id) &&
-                    (NormalizedDeviceNameEquals(d.Name, savedName) ||
-                     (d.AliasNames != null && d.AliasNames.Any(a => NormalizedDeviceNameEquals(a, savedName)))));
-                if (byName != null)
-                {
-                    healed = !string.Equals(savedId, byName.Id, StringComparison.OrdinalIgnoreCase);
-                    return byName;
-                }
+                if (string.IsNullOrWhiteSpace(device.Id) ||
+                    (!NormalizedDeviceNameEquals(device.Name, savedName) &&
+                     !device.AliasNames.Any(alias => NormalizedDeviceNameEquals(alias, savedName)))) continue;
+                // Two active devices can share a name after USB renumbering.
+                // Keep the saved ID until we can identify its replacement.
+                if (match != null && !match.Equals(device)) return null;
+                match = device;
             }
-
-            return null;
+            healed = match != null;
+            return match;
         }
 
         // Heals stale MMDevice GUIDs using normalized names/aliases while strictly preserving UseSameDeviceOnAllChannels.
@@ -456,7 +435,7 @@ namespace NovaSonics.Services
                 // while folding any offline/ghost duplicates into the highest-ranked active endpoint.
                 foreach (var inactive in inactiveItems)
                 {
-                    activeItems[0].AbsorbAliases(inactive.AliasNames);
+                    activeItems[0].AliasNames.UnionWith(inactive.AliasNames);
                 }
                 return activeItems;
             }
@@ -465,7 +444,7 @@ namespace NovaSonics.Services
             var winner = items[0];
             for (int i = 1; i < items.Count; i++)
             {
-                winner.AbsorbAliases(items[i].AliasNames);
+                winner.AliasNames.UnionWith(items[i].AliasNames);
             }
             return new List<MergedEndpointGroup> { winner };
         }
@@ -477,30 +456,17 @@ namespace NovaSonics.Services
             IReadOnlyList<string> priorityList,
             IReadOnlyList<string> excludedList)
         {
-            // Pass 1: Collapse duplicate endpoints with the exact same FriendlyName
-            var pass1 = new List<MergedEndpointGroup>();
-            foreach (var g in snapshots.GroupBy(s => s.FriendlyName, StringComparer.OrdinalIgnoreCase))
-            {
-                var ordered = g.ToList();
-                ordered.Sort((x, y) => CompareEndpointPreference(y, x, defaultId, priorityList));
-                pass1.Add(new MergedEndpointGroup(ordered[0]));
-            }
+            // Fold offline aliases by normalized name, preserving every active endpoint ID.
+            var byName = snapshots.GroupBy(s => NormalizeDeviceName(s.FriendlyName), StringComparer.OrdinalIgnoreCase)
+                .SelectMany(g => CollapseGroupCluster(g.Select(s => new MergedEndpointGroup(s)), defaultId, priorityList));
 
-            // Pass 2: Collapse Windows USB re-enumeration duplicates ("(2- Device)" vs "(Device)")
-            var pass2 = new List<MergedEndpointGroup>();
-            foreach (var g in pass1.GroupBy(item => NormalizeDeviceName(item.Chosen.FriendlyName), StringComparer.OrdinalIgnoreCase))
-            {
-                pass2.AddRange(CollapseGroupCluster(g, defaultId, priorityList));
-            }
-
-            // Pass 3: Collapse same-hardware driver/rename duplicates (e.g. INTELAUDIO vs BTHENUM on same BT MAC/profile or ContainerId+FormFactor)
-            var pass3 = new List<MergedEndpointGroup>();
+            var groups = new List<MergedEndpointGroup>();
             var hardwareGrouped = new List<MergedEndpointGroup>();
-            foreach (var item in pass2)
+            foreach (var item in byName)
             {
                 if (string.IsNullOrEmpty(item.Chosen.HardwareGroupKey))
                 {
-                    pass3.Add(item);
+                    groups.Add(item);
                 }
                 else
                 {
@@ -510,13 +476,13 @@ namespace NovaSonics.Services
 
             foreach (var g in hardwareGrouped.GroupBy(item => item.Chosen.HardwareGroupKey!, StringComparer.OrdinalIgnoreCase))
             {
-                pass3.AddRange(CollapseGroupCluster(g, defaultId, priorityList));
+                groups.AddRange(CollapseGroupCluster(g, defaultId, priorityList));
             }
 
             var tempDevices = new List<AudioDeviceModel>();
             var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var group in pass3)
+            foreach (var group in groups)
             {
                 var chosen = group.Chosen;
                 string friendlyName = chosen.FriendlyName;
@@ -553,9 +519,10 @@ namespace NovaSonics.Services
                 bool isOnline = (chosen.State == DeviceState.Active) && (!isNova || isHeadsetOnline);
                 bool canRemove = !isOnline && (chosen.State == DeviceState.NotPresent || chosen.State == DeviceState.Disabled || string.IsNullOrEmpty(chosen.Id));
 
-                string description = isOnline
+                // A user-renamed Nova may only be identifiable by the driver description.
+                string description = isOnline || isNova
                     ? chosen.DeviceFriendlyName
-                    : (isNova ? "Headset Powered Off / Offline" : "Disconnected / Offline");
+                    : "Disconnected / Offline";
 
                 tempDevices.Add(new AudioDeviceModel
                 {
@@ -594,15 +561,15 @@ namespace NovaSonics.Services
                 }
             }
 
-            return tempDevices.OrderBy(d => d.PriorityOrder).ThenBy(d => d.Name).ToList();
+            return tempDevices.OrderBy(d => d.PriorityOrder).ThenBy(d => d.Name)
+                .ThenBy(d => d.Id, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         private void LogErrorThrottled(string source, Exception ex)
         {
-            long now = DateTime.UtcNow.Ticks;
-            long prev = Interlocked.Read(ref _lastErrorLogTicks);
-            if ((now - prev) < TimeSpan.FromSeconds(30).Ticks) return;
-            Interlocked.Exchange(ref _lastErrorLogTicks, now);
+            long now = Environment.TickCount64;
+            long prev = Interlocked.Read(ref _lastErrorLogMs);
+            if (now - prev < 30_000 || Interlocked.CompareExchange(ref _lastErrorLogMs, now, prev) != prev) return;
             App.LogCrash(source, ex);
         }
 
@@ -642,8 +609,26 @@ namespace NovaSonics.Services
 
             if (_headsetService != null)
             {
-                _headsetService.PowerStateChanged += (s, isOnline) => Task.Run(() => HandleHeadsetPowerStateChanged(isOnline));
+                _headsetService.PowerStateChanged += OnHeadsetPowerStateChanged;
             }
+        }
+
+        private void OnHeadsetPowerStateChanged(object? sender, bool isOnline) =>
+            HandleHeadsetPowerStateChanged(isOnline);
+
+        private void ReleaseNotificationsLocked()
+        {
+            if (_notificationClient != null)
+            {
+                try { _notificationClient.DeviceStateChanged -= OnTopologyNotification; } catch { }
+                try { _notificationClient.DeviceAdded -= OnTopologyNotification; } catch { }
+                try { _notificationClient.DeviceRemoved -= OnTopologyNotification; } catch { }
+                try { _notificationClient.DefaultDeviceChanged -= OnDefaultDeviceChanged; } catch { }
+                try { _notificationClient.Dispose(); } catch { }
+                _notificationClient = null;
+            }
+            try { _notificationEnumerator?.Dispose(); } catch { }
+            _notificationEnumerator = null;
         }
 
         private void RegisterNotificationsOnMta()
@@ -652,35 +637,19 @@ namespace NovaSonics.Services
             {
                 if (_disposed) return;
 
-                if (_notificationClient != null)
-                {
-                    try { _notificationClient.DeviceStateChanged -= OnDeviceStateChanged; } catch { }
-                    try { _notificationClient.DeviceAdded -= OnDeviceAdded; } catch { }
-                    try { _notificationClient.DeviceRemoved -= OnDeviceRemoved; } catch { }
-                    try { _notificationClient.DefaultDeviceChanged -= OnDefaultDeviceChanged; } catch { }
-                    try { _notificationClient.Dispose(); } catch { }
-                    _notificationClient = null;
-                }
-
-                if (_notificationEnumerator != null)
-                {
-                    try { _notificationEnumerator.Dispose(); } catch { }
-                    _notificationEnumerator = null;
-                }
-
+                ReleaseNotificationsLocked();
                 try
                 {
-                    var enumerator = new MMDeviceEnumerator();
-                    var client = enumerator.CreateNotificationClient(useSynchronizationContext: false);
-                    client.DeviceStateChanged += OnDeviceStateChanged;
-                    client.DeviceAdded += OnDeviceAdded;
-                    client.DeviceRemoved += OnDeviceRemoved;
-                    client.DefaultDeviceChanged += OnDefaultDeviceChanged;
-                    _notificationEnumerator = enumerator;
-                    _notificationClient = client;
+                    _notificationEnumerator = new MMDeviceEnumerator();
+                    _notificationClient = _notificationEnumerator.CreateNotificationClient(useSynchronizationContext: false);
+                    _notificationClient.DeviceStateChanged += OnTopologyNotification;
+                    _notificationClient.DeviceAdded += OnTopologyNotification;
+                    _notificationClient.DeviceRemoved += OnTopologyNotification;
+                    _notificationClient.DefaultDeviceChanged += OnDefaultDeviceChanged;
                 }
                 catch (Exception ex)
                 {
+                    ReleaseNotificationsLocked();
                     LogErrorThrottled("DeviceSwitchService.RegisterNotifications", ex);
                 }
             }
@@ -688,7 +657,7 @@ namespace NovaSonics.Services
 
         public List<AudioDeviceModel> RefreshDevices()
         {
-            lock (_refreshLock)
+            lock (_topologyLock)
             {
                 if (_disposed) return new List<AudioDeviceModel>();
 
@@ -698,7 +667,7 @@ namespace NovaSonics.Services
 
                     string defaultId = string.Empty;
                     string? pendingId = _pendingDefaultDeviceId;
-                    if (!string.IsNullOrEmpty(pendingId) && DateTime.UtcNow.Ticks < Interlocked.Read(ref _pendingDefaultDeviceExpiryTicks))
+                    if (!string.IsNullOrEmpty(pendingId) && Environment.TickCount64 < Interlocked.Read(ref _pendingDefaultDeviceExpiryMs))
                     {
                         defaultId = pendingId;
                     }
@@ -707,7 +676,7 @@ namespace NovaSonics.Services
                         _pendingDefaultDeviceId = null;
                         try
                         {
-                            using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                            using var def = CoreAudioHelper.GetDefaultRenderEndpoint(enumerator);
                             defaultId = def?.ID ?? string.Empty;
                         }
                         catch { }
@@ -744,7 +713,7 @@ namespace NovaSonics.Services
                     }
 
                     var sorted = BuildPlaybackDevices(snapshots, defaultId, isHeadsetOnline, priorityList, excludedList);
-                    var activePriority = sorted.Where(d => !d.IsExcluded && d.IsOnline).ToList();
+                    var activePriority = sorted.FindAll(IsEligibleOutput);
                     CoreAudioHelper.UpdateNextDeviceBadge(activePriority);
 
                     string defaultCapId = string.Empty;
@@ -755,57 +724,7 @@ namespace NovaSonics.Services
                     }
                     catch { }
 
-                    var tempCaptureDevices = new List<AudioDeviceModel>();
-                    try
-                    {
-                        var capEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
-                        foreach (var ep in capEndpoints)
-                        {
-                            try
-                            {
-                                string friendlyName = ep.FriendlyName;
-                                if (friendlyName.Contains("SteelSeries Sonar", StringComparison.OrdinalIgnoreCase))
-                                    continue;
-
-                                string devFriendly = friendlyName;
-                                try { devFriendly = ep.DeviceFriendlyName; } catch { }
-
-                                bool isNova = AudioDeviceModel.IsNovaHeadsetName(friendlyName, devFriendly);
-                                bool isOnline = (ep.State == DeviceState.Active) && (!isNova || isHeadsetOnline);
-
-                                if (isOnline)
-                                {
-                                    tempCaptureDevices.Add(new AudioDeviceModel
-                                    {
-                                        Id = ep.ID,
-                                        Name = friendlyName,
-                                        Description = devFriendly,
-                                        IsDefault = string.Equals(ep.ID, defaultCapId, StringComparison.OrdinalIgnoreCase),
-                                        IsOnline = true,
-                                        IsExcluded = false,
-                                        PriorityOrder = 0
-                                    });
-                                }
-                            }
-                            catch { }
-                            finally
-                            {
-                                try { ep.Dispose(); } catch { }
-                            }
-                        }
-                    }
-                    catch { }
-
-                    lock (_knownOnlineLock)
-                    {
-                        if (_knownOnlineDeviceIds.Count == 0)
-                        {
-                            foreach (var d in activePriority.Where(d => !string.IsNullOrEmpty(d.Id)))
-                            {
-                                _knownOnlineDeviceIds.Add(d.Id);
-                            }
-                        }
-                    }
+                    var tempCaptureDevices = EnumerateMicrophones(enumerator, isHeadsetOnline, defaultCapId);
 
                     CurrentDefaultDevice = activePriority.FirstOrDefault(d => d.IsDefault)
                                         ?? sorted.FirstOrDefault(d => d.IsDefault);
@@ -821,16 +740,12 @@ namespace NovaSonics.Services
                         _configService.Save();
                     }
 
-                    lock (_watchdogStateLock)
-                    {
-                        _lastWatchdogActiveIds = new HashSet<string>(
-                            activePriority.Where(d => !string.IsNullOrEmpty(d.Id)).Select(d => d.Id),
-                            StringComparer.OrdinalIgnoreCase);
-                        _lastWatchdogDefaultId = defaultId;
-                    }
+                    _priority.ObserveScan(activePriority);
+                    _lastWatchdogDefaultId = defaultId;
 
                     RunOnUI(() =>
                     {
+                        if (_disposed) return;
                         CoreAudioHelper.SyncDeviceCollection(PlaybackDevices, sorted);
                         CoreAudioHelper.SyncDeviceCollection(ActivePlaybackDevices, activePriority);
                         CoreAudioHelper.SyncDeviceCollection(CaptureDevices, tempCaptureDevices);
@@ -847,6 +762,35 @@ namespace NovaSonics.Services
             }
         }
 
+        private static List<AudioDeviceModel> EnumerateMicrophones(MMDeviceEnumerator enumerator, bool headsetOnline, string? defaultId = null)
+        {
+            var microphones = new List<AudioDeviceModel>();
+            try
+            {
+                foreach (var ep in enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
+                {
+                    try
+                    {
+                        string name = ep.FriendlyName;
+                        if (name.Contains("SteelSeries Sonar", StringComparison.OrdinalIgnoreCase)) continue;
+                        string description = name;
+                        try { description = ep.DeviceFriendlyName; } catch { }
+                        if (!headsetOnline && AudioDeviceModel.IsNovaHeadsetName(name, description)) continue;
+                        var id = ep.ID;
+                        microphones.Add(new()
+                        {
+                            Id = id, Name = name, Description = description,
+                            IsDefault = string.Equals(id, defaultId, StringComparison.OrdinalIgnoreCase)
+                        });
+                    }
+                    catch { }
+                    finally { try { ep.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+            return microphones;
+        }
+
         private static bool SetDefaultEndpointForAllRoles(string deviceId)
         {
             if (string.IsNullOrWhiteSpace(deviceId)) return false;
@@ -860,14 +804,14 @@ namespace NovaSonics.Services
                     int hr1 = policyConfig.SetDefaultEndpoint(deviceId, ERole.eConsole);
                     int hr2 = policyConfig.SetDefaultEndpoint(deviceId, ERole.eMultimedia);
                     int hr3 = policyConfig.SetDefaultEndpoint(deviceId, ERole.eCommunications);
-                    ok = (hr1 == 0 && hr2 == 0);
+                    ok = (hr1 == 0 && hr2 == 0 && hr3 == 0);
                 }
                 if (!ok && client is IPolicyConfigVista vistaConfig)
                 {
                     int hr1 = vistaConfig.SetDefaultEndpoint(deviceId, ERole.eConsole);
                     int hr2 = vistaConfig.SetDefaultEndpoint(deviceId, ERole.eMultimedia);
                     int hr3 = vistaConfig.SetDefaultEndpoint(deviceId, ERole.eCommunications);
-                    ok = (hr1 == 0 && hr2 == 0);
+                    ok = (hr1 == 0 && hr2 == 0 && hr3 == 0);
                 }
             }
             catch { }
@@ -882,59 +826,89 @@ namespace NovaSonics.Services
             return ok;
         }
 
-        public bool SwitchCaptureDevice(string deviceId)
+        private bool TrySetEndpoint(string deviceId, int attempts = 1)
         {
-            if (string.IsNullOrWhiteSpace(deviceId)) return false;
+            if (_disposed || _isSystemSuspended || string.IsNullOrWhiteSpace(deviceId)) return false;
             _isSwitchingEndpoint = true;
-            Interlocked.Exchange(ref _switchCooldownExpiryTicks, DateTime.UtcNow.AddMilliseconds(500).Ticks);
-            bool ok;
             try
             {
-                ok = SetDefaultEndpointForAllRoles(deviceId);
+                for (int i = 0; i < attempts; i++)
+                {
+                    if (i > 0) Thread.Sleep(100);
+                    if (_disposed || _isSystemSuspended) return false;
+                    if (SetDefaultEndpointForAllRoles(deviceId)) return true;
+                }
+                // The caller refreshes or schedules a bounded retry. Re-arming the
+                // topology timer here would retry a permanently failing role forever.
+                return false;
             }
             finally
             {
+                Interlocked.Exchange(ref _switchCooldownExpiryMs, Environment.TickCount64 + 500);
                 _isSwitchingEndpoint = false;
             }
-            if (ok)
+        }
+
+        internal static bool RememberCaptureDevice(NovaSonicsConfig config, string deviceId, string? name, bool pairedDesktop = false)
+        {
+            // Remember a successfully paired desktop mic when starting with
+            // only a headset. A temporary substitute must not erase a saved
+            // desktop choice. RefreshDevices handles unambiguous ID changes.
+            if (pairedDesktop && (!string.IsNullOrEmpty(config.MicDeviceId) || !string.IsNullOrEmpty(config.MicDeviceName)) &&
+                !AudioDeviceModel.IsNovaHeadsetName(config.MicDeviceName) &&
+                !string.Equals(config.MicDeviceId, deviceId, StringComparison.OrdinalIgnoreCase)) return false;
+            string? normalized = string.IsNullOrWhiteSpace(name) ? null : NormalizeDeviceName(name);
+            if (config.MicDeviceId == deviceId && config.MicDeviceName == normalized) return false;
+            config.MicDeviceId = deviceId;
+            config.MicDeviceName = normalized;
+            return true;
+        }
+
+        public bool SwitchCaptureDevice(string deviceId)
+        {
+            lock (_topologyLock)
             {
+                if (!TrySetEndpoint(deviceId)) return false;
                 string? captureName = null;
                 try
                 {
                     using var enumerator = new MMDeviceEnumerator();
                     using var capDev = enumerator.GetDevice(deviceId);
-                    if (capDev != null) captureName = NormalizeDeviceName(capDev.FriendlyName);
+                    captureName = capDev?.FriendlyName;
                 }
                 catch { }
 
-                lock (_configService.SyncRoot)
-                {
-                    _configService.Config.MicDeviceId = deviceId;
-                    if (!string.IsNullOrEmpty(captureName))
-                    {
-                        _configService.Config.MicDeviceName = captureName;
-                    }
-                }
-                _configService.Save();
-
-                RunOnUI(() =>
-                {
-                    var found = CaptureDevices.FirstOrDefault(d => string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase));
-                    if (found != null)
-                    {
-                        foreach (var d in CaptureDevices)
-                        {
-                            d.IsDefault = (d == found);
-                        }
-                        CurrentDefaultCaptureDevice = found;
-                    }
-                });
+                SaveCaptureChoice(deviceId, captureName);
+                PublishCaptureChange(deviceId);
                 Task.Run(() => RefreshDevices());
+                return true;
             }
-            return ok;
         }
 
-        public bool SwitchToDevice(string deviceId) => SwitchToDeviceInternal(deviceId, preserveManualOverride: false);
+        private void SaveCaptureChoice(string deviceId, string? name, bool pairedDesktop = false)
+        {
+            bool changed;
+            lock (_configService.SyncRoot)
+                changed = RememberCaptureDevice(_configService.Config, deviceId, name, pairedDesktop);
+            if (changed) _configService.Save();
+        }
+
+        private void PublishCaptureChange(string deviceId)
+        {
+            RunOnUI(() =>
+            {
+                if (_disposed) return;
+                foreach (var d in CaptureDevices)
+                    d.IsDefault = string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase);
+                CurrentDefaultCaptureDevice = CaptureDevices.FirstOrDefault(d => d.IsDefault);
+                DevicesRefreshed?.Invoke(this, EventArgs.Empty);
+            });
+        }
+
+        public bool SwitchToDevice(string deviceId)
+        {
+            lock (_topologyLock) return SwitchToDeviceInternal(deviceId, Selection.Direct);
+        }
 
         // Called only after Windows accepts the switch, under the config lock.
         internal static void ApplyPlaybackSwitch(
@@ -946,6 +920,8 @@ namespace NovaSonics.Services
             string? previousDefaultId = cfg.MasterDeviceId;
             string? normalizedNewName = string.IsNullOrWhiteSpace(deviceName) ? null : NormalizeDeviceName(deviceName);
 
+            // Every confirmed Master switch moves unavailable and previous-default
+            // routes. A passive picker refresh never calls this method.
             bool ShouldMigrate(string? route) =>
                 cfg.UseSameDeviceOnAllChannels || string.IsNullOrEmpty(route) || !activeIds.Contains(route) ||
                 string.Equals(route, previousDefaultId, StringComparison.OrdinalIgnoreCase);
@@ -970,14 +946,13 @@ namespace NovaSonics.Services
             }
         }
 
-        private bool SwitchToDeviceInternal(string deviceId, bool preserveManualOverride)
+        // All callers hold _topologyLock across selection and the Windows role changes.
+        private bool SwitchToDeviceInternal(string deviceId, Selection selection = Selection.Automatic)
         {
-            if (string.IsNullOrWhiteSpace(deviceId)) return false;
-
-            if (!preserveManualOverride)
-            {
-                _userManualOverrideDeviceId = null;
-            }
+            if (_disposed || _isSystemSuspended || string.IsNullOrWhiteSpace(deviceId)) return false;
+            // Direct selections and priority promotions end a previous cycling override.
+            // A failed cycle leaves the previous successful choice in place.
+            if (selection != Selection.Cycle) _priority.OverrideId = null;
 
             string targetName = string.Empty;
             string targetDescription = string.Empty;
@@ -997,42 +972,25 @@ namespace NovaSonics.Services
                 return false;
             }
 
-            _pendingDefaultDeviceId = deviceId;
-            Interlocked.Exchange(ref _pendingDefaultDeviceExpiryTicks, DateTime.UtcNow.AddMilliseconds(1000).Ticks);
-            _isSwitchingEndpoint = true;
-            Interlocked.Exchange(ref _switchCooldownExpiryTicks, DateTime.UtcNow.AddMilliseconds(500).Ticks);
-
-            bool ok = false;
-            try
-            {
-                for (int attempt = 0; attempt < 3; attempt++)
-                {
-                    ok = SetDefaultEndpointForAllRoles(deviceId);
-                    if (ok) break;
-                    if (attempt < 2) Thread.Sleep(100);
-                }
-            }
-            finally
-            {
-                _isSwitchingEndpoint = false;
-            }
-
-            if (!ok)
+            if (!TrySetEndpoint(deviceId, attempts: 3))
             {
                 _pendingDefaultDeviceId = null;
                 return false;
             }
 
-            HashSet<string> activeIds;
-            lock (_watchdogStateLock)
+            Interlocked.Exchange(ref _pendingDefaultDeviceExpiryMs, Environment.TickCount64 + 1000);
+            _pendingDefaultDeviceId = deviceId;
+            if (selection != Selection.Automatic)
             {
-                activeIds = new HashSet<string>(_lastWatchdogActiveIds, StringComparer.OrdinalIgnoreCase);
-                _lastWatchdogDefaultId = deviceId;
+                Interlocked.Increment(ref _powerGeneration);
+                _priority.ConfirmManualSelection(deviceId, selection);
+                ClearTopologyRetry();
             }
+            _lastWatchdogDefaultId = deviceId;
 
             lock (_configService.SyncRoot)
             {
-                ApplyPlaybackSwitch(_configService.Config, deviceId, activeIds, targetName);
+                ApplyPlaybackSwitch(_configService.Config, deviceId, OnlinePlaybackIds ?? _priority.KnownOnlineIds, targetName);
             }
             _configService.Save();
 
@@ -1045,9 +1003,12 @@ namespace NovaSonics.Services
                 IsOnline = true
             };
 
-            // Update CurrentDefaultDevice and fire DefaultDeviceChanged exactly once on the UI thread
+            // A hotkey caller can read the confirmed output before the dispatcher runs.
+            CurrentDefaultDevice = fallbackModel;
             RunOnUI(() =>
             {
+                if (_disposed || (_pendingDefaultDeviceId is { } pending &&
+                    !string.Equals(pending, deviceId, StringComparison.OrdinalIgnoreCase))) return;
                 foreach (var d in PlaybackDevices)
                 {
                     d.IsDefault = string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase);
@@ -1067,14 +1028,27 @@ namespace NovaSonics.Services
                 DefaultDeviceChanged?.Invoke(this, resolved);
             });
 
-            // Sync capture device and refresh full topology in background
-            Task.Run(() =>
-            {
-                TrySyncCaptureDevice(deviceId);
-                RefreshDevices();
-            });
+            // Pair before releasing the switch lock so a later manual microphone
+            // choice cannot be undone by an older playback request.
+            TrySyncCaptureDevice(fallbackModel.IsNovaHeadset);
+            Task.Run(RefreshDevices);
 
             return true;
+        }
+
+        internal static bool IsStaleAudioEntry(string value, string discordRoot)
+        {
+            // ROOT#MEDIA also identifies unrelated Windows virtual audio devices.
+            if (value.Contains("root#media", StringComparison.OrdinalIgnoreCase) &&
+                value.Contains("SteelSeries Sonar", StringComparison.OrdinalIgnoreCase)) return true;
+
+            string prefix = discordRoot + @"\app-";
+            int start = value.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+            if (start < 0 || !Directory.Exists(discordRoot)) return false;
+            start += prefix.Length;
+            int end = value.IndexOf('\\', start);
+            if (end < 0 || !Version.TryParse(value.AsSpan(start, end - start), out _)) return false;
+            return !Directory.Exists(prefix + value[start..end]);
         }
 
         public int PurgeStalePropertyStoreKeys()
@@ -1086,45 +1060,14 @@ namespace NovaSonics.Services
                 using var baseKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(storeSubKey, true);
                 if (baseKey == null) return 0;
 
-                var subKeyNames = baseKey.GetSubKeyNames();
-                foreach (var name in subKeyNames)
+                string discordRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Discord");
+                foreach (var name in baseKey.GetSubKeyNames())
                 {
                     try
                     {
                         using var sub = baseKey.OpenSubKey(name);
                         string? defVal = sub?.GetValue(null) as string;
-                        if (string.IsNullOrEmpty(defVal)) continue;
-
-                        bool shouldDelete = false;
-
-                        // 1. Always purge legacy SteelSeries Sonar virtual devices (root#media)
-                        if (defVal.Contains("root#media", StringComparison.OrdinalIgnoreCase))
-                        {
-                            shouldDelete = true;
-                        }
-
-                        // 2. Purge outdated Discord squirrel version folders if they no longer exist on disk
-                        if (!shouldDelete && defVal.Contains(@"\Discord\app-", StringComparison.OrdinalIgnoreCase))
-                        {
-                            try
-                            {
-                                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                                int appIdx = defVal.IndexOf("app-", StringComparison.OrdinalIgnoreCase);
-                                if (appIdx >= 0)
-                                {
-                                    int endIdx = defVal.IndexOf('\\', appIdx);
-                                    string folder = (endIdx > appIdx) ? defVal.Substring(appIdx, endIdx - appIdx) : defVal.Substring(appIdx);
-                                    string fullPath = System.IO.Path.Combine(localAppData, "Discord", folder);
-                                    if (!System.IO.Directory.Exists(fullPath))
-                                    {
-                                        shouldDelete = true;
-                                    }
-                                }
-                            }
-                            catch { }
-                        }
-
-                        if (shouldDelete)
+                        if (!string.IsNullOrEmpty(defVal) && IsStaleAudioEntry(defVal, discordRoot))
                         {
                             baseKey.DeleteSubKeyTree(name, false);
                             deletedCount++;
@@ -1137,154 +1080,52 @@ namespace NovaSonics.Services
             return deletedCount;
         }
 
-        private void TrySyncCaptureDevice(string renderDeviceId)
+        internal static AudioDeviceModel? ChoosePairedMicrophone(
+            List<AudioDeviceModel> microphones, bool nova, string? preferredId, string? preferredName)
         {
+            if (nova) return microphones.Find(d => d.IsNovaHeadset);
+            return microphones.Find(d => !d.IsNovaHeadset && string.Equals(d.Id, preferredId, StringComparison.OrdinalIgnoreCase))
+                ?? microphones.Find(d => !d.IsNovaHeadset && NormalizedDeviceNameEquals(d.Name, preferredName))
+                ?? microphones.Find(d => !d.IsNovaHeadset);
+        }
+
+        private void TrySyncCaptureDevice(bool nova)
+        {
+            if (_disposed || _isSystemSuspended || (nova && !IsHeadsetCurrentlyOnline)) return;
             try
             {
                 using var enumerator = new MMDeviceEnumerator();
-                bool isTargetNova = false;
-                try
-                {
-                    using var renderDev = enumerator.GetDevice(renderDeviceId);
-                    string rName = renderDev?.FriendlyName ?? string.Empty;
-                    string rDevName = string.Empty;
-                    try { rDevName = renderDev?.DeviceFriendlyName ?? string.Empty; } catch { }
-                    isTargetNova = AudioDeviceModel.IsNovaHeadsetName(rName, rDevName);
-                }
-                catch { }
-
-                string? preferredNonNovaMicId;
-                string? preferredNonNovaMicName;
+                var microphones = EnumerateMicrophones(enumerator, IsHeadsetCurrentlyOnline);
+                AudioDeviceModel? chosen;
                 lock (_configService.SyncRoot)
                 {
-                    preferredNonNovaMicId = _configService.Config.MicDeviceId;
-                    preferredNonNovaMicName = _configService.Config.MicDeviceName;
+                    var cfg = _configService.Config;
+                    chosen = ChoosePairedMicrophone(microphones, nova, cfg.MicDeviceId, cfg.MicDeviceName);
                 }
-
-                string? chosenCapId = null;
-                string? chosenCapName = null;
-                string? nameMatchedNonNovaId = null;
-                string? nameMatchedNonNovaName = null;
-                string? fallbackNonNovaId = null;
-                string? fallbackNonNovaName = null;
-
-                // Enumerate ALL capture endpoints and dispose every single MMDevice (no early break!)
-                var captureEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
-                foreach (var cap in captureEndpoints)
-                {
-                    try
-                    {
-                        string capId = cap.ID;
-                        string capName = cap.FriendlyName;
-                        if (capName.Contains("SteelSeries Sonar", StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        string capDevName = capName;
-                        try { capDevName = cap.DeviceFriendlyName; } catch { }
-                        bool isCapNova = AudioDeviceModel.IsNovaHeadsetName(capName, capDevName);
-
-                        if (isTargetNova)
-                        {
-                            if (isCapNova && chosenCapId == null)
-                            {
-                                chosenCapId = capId;
-                                chosenCapName = capName;
-                            }
-                        }
-                        else if (!isCapNova)
-                        {
-                            if (!string.IsNullOrEmpty(preferredNonNovaMicId) &&
-                                string.Equals(capId, preferredNonNovaMicId, StringComparison.OrdinalIgnoreCase))
-                            {
-                                chosenCapId = capId;
-                                chosenCapName = capName;
-                            }
-                            else if (nameMatchedNonNovaId == null &&
-                                     !string.IsNullOrEmpty(preferredNonNovaMicName) &&
-                                     NormalizedDeviceNameEquals(capName, preferredNonNovaMicName))
-                            {
-                                nameMatchedNonNovaId = capId;
-                                nameMatchedNonNovaName = capName;
-                            }
-                            else if (fallbackNonNovaId == null)
-                            {
-                                fallbackNonNovaId = capId;
-                                fallbackNonNovaName = capName;
-                            }
-                        }
-                    }
-                    catch { }
-                    finally
-                    {
-                        try { cap.Dispose(); } catch { }
-                    }
-                }
-
-                if (string.IsNullOrEmpty(chosenCapId))
-                {
-                    chosenCapId = nameMatchedNonNovaId ?? fallbackNonNovaId;
-                    chosenCapName = nameMatchedNonNovaName ?? fallbackNonNovaName;
-                }
-                if (string.IsNullOrEmpty(chosenCapId)) return;
-
-                _isSwitchingEndpoint = true;
-                Interlocked.Exchange(ref _switchCooldownExpiryTicks, DateTime.UtcNow.AddMilliseconds(500).Ticks);
-                try
-                {
-                    SetDefaultEndpointForAllRoles(chosenCapId);
-                }
-                finally
-                {
-                    _isSwitchingEndpoint = false;
-                }
-
-                if (!isTargetNova)
-                {
-                    string normalizedCapName = NormalizeDeviceName(chosenCapName ?? string.Empty);
-                    lock (_configService.SyncRoot)
-                    {
-                        _configService.Config.MicDeviceId = chosenCapId;
-                        if (!string.IsNullOrEmpty(normalizedCapName))
-                        {
-                            _configService.Config.MicDeviceName = normalizedCapName;
-                        }
-                    }
-                    _configService.Save();
-                }
-
-                string capturedId = chosenCapId;
-                RunOnUI(() =>
-                {
-                    foreach (var d in CaptureDevices)
-                    {
-                        d.IsDefault = string.Equals(d.Id, capturedId, StringComparison.OrdinalIgnoreCase);
-                    }
-                    CurrentDefaultCaptureDevice = CaptureDevices.FirstOrDefault(d => string.Equals(d.Id, capturedId, StringComparison.OrdinalIgnoreCase));
-                });
+                if (chosen == null || (nova && !IsHeadsetCurrentlyOnline) || !TrySetEndpoint(chosen.Id)) return;
+                if (!nova) SaveCaptureChoice(chosen.Id, chosen.Name, pairedDesktop: true);
+                PublishCaptureChange(chosen.Id);
             }
             catch { }
         }
 
-        public bool SwitchNextDevice()
-        {
-            var devices = RefreshDevices();
-            var candidates = devices.Where(d => !d.IsExcluded && d.IsOnline && !string.IsNullOrEmpty(d.Id)).OrderBy(d => d.PriorityOrder).ToList();
-            if (candidates.Count == 0) return false;
-            int idx = candidates.FindIndex(d => d.IsDefault);
-            int nextIdx = idx >= 0 ? (idx + 1) % candidates.Count : 0;
-            _userManualOverrideDeviceId = candidates[nextIdx].Id;
-            return SwitchToDeviceInternal(candidates[nextIdx].Id, preserveManualOverride: true);
-        }
+        public bool SwitchNextDevice() => CycleDevice(1);
+        public bool SwitchPreviousDevice() => CycleDevice(-1);
 
-        public bool SwitchPreviousDevice()
+        // RefreshDevices returns priority order and already accounts for wireless power.
+        private static bool IsEligibleOutput(AudioDeviceModel d) =>
+            !d.IsExcluded && d.IsOnline && !string.IsNullOrEmpty(d.Id);
+
+        private bool CycleDevice(int direction)
         {
-            var devices = RefreshDevices();
-            var candidates = devices.Where(d => !d.IsExcluded && d.IsOnline && !string.IsNullOrEmpty(d.Id)).OrderBy(d => d.PriorityOrder).ToList();
-            if (candidates.Count == 0) return false;
-            int idx = candidates.FindIndex(d => d.IsDefault);
-            int prevIdx = idx >= 0 ? (idx - 1 + candidates.Count) % candidates.Count : 0;
-            _userManualOverrideDeviceId = candidates[prevIdx].Id;
-            return SwitchToDeviceInternal(candidates[prevIdx].Id, preserveManualOverride: true);
+            lock (_topologyLock)
+            {
+                var candidates = RefreshDevices().FindAll(IsEligibleOutput);
+                if (candidates.Count == 0) return false;
+                int idx = candidates.FindIndex(d => d.IsDefault);
+                int next = idx >= 0 ? (idx + direction + candidates.Count) % candidates.Count : 0;
+                return SwitchToDeviceInternal(candidates[next].Id, Selection.Cycle);
+            }
         }
 
         internal static bool ShouldFallbackOnPowerOff(NovaSonicsConfig config) =>
@@ -1292,151 +1133,96 @@ namespace NovaSonics.Services
 
         public void HandleHeadsetPowerStateChanged(bool isOnline)
         {
+            if (_disposed || _isSystemSuspended || (_headsetService != null && isOnline != IsHeadsetCurrentlyOnline)) return;
             _lastKnownHeadsetOnline = isOnline;
+            int generation = Interlocked.Increment(ref _powerGeneration);
+            Task.Run(() => ProcessPowerChangeAsync(isOnline, generation));
+        }
 
-            bool autoSwitchEnabled, fallbackOnPowerOff;
-            lock (_configService.SyncRoot)
-            {
-                autoSwitchEnabled = _configService.Config.AutoSwitchEnabled;
-                fallbackOnPowerOff = ShouldFallbackOnPowerOff(_configService.Config);
-            }
+        private async Task ProcessPowerChangeAsync(bool online, int generation)
+        {
+            bool Superseded() => _disposed || _isSystemSuspended || generation != Volatile.Read(ref _powerGeneration)
+                || online != IsHeadsetCurrentlyOnline;
+            if (Superseded()) return;
 
-            if (!autoSwitchEnabled)
+            bool autoSwitch;
+            lock (_configService.SyncRoot) autoSwitch = _configService.Config.AutoSwitchEnabled;
+            if (!autoSwitch)
             {
                 RefreshDevices();
                 return;
             }
 
-            if (isOnline)
-            {
-                Task.Run(async () =>
-                {
-                    await Task.Delay(250);
-                    List<AudioDeviceModel> devices = new();
-                    AudioDeviceModel? novaDevice = null;
-                    for (int attempt = 0; attempt < 8; attempt++)
-                    {
-                        if (_disposed) return;
-                        devices = RefreshDevices();
-                        novaDevice = devices.FirstOrDefault(d => d.IsNovaHeadset && !d.IsExcluded && d.IsOnline && !string.IsNullOrEmpty(d.Id));
-                        if (novaDevice != null)
-                        {
-                            break;
-                        }
-                        await Task.Delay(300);
-                    }
-
-                    if (novaDevice != null && !string.IsNullOrEmpty(novaDevice.Id))
-                    {
-                        lock (_topologyLock)
-                        {
-                            var topPriority = devices
-                                .Where(d => !d.IsExcluded && d.IsOnline && !string.IsNullOrEmpty(d.Id))
-                                .OrderBy(d => d.PriorityOrder)
-                                .FirstOrDefault();
-
-                            var currentDef = CurrentDefaultDevice;
-                            bool shouldSwitch = topPriority == null ||
-                                                string.Equals(topPriority.Id, novaDevice.Id, StringComparison.OrdinalIgnoreCase) ||
-                                                currentDef == null ||
-                                                !currentDef.IsOnline ||
-                                                novaDevice.PriorityOrder <= currentDef.PriorityOrder;
-
-                            if (shouldSwitch)
-                            {
-                                _userManualOverrideDeviceId = null;
-                                if (SwitchToDevice(novaDevice.Id))
-                                {
-                                    lock (_knownOnlineLock) { _knownOnlineDeviceIds.Add(novaDevice.Id); }
-                                    _notificationService?.ShowCustomToast("Headset Connected", $"{novaDevice.Name} is online. Audio routed to headset.");
-                                    SchedulePostConnectVerify(novaDevice.Id);
-                                }
-                                else
-                                {
-                                    ScheduleTopologyRetry(novaDevice.Id);
-                                }
-                            }
-                            else
-                            {
-                                lock (_knownOnlineLock) { _knownOnlineDeviceIds.Add(novaDevice.Id); }
-                            }
-                        }
-                    }
-                });
-            }
-            else if (fallbackOnPowerOff)
+            if (!online)
             {
                 lock (_topologyLock)
                 {
                     var devices = RefreshDevices();
-                    lock (_knownOnlineLock)
-                    {
-                        foreach (var nova in devices.Where(d => d.IsNovaHeadset && !string.IsNullOrEmpty(d.Id)))
-                        {
-                            _knownOnlineDeviceIds.Remove(nova.Id);
-                        }
-                    }
-
-                    var currentDef = CurrentDefaultDevice;
-                    bool currentIsOfflineOrNova = currentDef == null ||
-                                                  !currentDef.IsOnline ||
-                                                  currentDef.IsNovaHeadset;
-
-                    if (currentIsOfflineOrNova)
-                    {
-                        var fallback = devices
-                            .Where(d => !d.IsNovaHeadset && !d.IsExcluded && d.IsOnline && !string.IsNullOrEmpty(d.Id))
-                            .OrderBy(d => d.PriorityOrder)
-                            .FirstOrDefault();
-
-                        if (fallback != null && !string.IsNullOrEmpty(fallback.Id))
-                        {
-                            _userManualOverrideDeviceId = null;
-                            SwitchToDevice(fallback.Id);
-                            _notificationService?.ShowCustomToast("Headset Offline", $"Headset powered off. Fallback to {fallback.Name}.");
-                        }
-                    }
+                    if (Superseded()) return;
+                    foreach (var d in devices)
+                        if (d.IsNovaHeadset) _priority.KnownOnlineIds.Remove(d.Id);
+                    lock (_configService.SyncRoot)
+                        if (!ShouldFallbackOnPowerOff(_configService.Config)) return;
+                    if (CurrentDefaultDevice is { IsOnline: true, IsNovaHeadset: false }) return;
+                    var fallback = devices.Find(d => IsEligibleOutput(d) && !d.IsNovaHeadset);
+                    if (fallback == null) return;
+                    if (SwitchToDeviceInternal(fallback.Id))
+                        _notificationService?.ShowCustomToast("Headset Offline", $"Headset powered off. Fallback to {fallback.Name}.");
+                    else ScheduleTopologyRetry(fallback.Id);
                 }
+                return;
             }
-            else
+
+            for (int attempt = 0; attempt < 8; attempt++)
             {
-                RefreshDevices();
+                await Task.Delay(attempt == 0 ? 250 : 300);
+                if (Superseded()) return;
+                lock (_topologyLock)
+                {
+                    var devices = RefreshDevices();
+                    var nova = devices.Find(d => d.IsNovaHeadset && IsEligibleOutput(d));
+                    if (nova == null) continue;
+                    if (Superseded()) return;
+                    lock (_configService.SyncRoot)
+                        if (!_configService.Config.AutoSwitchEnabled) return;
+                    var current = CurrentDefaultDevice;
+                    if (current?.IsOnline != true || nova.PriorityOrder <= current.PriorityOrder || devices.Find(IsEligibleOutput) == nova)
+                    {
+                        if (!SwitchToDeviceInternal(nova.Id))
+                        {
+                            ScheduleTopologyRetry(nova.Id);
+                            return;
+                        }
+                        _notificationService?.ShowCustomToast("Headset Connected", $"{nova.Name} is online. Audio routed to headset.");
+                        SchedulePostConnectVerify(nova.Id);
+                    }
+                    _priority.KnownOnlineIds.Add(nova.Id);
+                }
+                return;
             }
         }
 
         public void EnforcePriorityDevice(bool isHeadsetOnline = false)
         {
-            _lastKnownHeadsetOnline = isHeadsetOnline;
-
-            bool shouldEnforce;
-            lock (_configService.SyncRoot)
-            {
-                shouldEnforce = _configService.Config.AutoSwitchEnabled && _configService.Config.AutoSwitchAtBoot;
-            }
-            if (!shouldEnforce) return;
-
             lock (_topologyLock)
             {
+                bool enforce;
+                lock (_configService.SyncRoot)
+                    enforce = _configService.Config.AutoSwitchEnabled && _configService.Config.AutoSwitchAtBoot;
+                if (!enforce && OnlinePlaybackIds != null && isHeadsetOnline == _lastKnownHeadsetOnline) return;
+
+                _lastKnownHeadsetOnline = isHeadsetOnline;
                 var devices = RefreshDevices();
+                // Initial HID status is not a new headset connection.
+                foreach (var device in devices)
+                    if (device.IsNovaHeadset && IsEligibleOutput(device)) _priority.KnownOnlineIds.Add(device.Id);
+                if (!enforce) return;
 
-                var topDevice = devices
-                    .Where(d => !d.IsExcluded && d.IsOnline && (!d.IsNovaHeadset || isHeadsetOnline) && !string.IsNullOrEmpty(d.Id))
-                    .OrderBy(d => d.PriorityOrder)
-                    .FirstOrDefault();
-
-                if (topDevice != null && !topDevice.IsDefault && !string.IsNullOrEmpty(topDevice.Id))
+                var topDevice = devices.Find(IsEligibleOutput);
+                if (topDevice != null && !topDevice.IsDefault && !SwitchToDeviceInternal(topDevice.Id))
                 {
-                    _userManualOverrideDeviceId = null;
-                    SwitchToDevice(topDevice.Id);
-                }
-
-                lock (_knownOnlineLock)
-                {
-                    _knownOnlineDeviceIds.Clear();
-                    foreach (var d in devices.Where(d => !d.IsExcluded && d.IsOnline && (!d.IsNovaHeadset || isHeadsetOnline) && !string.IsNullOrEmpty(d.Id)))
-                    {
-                        _knownOnlineDeviceIds.Add(d.Id);
-                    }
+                    _priority.KnownOnlineIds.Remove(topDevice.Id);
+                    ScheduleTopologyRetry(topDevice.Id);
                 }
             }
         }
@@ -1500,6 +1286,7 @@ namespace NovaSonics.Services
             {
                 if (_disposed) return;
                 _postConnectVerifyTimer?.Dispose();
+                int generation = Volatile.Read(ref _powerGeneration);
                 _postConnectVerifyTimer = new System.Threading.Timer(_ =>
                 {
                     if (_disposed || _isSystemSuspended) return;
@@ -1510,7 +1297,8 @@ namespace NovaSonics.Services
 
                     lock (_topologyLock)
                     {
-                        if (!string.IsNullOrEmpty(_userManualOverrideDeviceId)) return;
+                        if (_disposed || _isSystemSuspended || generation != Volatile.Read(ref _powerGeneration) ||
+                            !string.IsNullOrEmpty(_priority.OverrideId)) return;
 
                         _pendingDefaultDeviceId = null;
                         var devices = RefreshDevices();
@@ -1520,14 +1308,11 @@ namespace NovaSonics.Services
 
                         if (expected != null && !expected.IsDefault)
                         {
-                            var topOnline = devices
-                                .Where(d => !d.IsExcluded && d.IsOnline && (!d.IsNovaHeadset || IsHeadsetCurrentlyOnline) && !string.IsNullOrEmpty(d.Id))
-                                .OrderBy(d => d.PriorityOrder)
-                                .FirstOrDefault();
+                            var topOnline = devices.Find(IsEligibleOutput);
 
                             if (topOnline != null && string.Equals(topOnline.Id, expected.Id, StringComparison.OrdinalIgnoreCase))
                             {
-                                SwitchToDevice(expected.Id);
+                                SwitchToDeviceInternal(expected.Id);
                             }
                         }
                     }
@@ -1538,6 +1323,7 @@ namespace NovaSonics.Services
         private void OnSystemSuspending(object? sender, EventArgs e)
         {
             _isSystemSuspended = true;
+            Interlocked.Increment(ref _powerGeneration);
             Interlocked.Increment(ref _resumeGeneration);
             ClearTopologyRetry();
         }
@@ -1551,7 +1337,7 @@ namespace NovaSonics.Services
                 if (_disposed || Volatile.Read(ref _resumeGeneration) != gen) return;
 
                 _isSystemSuspended = false;
-                _userManualOverrideDeviceId = null;
+                _priority.OverrideId = null;
                 RegisterNotificationsOnMta();
                 TriggerTopologyCheck(forceEvaluatePriority: true);
             });
@@ -1568,7 +1354,7 @@ namespace NovaSonics.Services
                 string currentDefaultId = string.Empty;
                 try
                 {
-                    using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                    using var def = CoreAudioHelper.GetDefaultRenderEndpoint(enumerator);
                     currentDefaultId = def?.ID ?? string.Empty;
                 }
                 catch { }
@@ -1581,7 +1367,6 @@ namespace NovaSonics.Services
                 }
 
                 var currentActiveIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var seenFriendlyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 var activeEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
                 foreach (var ep in activeEndpoints)
@@ -1590,9 +1375,6 @@ namespace NovaSonics.Services
                     {
                         string friendlyName = ep.FriendlyName;
                         if (friendlyName.Contains("SteelSeries Sonar", StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        if (!seenFriendlyNames.Add(friendlyName))
                             continue;
 
                         if (excludedList.Any(ex => DeviceNameMatches(friendlyName, ex)))
@@ -1617,18 +1399,16 @@ namespace NovaSonics.Services
                 }
 
                 bool topologyChanged;
-                lock (_watchdogStateLock)
+                lock (_topologyLock)
                 {
-                    bool setsEqual = _lastWatchdogActiveIds.Count == currentActiveIds.Count &&
-                                     _lastWatchdogActiveIds.SetEquals(currentActiveIds);
+                    bool setsEqual = OnlinePlaybackIds?.SetEquals(currentActiveIds) == true;
                     bool defaultChanged = !string.Equals(_lastWatchdogDefaultId, currentDefaultId, StringComparison.OrdinalIgnoreCase);
                     topologyChanged = !setsEqual || defaultChanged;
                 }
 
                 if (topologyChanged)
                 {
-                    long elapsedTicks = DateTime.UtcNow.Ticks - Interlocked.Read(ref _lastNotificationTicks);
-                    if (elapsedTicks > TimeSpan.FromSeconds(10).Ticks)
+                    if (Environment.TickCount64 - Interlocked.Read(ref _lastNotificationMs) > WatchdogIntervalMs)
                     {
                         Task.Run(RegisterNotificationsOnMta);
                     }
@@ -1639,6 +1419,61 @@ namespace NovaSonics.Services
             finally
             {
                 Interlocked.Exchange(ref _isWatchdogRunning, 0);
+            }
+        }
+
+        internal enum Selection { Automatic, Direct, Cycle }
+        internal enum PriorityAction { None, Fallback, Promote, Connected }
+
+        // Scanning for pickers and meters must not consume arrivals before the
+        // priority check. Only the initial scan seeds both sets, even if empty.
+        internal sealed class PlaybackPriority
+        {
+            internal readonly HashSet<string> KnownOnlineIds = new(StringComparer.OrdinalIgnoreCase);
+            internal volatile string? OverrideId;
+            private volatile HashSet<string>? _onlineIds;
+            internal IReadOnlySet<string>? OnlineIds => _onlineIds;
+
+            internal void ObserveScan(List<AudioDeviceModel> eligible)
+            {
+                var ids = eligible.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (_onlineIds == null) KnownOnlineIds.UnionWith(ids);
+                _onlineIds = ids; // Publish a fresh snapshot for audio workers.
+            }
+
+            internal void ConfirmManualSelection(string id, Selection selection)
+            {
+                OverrideId = selection == Selection.Cycle ? id : null;
+                if (_onlineIds != null) KnownOnlineIds.UnionWith(_onlineIds);
+                KnownOnlineIds.Add(id);
+            }
+
+            internal void CompletePass(string? failedId)
+            {
+                KnownOnlineIds.Clear();
+                if (_onlineIds != null) KnownOnlineIds.UnionWith(_onlineIds);
+                if (failedId != null) KnownOnlineIds.Remove(failedId);
+            }
+
+            internal PriorityAction Evaluate(NovaSonicsConfig cfg, AudioDeviceModel? top, AudioDeviceModel? current,
+                bool headsetOnline, bool force)
+            {
+                if (OverrideId != null && _onlineIds?.Contains(OverrideId) != true) OverrideId = null;
+                if (top == null || !cfg.AutoSwitchEnabled) return PriorityAction.None;
+                bool poweredOff = current?.IsNovaHeadset == true && !headsetOnline;
+                if (poweredOff && !ShouldFallbackOnPowerOff(cfg)) return PriorityAction.None;
+                if (current == null || !IsEligibleOutput(current) || poweredOff)
+                    return top.Equals(current) ? PriorityAction.None : PriorityAction.Fallback;
+
+                bool arrived = !KnownOnlineIds.Contains(top.Id);
+                if (arrived) OverrideId = null;
+                bool switchNeeded = top.Equals(current)
+                    ? !string.Equals(cfg.MasterDeviceId, top.Id, StringComparison.OrdinalIgnoreCase)
+                    : top.PriorityOrder < current.PriorityOrder &&
+                      (arrived || !KnownOnlineIds.Contains(current.Id) || current.PriorityOrder == 999 ||
+                       (force && !string.Equals(OverrideId, current.Id, StringComparison.OrdinalIgnoreCase)));
+                if (!switchNeeded) return PriorityAction.None;
+                return arrived ? PriorityAction.Connected : PriorityAction.Promote;
             }
         }
 
@@ -1656,147 +1491,38 @@ namespace NovaSonics.Services
                     var devices = RefreshDevices();
                     bool isHeadsetOnline = IsHeadsetCurrentlyOnline;
 
-                    var currentOnline = devices
-                        .Where(d => !d.IsExcluded && d.IsOnline && (!d.IsNovaHeadset || isHeadsetOnline) && !string.IsNullOrEmpty(d.Id))
-                        .ToList();
-
-                    string? manualOverrideId = _userManualOverrideDeviceId;
-                    if (!string.IsNullOrEmpty(manualOverrideId) &&
-                        !currentOnline.Any(d => string.Equals(d.Id, manualOverrideId, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        _userManualOverrideDeviceId = null;
-                        manualOverrideId = null;
-                    }
-
-                    string? failedSwitchDeviceId = null;
-
-                    bool autoSwitchEnabled;
-                    string? savedMasterId;
-                    lock (_configService.SyncRoot)
-                    {
-                        autoSwitchEnabled = _configService.Config.AutoSwitchEnabled;
-                        savedMasterId = _configService.Config.MasterDeviceId;
-                    }
-
+                    var top = devices.Find(d => IsEligibleOutput(d) && (!d.IsNovaHeadset || isHeadsetOnline));
                     var currentDef = CurrentDefaultDevice;
+                    PriorityAction action;
+                    lock (_configService.SyncRoot)
+                        action = _priority.Evaluate(_configService.Config, top, currentDef, isHeadsetOnline, forceEvaluate);
 
-                    if (autoSwitchEnabled)
+                    string? failedId = null;
+                    if (top != null && action != PriorityAction.None)
                     {
-                        bool isCurrentDefActive = currentDef != null &&
-                                                  currentDef.IsOnline &&
-                                                  !currentDef.IsExcluded &&
-                                                  (!currentDef.IsNovaHeadset || isHeadsetOnline);
-
-                        if (!isCurrentDefActive)
+                        if (!SwitchToDeviceInternal(top.Id))
                         {
-                            var fallback = currentOnline
-                                .OrderBy(d => d.PriorityOrder)
-                                .FirstOrDefault();
-
-                            if (fallback != null &&
-                                !string.Equals(fallback.Id, currentDef?.Id, StringComparison.OrdinalIgnoreCase) &&
-                                !string.IsNullOrEmpty(fallback.Id))
-                            {
-                                _userManualOverrideDeviceId = null;
-                                if (SwitchToDevice(fallback.Id))
-                                {
-                                    ClearTopologyRetry();
-                                    _notificationService?.ShowCustomToast("Audio Output Switched", $"Switched to {fallback.Name} (Priority Fallback).");
-                                }
-                                else
-                                {
-                                    failedSwitchDeviceId = fallback.Id;
-                                    ScheduleTopologyRetry(fallback.Id);
-                                }
-                            }
+                            failedId = top.Id;
+                            ScheduleTopologyRetry(top.Id);
                         }
                         else
                         {
-                            var topPriority = currentOnline
-                                .OrderBy(d => d.PriorityOrder)
-                                .FirstOrDefault();
-
-                            bool isTopNewlyConnected;
-                            bool isCurrentNewlyConnected;
-                            lock (_knownOnlineLock)
+                            ClearTopologyRetry();
+                            if (action == PriorityAction.Fallback)
+                                _notificationService?.ShowCustomToast("Audio Output Switched", $"Switched to {top.Name} (Priority Fallback).");
+                            if (action == PriorityAction.Connected)
                             {
-                                isTopNewlyConnected = topPriority != null && !_knownOnlineDeviceIds.Contains(topPriority.Id);
-                                isCurrentNewlyConnected = currentDef != null && !_knownOnlineDeviceIds.Contains(currentDef.Id);
-                            }
-
-                            if (isTopNewlyConnected)
-                            {
-                                _userManualOverrideDeviceId = null;
-                                manualOverrideId = null;
-                            }
-
-                            bool manualOverrideActive = !string.IsNullOrEmpty(manualOverrideId) &&
-                                                        string.Equals(manualOverrideId, currentDef?.Id, StringComparison.OrdinalIgnoreCase);
-
-                            bool higherPriorityAvailable = topPriority != null && currentDef != null &&
-                                topPriority.PriorityOrder < currentDef.PriorityOrder &&
-                                !string.Equals(topPriority.Id, currentDef.Id, StringComparison.OrdinalIgnoreCase);
-
-                            bool configOutOfSync = topPriority != null && currentDef != null &&
-                                string.Equals(topPriority.Id, currentDef.Id, StringComparison.OrdinalIgnoreCase) &&
-                                !string.Equals(savedMasterId, topPriority.Id, StringComparison.OrdinalIgnoreCase);
-
-                            if (higherPriorityAvailable && topPriority != null &&
-                                (isTopNewlyConnected || isCurrentNewlyConnected || currentDef?.PriorityOrder == 999 || (forceEvaluate && !manualOverrideActive)))
-                            {
-                                bool switched = SwitchToDevice(topPriority.Id);
-                                if (switched)
-                                {
-                                    ClearTopologyRetry();
-                                    if (isTopNewlyConnected)
-                                    {
-                                        _notificationService?.ShowCustomToast("Device Connected", $"{topPriority.Name} is online. Switched to high-priority output.");
-                                        SchedulePostConnectVerify(topPriority.Id);
-                                    }
-                                }
-                                else
-                                {
-                                    failedSwitchDeviceId = topPriority.Id;
-                                    ScheduleTopologyRetry(topPriority.Id);
-                                }
-                            }
-                            else if (configOutOfSync && topPriority != null)
-                            {
-                                if (SwitchToDevice(topPriority.Id))
-                                {
-                                    ClearTopologyRetry();
-                                    if (isTopNewlyConnected)
-                                    {
-                                        _notificationService?.ShowCustomToast("Device Connected", $"{topPriority.Name} is online. Switched to high-priority output.");
-                                    }
-                                }
+                                _notificationService?.ShowCustomToast("Device Connected", $"{top.Name} is online. Switched to high-priority output.");
+                                if (!top.Equals(currentDef)) SchedulePostConnectVerify(top.Id);
                             }
                         }
                     }
 
-                    var currentCap = CurrentDefaultCaptureDevice;
-                    if (currentCap == null || !currentCap.IsOnline)
-                    {
-                        var latestDef = CurrentDefaultDevice;
-                        if (latestDef != null && !string.IsNullOrEmpty(latestDef.Id))
-                        {
-                            TrySyncCaptureDevice(latestDef.Id);
-                        }
-                    }
+                    if (CurrentDefaultCaptureDevice?.IsOnline != true &&
+                        CurrentDefaultDevice is { IsOnline: true } latest && latest == currentDef)
+                        TrySyncCaptureDevice(latest.IsNovaHeadset);
 
-                    lock (_knownOnlineLock)
-                    {
-                        _knownOnlineDeviceIds.Clear();
-                        foreach (var d in currentOnline)
-                        {
-                            if (!string.IsNullOrEmpty(failedSwitchDeviceId) &&
-                                string.Equals(d.Id, failedSwitchDeviceId, StringComparison.OrdinalIgnoreCase))
-                            {
-                                continue;
-                            }
-                            _knownOnlineDeviceIds.Add(d.Id);
-                        }
-                    }
+                    _priority.CompletePass(failedId);
                 }
                 catch (Exception ex)
                 {
@@ -1807,32 +1533,21 @@ namespace NovaSonics.Services
 
         #region MMDeviceNotificationClient Event Handlers
 
-        private void OnDeviceStateChanged(object? sender, DeviceStateChangedEventArgs e)
+        private void OnTopologyNotification(object? sender, EventArgs e)
         {
-            Interlocked.Exchange(ref _lastNotificationTicks, DateTime.UtcNow.Ticks);
-            TriggerTopologyDebounce();
-        }
-
-        private void OnDeviceAdded(object? sender, DeviceNotificationEventArgs e)
-        {
-            Interlocked.Exchange(ref _lastNotificationTicks, DateTime.UtcNow.Ticks);
-            TriggerTopologyDebounce();
-        }
-
-        private void OnDeviceRemoved(object? sender, DeviceNotificationEventArgs e)
-        {
-            Interlocked.Exchange(ref _lastNotificationTicks, DateTime.UtcNow.Ticks);
+            Interlocked.Exchange(ref _lastNotificationMs, Environment.TickCount64);
             TriggerTopologyDebounce();
         }
 
         private void OnDefaultDeviceChanged(object? sender, DefaultDeviceChangedEventArgs e)
         {
+            if (_disposed || _isSystemSuspended) return;
             DataFlow flow = e.Flow;
             Role role = e.Role;
             string defaultDeviceId = e.DeviceId ?? string.Empty;
 
-            long nowTicks = DateTime.UtcNow.Ticks;
-            Interlocked.Exchange(ref _lastNotificationTicks, nowTicks);
+            long now = Environment.TickCount64;
+            Interlocked.Exchange(ref _lastNotificationMs, now);
 
             if (string.IsNullOrEmpty(defaultDeviceId))
             {
@@ -1845,14 +1560,16 @@ namespace NovaSonics.Services
                 return;
             }
 
-            if (nowTicks < Interlocked.Read(ref _switchCooldownExpiryTicks))
+            if (now < Interlocked.Read(ref _switchCooldownExpiryMs))
             {
                 string? pendingId = _pendingDefaultDeviceId;
                 if (flow == DataFlow.Render &&
                     !string.IsNullOrEmpty(pendingId) &&
                     !string.Equals(pendingId, defaultDeviceId, StringComparison.OrdinalIgnoreCase))
                 {
-                    TriggerTopologyDebounce(350);
+                    // Wait until RefreshDevices will read Windows instead of the pending ID.
+                    long remaining = Interlocked.Read(ref _pendingDefaultDeviceExpiryMs) - now;
+                    TriggerTopologyDebounce((int)Math.Max(350, remaining + 50));
                 }
                 return;
             }
@@ -1860,162 +1577,111 @@ namespace NovaSonics.Services
             if (flow == DataFlow.Render && (role == Role.Multimedia || role == Role.Console))
             {
                 if (string.Equals(_pendingDefaultDeviceId, defaultDeviceId, StringComparison.OrdinalIgnoreCase) &&
-                    nowTicks < Interlocked.Read(ref _pendingDefaultDeviceExpiryTicks))
+                    now < Interlocked.Read(ref _pendingDefaultDeviceExpiryMs))
                 {
                     return;
                 }
 
                 if (string.Equals(_lastExternalRenderDefaultId, defaultDeviceId, StringComparison.OrdinalIgnoreCase) &&
-                    (nowTicks - Interlocked.Read(ref _lastExternalRenderDefaultTicks)) < TimeSpan.FromMilliseconds(300).Ticks)
+                    now - Interlocked.Read(ref _lastExternalRenderDefaultMs) < 300)
                 {
                     return;
                 }
                 _lastExternalRenderDefaultId = defaultDeviceId;
-                Interlocked.Exchange(ref _lastExternalRenderDefaultTicks, nowTicks);
+                Interlocked.Exchange(ref _lastExternalRenderDefaultMs, now);
 
-                Task.Run(() =>
+                Task.Run(() => ProcessExternalDefault(defaultDeviceId, capture: false));
+            }
+            else if (flow == DataFlow.Capture)
+            {
+                Task.Run(() => ProcessExternalDefault(defaultDeviceId, capture: true));
+            }
+        }
+
+        private void ProcessExternalDefault(string deviceId, bool capture)
+        {
+            lock (_topologyLock)
+            {
+                if (_disposed || _isSystemSuspended) return;
+                try
                 {
-                    try
+                    if (capture)
                     {
-                        bool wasAlreadyKnownOnline;
-                        lock (_knownOnlineLock)
-                        {
-                            wasAlreadyKnownOnline = _knownOnlineDeviceIds.Contains(defaultDeviceId);
-                        }
+                        // A communications-only notification need not change the
+                        // microphone controlled by the mixer. Check the same roles.
+                        using var enumerator = new MMDeviceEnumerator();
+                        using var mic = CoreAudioHelper.GetDefaultCaptureEndpoint(enumerator);
+                        if (mic == null || !string.Equals(mic.ID, deviceId, StringComparison.OrdinalIgnoreCase)) return;
+                        if (string.Equals(CurrentDefaultCaptureDevice?.Id, deviceId, StringComparison.OrdinalIgnoreCase)) return;
+                        RefreshDevices();
+                        if (CurrentDefaultCaptureDevice is { IsNovaHeadset: false } current &&
+                            string.Equals(current.Id, deviceId, StringComparison.OrdinalIgnoreCase))
+                            SaveCaptureChoice(deviceId, current.Name);
+                        return;
+                    }
 
-                        var refreshed = RefreshDevices();
-                        var targetDevice = refreshed.FirstOrDefault(d => string.Equals(d.Id, defaultDeviceId, StringComparison.OrdinalIgnoreCase));
-                        if (targetDevice == null)
+                    bool known = _priority.KnownOnlineIds.Contains(deviceId);
+                    var refreshed = RefreshDevices();
+                    var target = refreshed.Find(d => d.IsDefault && string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase));
+                    if (_disposed || _isSystemSuspended) return;
+                    if (target == null)
+                    {
+                        // Windows may announce an endpoint before enumeration sees it,
+                        // or while our previous role switch is still settling.
+                        long remaining = Interlocked.Read(ref _pendingDefaultDeviceExpiryMs) - Environment.TickCount64;
+                        TriggerTopologyDebounce((int)Math.Max(300, remaining + 50));
+                        return;
+                    }
+
+                    bool auto;
+                    lock (_configService.SyncRoot) auto = _configService.Config.AutoSwitchEnabled;
+                    if (auto)
+                    {
+                        var top = refreshed.Find(IsEligibleOutput);
+                        bool higherPriority = top != null && top.PriorityOrder < target.PriorityOrder;
+                        if (!IsEligibleOutput(target) || (!known && higherPriority))
                         {
                             TriggerTopologyDebounce();
                             return;
                         }
-
-                        bool autoSwitchEnabled;
-                        lock (_configService.SyncRoot) { autoSwitchEnabled = _configService.Config.AutoSwitchEnabled; }
-
-                        if (autoSwitchEnabled)
+                        if (higherPriority && _priority.KnownOnlineIds.Contains(top!.Id))
                         {
-                            if (targetDevice.IsExcluded || !targetDevice.IsOnline)
+                            _priority.OverrideId = deviceId;
+                            Interlocked.Increment(ref _powerGeneration);
+                        }
+                        else if (top == target)
+                        {
+                            _priority.OverrideId = null;
+                            if (_priority.KnownOnlineIds.Add(deviceId))
                             {
-                                TriggerTopologyDebounce();
-                                return;
-                            }
-
-                            bool isHeadsetOnline = IsHeadsetCurrentlyOnline;
-                            var topOnline = refreshed
-                                .Where(d => !d.IsExcluded && d.IsOnline && (!d.IsNovaHeadset || isHeadsetOnline) && !string.IsNullOrEmpty(d.Id))
-                                .OrderBy(d => d.PriorityOrder)
-                                .FirstOrDefault();
-
-                            if (!wasAlreadyKnownOnline && topOnline != null &&
-                                topOnline.PriorityOrder < targetDevice.PriorityOrder &&
-                                !string.Equals(topOnline.Id, targetDevice.Id, StringComparison.OrdinalIgnoreCase))
-                            {
-                                TriggerTopologyDebounce();
-                                return;
-                            }
-
-                            if (wasAlreadyKnownOnline && topOnline != null &&
-                                topOnline.PriorityOrder < targetDevice.PriorityOrder &&
-                                !string.Equals(topOnline.Id, targetDevice.Id, StringComparison.OrdinalIgnoreCase))
-                            {
-                                lock (_knownOnlineLock)
-                                {
-                                    if (_knownOnlineDeviceIds.Contains(topOnline.Id))
-                                    {
-                                        _userManualOverrideDeviceId = targetDevice.Id;
-                                    }
-                                }
-                            }
-                            else if (topOnline != null && string.Equals(topOnline.Id, targetDevice.Id, StringComparison.OrdinalIgnoreCase))
-                            {
-                                _userManualOverrideDeviceId = null;
-                                if (!wasAlreadyKnownOnline)
-                                {
-                                    _notificationService?.ShowCustomToast("Device Connected", $"{targetDevice.Name} is online. Switched to high-priority output.");
-                                    SchedulePostConnectVerify(targetDevice.Id);
-                                }
-                                lock (_knownOnlineLock)
-                                {
-                                    _knownOnlineDeviceIds.Add(targetDevice.Id);
-                                }
+                                _notificationService?.ShowCustomToast("Device Connected", $"{target.Name} is online. Switched to high-priority output.");
+                                SchedulePostConnectVerify(deviceId);
                             }
                         }
-
-                        lock (_configService.SyncRoot)
-                        {
-                            var cfg = _configService.Config;
-                            string normTarget = NormalizeDeviceName(targetDevice.Name);
-                            cfg.MasterDeviceId = targetDevice.Id;
-                            if (!string.IsNullOrEmpty(normTarget)) cfg.MasterDeviceName = normTarget;
-                            if (cfg.UseSameDeviceOnAllChannels)
-                            {
-                                cfg.GameDeviceId = targetDevice.Id;
-                                cfg.MediaDeviceId = targetDevice.Id;
-                                cfg.ChatDeviceId = targetDevice.Id;
-                                if (!string.IsNullOrEmpty(normTarget))
-                                {
-                                    cfg.GameDeviceName = normTarget;
-                                    cfg.MediaDeviceName = normTarget;
-                                    cfg.ChatDeviceName = normTarget;
-                                }
-                            }
-                        }
-                        _configService.Save();
-
-                        RunOnUI(() =>
-                        {
-                            try
-                            {
-                                var resolved = PlaybackDevices.FirstOrDefault(d => string.Equals(d.Id, targetDevice.Id, StringComparison.OrdinalIgnoreCase))
-                                               ?? targetDevice;
-                                CurrentDefaultDevice = resolved;
-                                DefaultDeviceChanged?.Invoke(this, resolved);
-                            }
-                            catch { }
-                        });
-
-                        TrySyncCaptureDevice(defaultDeviceId);
                     }
-                    catch (Exception ex)
+
+                    lock (_configService.SyncRoot)
                     {
-                        LogErrorThrottled("DeviceSwitchService.OnDefaultDeviceChanged", ex);
+                        var cfg = _configService.Config;
+                        cfg.MasterDeviceId = deviceId;
+                        cfg.MasterDeviceName = NormalizeDeviceName(target.Name);
+                        if (cfg.UseSameDeviceOnAllChannels)
+                        {
+                            cfg.GameDeviceId = cfg.MediaDeviceId = cfg.ChatDeviceId = deviceId;
+                            cfg.GameDeviceName = cfg.MediaDeviceName = cfg.ChatDeviceName = cfg.MasterDeviceName;
+                        }
                     }
-                });
-            }
-            else if (flow == DataFlow.Capture && (role == Role.Multimedia || role == Role.Console || role == Role.Communications))
-            {
-                RunOnUI(() =>
-                {
-                    try
+                    _configService.Save();
+                    RunOnUI(() =>
                     {
-                        AudioDeviceModel? matchedCap = null;
-                        foreach (var d in CaptureDevices)
-                        {
-                            d.IsDefault = string.Equals(d.Id, defaultDeviceId, StringComparison.OrdinalIgnoreCase);
-                            if (d.IsDefault)
-                            {
-                                matchedCap = d;
-                                CurrentDefaultCaptureDevice = d;
-                            }
-                        }
-
-                        if (matchedCap != null)
-                        {
-                            string normCap = NormalizeDeviceName(matchedCap.Name);
-                            lock (_configService.SyncRoot)
-                            {
-                                _configService.Config.MicDeviceId = matchedCap.Id;
-                                if (!string.IsNullOrEmpty(normCap)) _configService.Config.MicDeviceName = normCap;
-                            }
-                            _configService.Save();
-                        }
-
-                        DevicesRefreshed?.Invoke(this, EventArgs.Empty);
-                    }
-                    catch { }
-                });
+                        if (_disposed || !string.Equals(CurrentDefaultDevice?.Id, deviceId, StringComparison.OrdinalIgnoreCase)) return;
+                        DefaultDeviceChanged?.Invoke(this, PlaybackDevices.FirstOrDefault(d => d.Equals(target)) ?? target);
+                    });
+                    // Auto-switch governs output priority. An actual Windows output
+                    // change still pairs its microphone when that rule is disabled.
+                    TrySyncCaptureDevice(target.IsNovaHeadset);
+                }
+                catch (Exception ex) { LogErrorThrottled("DeviceSwitchService.OnDefaultDeviceChanged", ex); }
             }
         }
 
@@ -2024,6 +1690,7 @@ namespace NovaSonics.Services
         public void Dispose()
         {
             _disposed = true;
+            if (_headsetService != null) _headsetService.PowerStateChanged -= OnHeadsetPowerStateChanged;
             try
             {
                 _powerMonitor.Suspending -= OnSystemSuspending;
@@ -2042,23 +1709,7 @@ namespace NovaSonics.Services
                 try { _postConnectVerifyTimer?.Dispose(); } catch { }
                 _postConnectVerifyTimer = null;
             }
-            lock (_notificationLock)
-            {
-                if (_notificationClient != null)
-                {
-                    try { _notificationClient.DeviceStateChanged -= OnDeviceStateChanged; } catch { }
-                    try { _notificationClient.DeviceAdded -= OnDeviceAdded; } catch { }
-                    try { _notificationClient.DeviceRemoved -= OnDeviceRemoved; } catch { }
-                    try { _notificationClient.DefaultDeviceChanged -= OnDefaultDeviceChanged; } catch { }
-                    try { _notificationClient.Dispose(); } catch { }
-                    _notificationClient = null;
-                }
-                if (_notificationEnumerator != null)
-                {
-                    try { _notificationEnumerator.Dispose(); } catch { }
-                    _notificationEnumerator = null;
-                }
-            }
+            lock (_notificationLock) ReleaseNotificationsLocked();
             GC.SuppressFinalize(this);
         }
     }

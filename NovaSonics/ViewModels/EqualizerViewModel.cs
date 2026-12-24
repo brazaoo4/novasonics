@@ -184,11 +184,11 @@ namespace NovaSonics.ViewModels
                     var disp = System.Windows.Application.Current?.Dispatcher;
                     if (disp != null && !disp.CheckAccess())
                     {
-                        disp.BeginInvoke(() => SelectTargetInternal(EqualizerTarget.Wireless24G, applyToHeadset: false));
+                        disp.BeginInvoke(() => SelectTargetInternal(EqualizerTarget.Wireless24G));
                     }
                     else
                     {
-                        SelectTargetInternal(EqualizerTarget.Wireless24G, applyToHeadset: false);
+                        SelectTargetInternal(EqualizerTarget.Wireless24G);
                     }
                 }
             };
@@ -219,8 +219,7 @@ namespace NovaSonics.ViewModels
             }
             lock (_configService.SyncRoot)
             {
-                return _configService.Config.CustomEqualizerPresets.Keys
-                    .Any(k => string.Equals(k, presetName, StringComparison.OrdinalIgnoreCase));
+                return _configService.Config.CustomEqualizerPresets.ContainsKey(presetName);
             }
         }
 
@@ -250,6 +249,7 @@ namespace NovaSonics.ViewModels
             }
             else
             {
+                SelectedProfile = savedProfile;
                 LoadTarget(SelectedTarget);
             }
             AutoApplyToHeadset();
@@ -270,13 +270,15 @@ namespace NovaSonics.ViewModels
                 return;
             }
 
-            SelectTargetInternal(target, applyToHeadset: false);
+            SelectTargetInternal(target);
         }
 
-        private void SelectTargetInternal(EqualizerTarget target, bool applyToHeadset)
+        private void SelectTargetInternal(EqualizerTarget target)
         {
             if (target == SelectedTarget) return;
             SaveCurrentBandsToConfig();
+            _revision++;
+            ClearStatus();
             SelectedTarget = target;
             if (target == EqualizerTarget.Wireless24G)
             {
@@ -286,40 +288,15 @@ namespace NovaSonics.ViewModels
             {
                 LoadTarget(target);
             }
-
-            if (applyToHeadset)
-            {
-                AutoApplyToHeadset();
-            }
-            else
-            {
-                ClearStatus();
-            }
         }
 
         [RelayCommand]
         public void SelectProfile(string profile)
         {
             if (string.IsNullOrWhiteSpace(profile)) return;
-            if (SelectedTarget != EqualizerTarget.Wireless24G)
-            {
-                SaveCurrentBandsToConfig();
-                SelectedTarget = EqualizerTarget.Wireless24G;
-            }
-            else if (profile == SelectedProfile)
-            {
-                return;
-            }
-            else
-            {
-                SaveCurrentBandsToConfig();
-            }
-
-            lock (_configService.SyncRoot)
-            {
-                _configService.Config.SelectedEqualizerProfile = profile;
-            }
-
+            if (IsWireless24GTarget && profile == SelectedProfile) return;
+            SaveCurrentBandsToConfig();
+            SelectedTarget = EqualizerTarget.Wireless24G;
             LoadProfile(profile);
             AutoApplyToHeadset();
         }
@@ -327,12 +304,7 @@ namespace NovaSonics.ViewModels
         public void SelectNamedPresetFromTray(string presetName)
         {
             if (!IsNamedCustomPreset(presetName)) return;
-            if (SelectedTarget != EqualizerTarget.Wireless24G)
-            {
-                SaveCurrentBandsToConfig();
-                SelectedTarget = EqualizerTarget.Wireless24G;
-                LoadProfile(SelectedProfile);
-            }
+            SelectTargetInternal(EqualizerTarget.Wireless24G);
             if (AvailablePresets.Contains(presetName))
             {
                 SelectedPreset = presetName;
@@ -346,25 +318,36 @@ namespace NovaSonics.ViewModels
             _ => "Wireless24G"
         };
 
-        private void SaveCurrentBandsToConfig()
+        private float[] SaveCurrentBandsToConfig(string? customName = null)
         {
-            float[] gains = Bands.Select(b => b.GainDb).ToArray();
+            float[] gains = Bands.Select(b => Math.Clamp(b.GainDb, -10f, 10f)).ToArray();
+            var preset = customName ?? SelectedPreset;
             lock (_configService.SyncRoot)
             {
+                var cfg = _configService.Config;
+                if (customName != null)
+                {
+                    if (cfg.CustomEqualizerPresets.Remove(customName))
+                        ReplacePresetReferences(cfg, customName, customName);
+                    cfg.CustomEqualizerPresets[customName] = gains.ToArray();
+                }
                 if (SelectedTarget == EqualizerTarget.Wireless24G)
                 {
-                    _configService.Config.SelectedEqualizerProfile = SelectedProfile;
-                    _configService.Config.ChannelEqualizerBands[SelectedProfile] = gains;
-                    _configService.Config.ChannelEqualizerPresets[SelectedProfile] = SelectedPreset;
+                    cfg.SelectedEqualizerProfile = SelectedProfile;
+                    cfg.EqualizerBands = gains.ToArray();
+                    cfg.EqualizerPreset = preset;
+                    cfg.ChannelEqualizerBands[SelectedProfile] = gains;
+                    cfg.ChannelEqualizerPresets[SelectedProfile] = preset;
                 }
                 else
                 {
                     string key = GetTargetConfigKey(SelectedTarget);
-                    _configService.Config.TargetEqualizerBands[key] = gains;
-                    _configService.Config.TargetEqualizerPresets[key] = SelectedPreset;
+                    cfg.TargetEqualizerBands[key] = gains;
+                    cfg.TargetEqualizerPresets[key] = preset;
                 }
             }
             _configService.Save();
+            return gains;
         }
 
         private void PopulateAvailablePresets(IEnumerable<string> builtInPresets)
@@ -432,13 +415,7 @@ namespace NovaSonics.ViewModels
             PopulateAvailablePresets(presets);
 
             float[]? saved = null;
-            string preset = profile switch
-            {
-                "Media" => "Music Bass",
-                "Voice" or "Chat" => "Voice Clarity",
-                "Custom" => "Custom",
-                _ => "Smiley (FPS)"
-            };
+            string preset = presets[0];
 
             lock (_configService.SyncRoot)
             {
@@ -477,11 +454,11 @@ namespace NovaSonics.ViewModels
                 if (SelectedPreset == preset) OnPropertyChanged(nameof(SelectedPreset));
                 else SelectedPreset = preset;
 
-                if (saved != null && saved.Length == 10 && SelectedPreset == "Custom")
+                if (SelectedPreset == "Custom")
                 {
                     for (int i = 0; i < 10; i++)
                     {
-                        Bands[i].GainDb = Math.Clamp(saved[i], -10f, 10f);
+                        Bands[i].GainDb = saved is { Length: 10 } ? Math.Clamp(saved[i], -10f, 10f) : 0f;
                     }
                 }
                 else
@@ -513,7 +490,7 @@ namespace NovaSonics.ViewModels
         {
             float[]? gains = presetName switch
             {
-                "Flat" => new float[10] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+                "Flat" => new float[10],
                 "Smiley (FPS)" => new float[10] { 5.0f, 4.0f, 2.0f, -1.0f, -2.0f, -1.0f, 1.0f, 2.5f, 4.0f, 5.0f },
                 "Deep Bass" or "Music Bass" => new float[10] { 7.0f, 6.0f, 4.0f, 2.0f, 0.5f, 0f, 0f, 0f, 0f, 0f },
                 "Focus / Footsteps" => new float[10] { -2.0f, -1.0f, 0.0f, 2.0f, 4.0f, 5.0f, 4.0f, 2.5f, 1.0f, 0f },
@@ -528,14 +505,8 @@ namespace NovaSonics.ViewModels
             {
                 lock (_configService.SyncRoot)
                 {
-                    foreach (var kvp in _configService.Config.CustomEqualizerPresets)
-                    {
-                        if (string.Equals(kvp.Key, presetName, StringComparison.OrdinalIgnoreCase) && kvp.Value.Length == 10)
-                        {
-                            gains = kvp.Value.ToArray();
-                            break;
-                        }
-                    }
+                    if (_configService.Config.CustomEqualizerPresets.TryGetValue(presetName, out var saved) && saved.Length == 10)
+                        gains = saved.ToArray();
                 }
             }
 
@@ -577,32 +548,7 @@ namespace NovaSonics.ViewModels
                 return false;
             }
 
-            float[] gains = Bands.Select(b => Math.Clamp(b.GainDb, -10f, 10f)).ToArray();
-
-            lock (_configService.SyncRoot)
-            {
-                var presets = _configService.Config.CustomEqualizerPresets;
-                string? existingKey = presets.Keys.FirstOrDefault(k => string.Equals(k, name, StringComparison.OrdinalIgnoreCase));
-                if (existingKey != null && !string.Equals(existingKey, name, StringComparison.Ordinal))
-                {
-                    presets.Remove(existingKey);
-                }
-                presets[name] = gains;
-
-                if (SelectedTarget == EqualizerTarget.Wireless24G)
-                {
-                    _configService.Config.EqualizerPreset = name;
-                    _configService.Config.ChannelEqualizerPresets[SelectedProfile] = name;
-                    _configService.Config.ChannelEqualizerBands[SelectedProfile] = gains.ToArray();
-                }
-                else
-                {
-                    string key = GetTargetConfigKey(SelectedTarget);
-                    _configService.Config.TargetEqualizerPresets[key] = name;
-                    _configService.Config.TargetEqualizerBands[key] = gains.ToArray();
-                }
-            }
-            _configService.Save();
+            SaveCurrentBandsToConfig(name);
 
             if (!AvailablePresets.Contains(name))
             {
@@ -628,6 +574,19 @@ namespace NovaSonics.ViewModels
             return true;
         }
 
+        private static void ReplacePresetReferences(NovaSonicsConfig cfg, string target, string replacement)
+        {
+            void Replace(Dictionary<string, string> slots)
+            {
+                foreach (var (key, preset) in slots)
+                    if (string.Equals(preset, target, StringComparison.OrdinalIgnoreCase)) slots[key] = replacement;
+            }
+            Replace(cfg.ChannelEqualizerPresets);
+            Replace(cfg.TargetEqualizerPresets);
+            if (string.Equals(cfg.EqualizerPreset, target, StringComparison.OrdinalIgnoreCase))
+                cfg.EqualizerPreset = replacement;
+        }
+
         [RelayCommand(CanExecute = nameof(CanDeleteSelectedPreset))]
         public void DeleteSelectedPreset()
         {
@@ -636,31 +595,8 @@ namespace NovaSonics.ViewModels
 
             lock (_configService.SyncRoot)
             {
-                var presets = _configService.Config.CustomEqualizerPresets;
-                string? keyToRemove = presets.Keys.FirstOrDefault(k => string.Equals(k, target, StringComparison.OrdinalIgnoreCase));
-                if (keyToRemove != null)
-                {
-                    presets.Remove(keyToRemove);
-                }
-
-                foreach (var k in _configService.Config.ChannelEqualizerPresets.Keys.ToList())
-                {
-                    if (string.Equals(_configService.Config.ChannelEqualizerPresets[k], target, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _configService.Config.ChannelEqualizerPresets[k] = "Custom";
-                    }
-                }
-                foreach (var k in _configService.Config.TargetEqualizerPresets.Keys.ToList())
-                {
-                    if (string.Equals(_configService.Config.TargetEqualizerPresets[k], target, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _configService.Config.TargetEqualizerPresets[k] = "Custom";
-                    }
-                }
-                if (string.Equals(_configService.Config.EqualizerPreset, target, StringComparison.OrdinalIgnoreCase))
-                {
-                    _configService.Config.EqualizerPreset = "Custom";
-                }
+                _configService.Config.CustomEqualizerPresets.Remove(target);
+                ReplacePresetReferences(_configService.Config, target, "Custom");
             }
             _configService.Save();
 
@@ -721,26 +657,7 @@ namespace NovaSonics.ViewModels
         {
             _revision++;
             ClearStatus();
-            float[] gains = Bands.Select(b => b.GainDb).ToArray();
-            lock (_configService.SyncRoot)
-            {
-                if (SelectedTarget == EqualizerTarget.Wireless24G)
-                {
-                    _configService.Config.SelectedEqualizerProfile = SelectedProfile;
-                    _configService.Config.EqualizerBands = gains;
-                    _configService.Config.EqualizerPreset = SelectedPreset;
-                    _configService.Config.ChannelEqualizerBands[SelectedProfile] = gains.ToArray();
-                    _configService.Config.ChannelEqualizerPresets[SelectedProfile] = SelectedPreset;
-                }
-                else
-                {
-                    string key = GetTargetConfigKey(SelectedTarget);
-                    _configService.Config.TargetEqualizerBands[key] = gains.ToArray();
-                    _configService.Config.TargetEqualizerPresets[key] = SelectedPreset;
-                }
-            }
-            _configService.Save();
-
+            var gains = SaveCurrentBandsToConfig();
             _ = _headsetService.SetEqualizerBandsAsync(gains, SelectedTarget);
         }
 
@@ -750,10 +667,10 @@ namespace NovaSonics.ViewModels
             if (IsSaving) return;
             IsSaving = true;
             IsCommitted = false;
+            int revision = _revision;
             try
             {
-                float[] gains = Bands.Select(b => b.GainDb).ToArray();
-                SaveCurrentBandsToConfig();
+                var gains = SaveCurrentBandsToConfig();
 
                 if (!_headsetService.Status.IsHeadsetOnline)
                 {
@@ -761,10 +678,10 @@ namespace NovaSonics.ViewModels
                     return;
                 }
 
-                int revision = _revision;
                 StatusMessage = "Saving to headset…";
-                await _headsetService.SetEqualizerBandsAsync(gains, SelectedTarget);
-                bool committed = await _headsetService.CommitToFlashAsync();
+                bool written = await _headsetService.SetEqualizerBandsAsync(gains, SelectedTarget);
+                if (revision != _revision) return;
+                bool committed = written && await _headsetService.CommitToFlashAsync();
 
                 if (revision != _revision) return;
                 bool saved = committed && _headsetService.Status.IsHeadsetOnline;
@@ -776,7 +693,7 @@ namespace NovaSonics.ViewModels
             catch (Exception ex)
             {
                 App.LogCrash("EqualizerViewModel.ApplyToHeadset", ex);
-                StatusMessage = "Failed to commit EQ profile to headset.";
+                if (revision == _revision) StatusMessage = "Failed to commit EQ profile to headset.";
             }
             finally
             {

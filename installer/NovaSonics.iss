@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-#define MyAppVersion "2.2.1"
+#define MyAppVersion "2.3.0"
 #endif
 
 [Setup]
@@ -22,7 +22,8 @@ OutputBaseFilename=NovaSonics-Setup-v{#MyAppVersion}
 SetupIconFile=..\NovaSonics\Resources\app.ico
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-CloseApplications=force
+AppMutex=Local\NovaSonics_SingleInstance_Mutex
+CloseApplications=yes
 RestartApplications=no
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
@@ -39,15 +40,15 @@ Name: "startupentry"; Description: "Start NovaSonics automatically with Windows 
 
 [InstallDelete]
 ; Prune obsolete v1.1.x dependencies removed in v1.2.0 (.NET 10 / NAudio.Wasapi 3.3 / native tray toasts)
-Type: files; Name: "{app}\Microsoft.Windows.SDK.NET.dll"
-Type: files; Name: "{app}\WinRT.Runtime.dll"
-Type: files; Name: "{app}\Microsoft.Toolkit.Uwp.Notifications.dll"
-Type: files; Name: "{app}\NAudio.dll"
-Type: files; Name: "{app}\NAudio.Asio.dll"
-Type: files; Name: "{app}\NAudio.Midi.dll"
-Type: files; Name: "{app}\NAudio.WinForms.dll"
-Type: files; Name: "{app}\NAudio.WinMM.dll"
-Type: files; Name: "{app}\update.ps1"
+Type: files; Name: "{app}\Microsoft.Windows.SDK.NET.dll"; Check: UpgradingNovaSonics
+Type: files; Name: "{app}\WinRT.Runtime.dll"; Check: UpgradingNovaSonics
+Type: files; Name: "{app}\Microsoft.Toolkit.Uwp.Notifications.dll"; Check: UpgradingNovaSonics
+Type: files; Name: "{app}\NAudio.dll"; Check: UpgradingNovaSonics
+Type: files; Name: "{app}\NAudio.Asio.dll"; Check: UpgradingNovaSonics
+Type: files; Name: "{app}\NAudio.Midi.dll"; Check: UpgradingNovaSonics
+Type: files; Name: "{app}\NAudio.WinForms.dll"; Check: UpgradingNovaSonics
+Type: files; Name: "{app}\NAudio.WinMM.dll"; Check: UpgradingNovaSonics
+Type: files; Name: "{app}\update.ps1"; Check: IsLegacyUpdater
 
 [Files]
 Source: "..\publish\win-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -59,19 +60,36 @@ Name: "{autodesktop}\NovaSonics"; Filename: "{app}\NovaSonics.exe"; Tasks: deskt
 
 [Registry]
 ; Autorun entry when startup task is selected
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "NovaSonics"; ValueData: """{app}\NovaSonics.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: startupentry
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "NovaSonics"; ValueData: """{app}\NovaSonics.exe"" --minimized"; Tasks: startupentry
 
 [Run]
 Filename: "{app}\NovaSonics.exe"; Description: "Launch NovaSonics"; Flags: nowait postinstall skipifsilent
 
 [Code]
-// Helper function to kill running instances before install or uninstall so locked binaries never block updates
-procedure StopNovaSonicsProcess();
-var
-  ResultCode: Integer;
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+function UpgradingNovaSonics(): Boolean;
 begin
-  Exec('taskkill.exe', '/F /IM NovaSonics.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(250);
+  Result := FileExists(ExpandConstant('{app}\NovaSonics.exe')) and
+            FileExists(ExpandConstant('{app}\unins000.dat'));
+end;
+
+// Only the unmodified v1.0.3 through v1.1.4 script (LF or CRLF) belongs to us.
+function IsLegacyUpdater(): Boolean;
+var
+  Path, Hash: string;
+begin
+  Result := False;
+  Path := ExpandConstant('{app}\update.ps1');
+  if not UpgradingNovaSonics() or not FileExists(Path) then Exit;
+  try
+    Hash := Lowercase(GetSHA256OfFile(Path));
+    Result := (Hash = 'd795e7e212b60dca79b6dba23b11db0fe53a45a83f115de703b3934e170caeba') or
+              (Hash = '4ebbfa58c10fb4238519265375b9bca8dad26864953339a9346005a957acb153');
+  except
+    Log('Leaving unreadable update.ps1 in place.');
+  end;
 end;
 
 // Check whether .NET 10.0 Desktop Runtime (x64) is installed (system-wide or user-local .dotnet)
@@ -175,21 +193,16 @@ begin
     end;
   end;
 
-  StopNovaSonicsProcess();
-  Result := True;
-end;
-
-function InitializeUninstall(): Boolean;
-begin
-  StopNovaSonicsProcess();
   Result := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Value: string;
 begin
-  if CurUninstallStep = usPostUninstall then
-  begin
-    // Clean up autorun registry entry on uninstall if it exists
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'NovaSonics');
-  end;
+  // A different installation may have taken ownership of the startup entry.
+  if (CurUninstallStep = usPostUninstall) and
+     RegQueryStringValue(HKCU, RunKey, 'NovaSonics', Value) and
+     (CompareText(Value, ExpandConstant('"{app}\NovaSonics.exe" --minimized')) = 0) then
+    RegDeleteValue(HKCU, RunKey, 'NovaSonics');
 end;
