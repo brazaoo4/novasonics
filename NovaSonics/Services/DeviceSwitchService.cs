@@ -799,20 +799,24 @@ namespace NovaSonics.Services
             try
             {
                 client = new PolicyConfigClient();
+                bool primaryOk = false;
+                bool commOk = false;
                 if (client is IPolicyConfig policyConfig)
                 {
                     int hr1 = policyConfig.SetDefaultEndpoint(deviceId, ERole.eConsole);
                     int hr2 = policyConfig.SetDefaultEndpoint(deviceId, ERole.eMultimedia);
                     int hr3 = policyConfig.SetDefaultEndpoint(deviceId, ERole.eCommunications);
-                    ok = (hr1 == 0 && hr2 == 0 && hr3 == 0);
+                    primaryOk = (hr1 == 0 && hr2 == 0);
+                    commOk = (hr3 == 0);
                 }
-                if (!ok && client is IPolicyConfigVista vistaConfig)
+                if ((!primaryOk || !commOk) && client is IPolicyConfigVista vistaConfig)
                 {
-                    int hr1 = vistaConfig.SetDefaultEndpoint(deviceId, ERole.eConsole);
-                    int hr2 = vistaConfig.SetDefaultEndpoint(deviceId, ERole.eMultimedia);
-                    int hr3 = vistaConfig.SetDefaultEndpoint(deviceId, ERole.eCommunications);
-                    ok = (hr1 == 0 && hr2 == 0 && hr3 == 0);
+                    int hr1 = primaryOk ? 0 : vistaConfig.SetDefaultEndpoint(deviceId, ERole.eConsole);
+                    int hr2 = primaryOk ? 0 : vistaConfig.SetDefaultEndpoint(deviceId, ERole.eMultimedia);
+                    int hr3 = commOk ? 0 : vistaConfig.SetDefaultEndpoint(deviceId, ERole.eCommunications);
+                    primaryOk |= (hr1 == 0 && hr2 == 0);
                 }
+                ok = primaryOk;
             }
             catch { }
             finally
@@ -1036,19 +1040,122 @@ namespace NovaSonics.Services
             return true;
         }
 
-        internal static bool IsStaleAudioEntry(string value, string discordRoot)
-        {
-            // ROOT#MEDIA also identifies unrelated Windows virtual audio devices.
-            if (value.Contains("root#media", StringComparison.OrdinalIgnoreCase) &&
-                value.Contains("SteelSeries Sonar", StringComparison.OrdinalIgnoreCase)) return true;
+        internal enum RootMediaStatus { Unknown, OtherDevice, Sonar, Missing }
 
+        private static bool TryExtractRootMediaInstance(string value, int rootIdx, out string instance)
+        {
+            instance = string.Empty;
+            int sep = rootIdx + "root#media".Length;
+            if (sep >= value.Length || value[sep] != '#') return false;
+            int start = sep + 1;
+            int end = start;
+            while (end < value.Length && (char.IsAsciiLetterOrDigit(value[end]) || value[end] is '_' or '-')) end++;
+            if (end == start) return false;
+            if (end < value.Length && value[end] is not ('#' or '|' or '\\' or '/')) return false;
+            instance = value[start..end];
+            return true;
+        }
+
+        private static bool PrecededByNtVolumePrefix(string value, int index)
+        {
+            // Windows PropertyStore stores NT device paths such as \Device\HarddiskVolume3\Users\...
+            int pos = index;
+            while (pos > 0 && char.IsAsciiDigit(value[pos - 1])) pos--;
+            if (pos == index) return false;
+            const string ntVolume = @"\Device\HarddiskVolume";
+            return pos >= ntVolume.Length &&
+                   value.AsSpan(pos - ntVolume.Length, ntVolume.Length).Equals(ntVolume, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool TryExtractDiscordVersion(string value, string discordRoot, out string version)
+        {
+            version = string.Empty;
             string prefix = discordRoot + @"\app-";
             int start = value.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
-            if (start < 0 || !Directory.Exists(discordRoot)) return false;
-            start += prefix.Length;
+            if (start >= 0)
+            {
+                start += prefix.Length;
+            }
+            else
+            {
+                string root = Path.GetPathRoot(discordRoot) ?? string.Empty;
+                string relativeRoot = root.Length > 0 ? discordRoot[root.Length..].TrimStart('\\') : discordRoot.TrimStart('\\');
+                if (relativeRoot.Length == 0) return false;
+                string ntSuffix = @"\" + relativeRoot + @"\app-";
+                int searchFrom = 0;
+                while ((start = value.IndexOf(ntSuffix, searchFrom, StringComparison.OrdinalIgnoreCase)) >= 0)
+                {
+                    if (PrecededByNtVolumePrefix(value, start))
+                    {
+                        start += ntSuffix.Length;
+                        break;
+                    }
+                    searchFrom = start + 1;
+                }
+                if (start < 0) return false;
+            }
+
             int end = value.IndexOf('\\', start);
-            if (end < 0 || !Version.TryParse(value.AsSpan(start, end - start), out _)) return false;
-            return !Directory.Exists(prefix + value[start..end]);
+            if (end < 0) return false;
+            var span = value.AsSpan(start, end - start);
+            if (!Version.TryParse(span, out _)) return false;
+            version = value[start..end];
+            return true;
+        }
+
+        private static RootMediaStatus ResolveRootMediaStatus(string instance)
+        {
+            try
+            {
+                using var mediaKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\ROOT\MEDIA");
+                if (mediaKey == null) return RootMediaStatus.Unknown;
+
+                using var instKey = mediaKey.OpenSubKey(instance);
+                if (instKey == null) return RootMediaStatus.Missing;
+
+                static bool MentionsSonar(string? text) =>
+                    !string.IsNullOrEmpty(text) &&
+                    text.Contains("SteelSeries", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("Sonar", StringComparison.OrdinalIgnoreCase);
+
+                if (MentionsSonar(instKey.GetValue("DeviceDesc") as string) ||
+                    MentionsSonar(instKey.GetValue("FriendlyName") as string) ||
+                    MentionsSonar(instKey.GetValue("Service") as string))
+                    return RootMediaStatus.Sonar;
+
+                if (instKey.GetValue("HardwareID") is string[] hwIds && hwIds.Any(MentionsSonar))
+                    return RootMediaStatus.Sonar;
+
+                return RootMediaStatus.OtherDevice;
+            }
+            catch
+            {
+                return RootMediaStatus.Unknown;
+            }
+        }
+
+        internal static bool IsStaleAudioEntry(
+            string value,
+            string discordRoot,
+            Func<string, RootMediaStatus>? resolveRootMedia = null)
+        {
+            // ROOT#MEDIA also identifies unrelated Windows virtual audio devices.
+            int rootIdx = value.IndexOf("root#media", StringComparison.OrdinalIgnoreCase);
+            if (rootIdx >= 0)
+            {
+                if (value.Contains("SteelSeries Sonar", StringComparison.OrdinalIgnoreCase) ||
+                    value.Contains("SteelSeries_Sonar", StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                if (resolveRootMedia != null && TryExtractRootMediaInstance(value, rootIdx, out string instance) &&
+                    resolveRootMedia(instance) is RootMediaStatus.Sonar or RootMediaStatus.Missing)
+                    return true;
+            }
+
+            string trimmedRoot = Path.TrimEndingDirectorySeparator(discordRoot);
+            if (trimmedRoot.Length == 0 || !Directory.Exists(trimmedRoot)) return false;
+            return TryExtractDiscordVersion(value, trimmedRoot, out string version) &&
+                   !Directory.Exists(Path.Combine(trimmedRoot, "app-" + version));
         }
 
         public int PurgeStalePropertyStoreKeys()
@@ -1061,13 +1168,21 @@ namespace NovaSonics.Services
                 if (baseKey == null) return 0;
 
                 string discordRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Discord");
+                var rootMediaCache = new Dictionary<string, RootMediaStatus>(StringComparer.OrdinalIgnoreCase);
+                RootMediaStatus LookupRootMedia(string instance)
+                {
+                    if (!rootMediaCache.TryGetValue(instance, out var status))
+                        rootMediaCache[instance] = status = ResolveRootMediaStatus(instance);
+                    return status;
+                }
+
                 foreach (var name in baseKey.GetSubKeyNames())
                 {
                     try
                     {
                         using var sub = baseKey.OpenSubKey(name);
                         string? defVal = sub?.GetValue(null) as string;
-                        if (!string.IsNullOrEmpty(defVal) && IsStaleAudioEntry(defVal, discordRoot))
+                        if (!string.IsNullOrEmpty(defVal) && IsStaleAudioEntry(defVal, discordRoot, LookupRootMedia))
                         {
                             baseKey.DeleteSubKeyTree(name, false);
                             deletedCount++;

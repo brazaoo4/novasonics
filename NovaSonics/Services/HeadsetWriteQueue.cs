@@ -87,30 +87,47 @@ internal sealed class HeadsetWriteQueue : IDisposable
                 _timer.Change(Timeout.Infinite, Timeout.Infinite);
             }
 
-            foreach (var write in batch)
+            int pass = 0;
+            while (true)
             {
-                bool sent = false;
-                try
+                foreach (var write in batch)
                 {
-                    if (!token.IsCancellationRequested && generation == Volatile.Read(ref _generation))
-                        sent = write.Send(token);
+                    bool sent = false;
+                    try
+                    {
+                        if (!token.IsCancellationRequested && generation == Volatile.Read(ref _generation))
+                            sent = write.Send(token);
+                    }
+                    catch (Exception ex) { App.LogCrash("HeadsetWriteQueue.Write", ex); }
+                    lock (_gate)
+                    {
+                        sent &= generation == _generation;
+                        _dirty |= sent;
+                        write.Completion.TrySetResult(sent);
+                    }
                 }
-                catch (Exception ex) { App.LogCrash("HeadsetWriteQueue.Write", ex); }
+
                 lock (_gate)
                 {
-                    sent &= generation == _generation;
-                    _dirty |= sent;
-                    write.Completion.TrySetResult(sent);
-                }
-            }
-
-            lock (_gate)
-            {
-                if (generation != _generation || !_dirty || _pending.Count != 0) return false;
-                if (trigger == Trigger.Timer && batch.Length > 0)
-                {
-                    if (!_stopping) Schedule(FlashDelayMs);
-                    return false;
+                    if (generation != _generation) return false;
+                    if (_pending.Count != 0)
+                    {
+                        // Explicit save/exit drains concurrent writes (such as an unrelated
+                        // register edit) before committing rather than spuriously failing.
+                        if (trigger == Trigger.Timer || token.IsCancellationRequested || ++pass >= 4) return false;
+                        batch = _pending.Values.ToArray();
+                        _pending.Clear();
+                        _dueAt = 0;
+                        _timer.Change(Timeout.Infinite, Timeout.Infinite);
+                        continue;
+                    }
+                    if (!_dirty) return false;
+                    if (trigger == Trigger.Timer && batch.Length > 0)
+                    {
+                        if (!_stopping) Schedule(FlashDelayMs);
+                        return false;
+                    }
+                    break;
                 }
             }
             // A failed commit leaves the registers dirty for an explicit retry or

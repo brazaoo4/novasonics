@@ -475,12 +475,27 @@ public sealed class DeviceAndAudioHelpersTests
         {
             string discord = root.CreateSubdirectory("Discord").FullName;
             System.IO.Directory.CreateDirectory(discord + @"\app-2.0.0");
+            string pathRoot = System.IO.Path.GetPathRoot(discord) ?? string.Empty;
+            string relativeDiscord = discord[pathRoot.Length..].TrimStart('\\');
+            const string realRootMedia = @"{2}.\\?\root#media#0001#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\wave/00010001";
+
             Assert.False(DeviceSwitchService.IsStaleAudioEntry(@"ROOT#MEDIA#0000|Other virtual output", discord));
             Assert.True(DeviceSwitchService.IsStaleAudioEntry(@"ROOT#MEDIA#0001|SteelSeries Sonar - Game", discord));
+            Assert.False(DeviceSwitchService.IsStaleAudioEntry(realRootMedia, discord, _ => DeviceSwitchService.RootMediaStatus.OtherDevice));
+            Assert.False(DeviceSwitchService.IsStaleAudioEntry(realRootMedia, discord, _ => DeviceSwitchService.RootMediaStatus.Unknown));
+            Assert.True(DeviceSwitchService.IsStaleAudioEntry(realRootMedia, discord, id => id == "0001" ? DeviceSwitchService.RootMediaStatus.Sonar : DeviceSwitchService.RootMediaStatus.OtherDevice));
+            Assert.True(DeviceSwitchService.IsStaleAudioEntry(realRootMedia, discord, _ => DeviceSwitchService.RootMediaStatus.Missing));
+
             Assert.False(DeviceSwitchService.IsStaleAudioEntry(discord + @"\app-2.0.0\Discord.exe", discord));
             Assert.False(DeviceSwitchService.IsStaleAudioEntry(discord + @"\app-tools\Discord.exe", discord));
             Assert.False(DeviceSwitchService.IsStaleAudioEntry(@"D:\Different\Discord\app-1.0.0\Discord.exe", discord));
             Assert.True(DeviceSwitchService.IsStaleAudioEntry(discord + @"\app-1.0.0\Discord.exe", discord));
+
+            // Real Windows PolicyConfig\PropertyStore entries use NT device paths (\Device\HarddiskVolumeN\...).
+            string ntBase = @"{2}.\\?\hdaudio#func_01#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\elineout|\Device\HarddiskVolume3\";
+            Assert.False(DeviceSwitchService.IsStaleAudioEntry(ntBase + relativeDiscord + @"\app-2.0.0\Discord.exe%b{0}", discord));
+            Assert.True(DeviceSwitchService.IsStaleAudioEntry(ntBase + relativeDiscord + @"\app-1.0.0\Discord.exe%b{0}", discord));
+            Assert.False(DeviceSwitchService.IsStaleAudioEntry(ntBase + @"Different\Discord\app-1.0.0\Discord.exe%b{0}", discord));
         }
         finally { root.Delete(true); }
     }

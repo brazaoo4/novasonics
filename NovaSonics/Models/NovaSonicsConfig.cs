@@ -30,8 +30,8 @@ namespace NovaSonics.Models
         public string EqualizerPreset { get; set; } = "Flat";
         public string SelectedEqualizerProfile { get; set; } = "Game";
         public Dictionary<string, float[]> CustomEqualizerPresets { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
-        public Dictionary<string, float[]> TargetEqualizerBands { get; set; } = new();
-        public Dictionary<string, string> TargetEqualizerPresets { get; set; } = new();
+        public Dictionary<string, float[]> TargetEqualizerBands { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> TargetEqualizerPresets { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
 
         public bool AutoSwitchEnabled { get; set; } = true;
         public bool AutoSwitchAtBoot { get; set; } = true;
@@ -66,8 +66,8 @@ namespace NovaSonics.Models
         public string? ChatDeviceName { get; set; }
         public string? MicDeviceName { get; set; }
 
-        public Dictionary<string, float[]> ChannelEqualizerBands { get; set; } = new();
-        public Dictionary<string, string> ChannelEqualizerPresets { get; set; } = new();
+        public Dictionary<string, float[]> ChannelEqualizerBands { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> ChannelEqualizerPresets { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
 
         public Dictionary<string, string> AppChannelAssignments { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
 

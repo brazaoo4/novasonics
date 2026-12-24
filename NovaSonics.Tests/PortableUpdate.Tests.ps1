@@ -1,5 +1,6 @@
 # Exercise the CLI and in-app scripts with no network, process stops or launches.
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $root = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
 $payload = Join-Path $root 'payload'
 $target = Join-Path $root "User's `$audio [test]"
@@ -27,10 +28,12 @@ function Get-Process {
 }
 function Stop-Process { throw 'Unexpected process stop' }
 $launches = [Collections.Generic.List[string]]::new()
+$setupThrow = $null
 function Start-Process {
     param($FilePath, $ArgumentList, [switch]$PassThru)
     $launches.Add($FilePath)
     if ($PassThru) {
+        if ($setupThrow) { throw $setupThrow }
         if (!$ArgumentList.Contains("/DIR=`"$target`"")) { throw 'Incorrect installation directory' }
         return [pscustomobject]@{ ExitCode = $setupExitCode }
     }
@@ -145,6 +148,10 @@ try {
     $setupExitCode = 0
     Test-Apply Installed
     if ($launches.Count -ne 2 -or $launches[1] -ne "$target\NovaSonics.exe") { throw 'Failed installed restart' }
+    $launches.Clear()
+    $setupThrow = [System.ComponentModel.Win32Exception]::new(1223)
+    try { Test-Apply Installed } finally { $setupThrow = $null }
+    if ($launches.Count -ne 2 -or $launches[1] -ne "$target\NovaSonics.exe") { throw 'Cancelled UAC did not relaunch NovaSonics' }
     $launches.Clear()
     Set-Content -LiteralPath "$target\NovaSonics.dll" -Value 'working version'
     Set-Content -LiteralPath "$payload\a-new.dll" -Value 'new'

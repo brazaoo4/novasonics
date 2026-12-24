@@ -34,7 +34,20 @@ try {
                 $options.Verb = 'RunAs'
             }
         }
-        $setup = Start-Process @options
+        try {
+            $setup = Start-Process @options
+        } catch {
+            $win32 = $_.Exception
+            while ($win32 -and $win32 -isnot [System.ComponentModel.Win32Exception]) {
+                $win32 = $win32.InnerException
+            }
+            if ($win32 -and $win32.NativeErrorCode -eq 1223) {
+                # User cancelled UAC elevation: relaunch the existing copy without an error dialog.
+                Start-Process -FilePath (Join-Path $AppDir 'NovaSonics.exe') -WorkingDirectory $AppDir
+                return
+            }
+            throw
+        }
         if ($setup.ExitCode -ne 0) { throw "Setup failed (exit code $($setup.ExitCode))." }
     }
 

@@ -159,7 +159,7 @@ namespace NovaSonics.Services
                 // Preserve the mixer's one-second quiet period plus the usual 150 ms
                 // debounce. A slider drag must not postpone another setting's save.
                 long now = Environment.TickCount64;
-                if (mixerChange && !_pendingMixerSave && _saveDueAt > now) return;
+                if (mixerChange && !_pendingMixerSave && _saveDueAt.HasValue) return;
                 _pendingMixerSave = mixerChange;
                 int delay = mixerChange ? 1150 : 150;
                 _saveDueAt = now + delay;

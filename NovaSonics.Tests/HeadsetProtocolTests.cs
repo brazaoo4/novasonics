@@ -160,6 +160,31 @@ public sealed class HeadsetProtocolTests
     }
 
     [Fact]
+    public async Task Writes_ConcurrentWriteDuringExplicitSaveIsDrainedAndCommitted()
+    {
+        var calls = new List<string>();
+        HeadsetWriteQueue? queue = null;
+        Task<bool>? concurrent = null;
+        queue = new HeadsetWriteQueue(_ => { calls.Add("flash"); return true; });
+        try
+        {
+            var first = queue.Enqueue(0x33, _ =>
+            {
+                calls.Add("eq");
+                concurrent = queue.Enqueue(0x39, _ => { calls.Add("sidetone"); return true; });
+                return true;
+            });
+            Assert.True(queue.FlushAndCommit());
+            Assert.True(await first);
+            Assert.NotNull(concurrent);
+            Assert.True(await concurrent!);
+            Assert.Equal(["eq", "sidetone", "flash"], calls);
+            Assert.False(queue.FlushAndCommit());
+        }
+        finally { queue.Dispose(); }
+    }
+
+    [Fact]
     public async Task Writes_TimerCommitsOnlySuccessfulBatches()
     {
         var flash = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

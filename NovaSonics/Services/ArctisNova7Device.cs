@@ -170,10 +170,15 @@ namespace NovaSonics.Services
             // Keep the queue reachable by power-off and suspend until the final
             // drain finishes. FlushOnExit rejects any later slider edits.
             var writes = _writes;
-            if (!_isSuspended && Status.IsHeadsetOnline && _commandStream != null && !IsSteelSeriesEngineRunning())
+            if (!_isSuspended && Status.IsHeadsetOnline && _commandStream != null && !IsSteelSeriesEngineRunning() && writes != null)
             {
                 using var timeout = new CancellationTokenSource(1200);
-                writes?.FlushOnExit(timeout.Token);
+                var flushTask = Task.Run(() => writes.FlushOnExit(timeout.Token));
+                if (!flushTask.Wait(1500))
+                {
+                    timeout.Cancel();
+                    _ = flushTask.Wait(300);
+                }
             }
             writes?.Dispose();
             _writes = null;
